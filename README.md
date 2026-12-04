@@ -15,7 +15,7 @@
 
 **下载来源说明：** Releases 中的正式 ZIP 由 GitHub Actions 的 Windows runner 从版本标签源码编译并发布。每次推送的试用构建位于对应 [Actions 运行](https://github.com/s3qazx/LitePaste/actions/workflows/windows.yml)的 Artifacts 中，需要登录 GitHub 下载。两者都不同于开发者本机 `target/release` 下的编译产物。
 
-每个发布包包含 `BUILD-INFO.json`，记录源码提交、工具链、构建任务链接和 EXE 的 SHA-256；Release 同时提供 `SHA256SUMS.txt`。在 PowerShell 中用 `Get-FileHash .\LitePaste-v0.1.0-windows-x64.zip -Algorithm SHA256` 核对下载文件。
+每个发布包包含 `BUILD-INFO.json`，记录源码提交、工具链、构建任务链接和 EXE 的 SHA-256；Release 同时提供 `SHA256SUMS.txt`。在 PowerShell 中用 `Get-FileHash .\LitePaste-v0.2.0-windows-x64.zip -Algorithm SHA256` 核对下载文件。
 
 ## 功能
 
@@ -24,7 +24,10 @@
 - Unicode 字面搜索，长文本及 OCR 搜索命中上下文高亮。
 - 无焦点面板、仅复制模式、钉住后连续粘贴；向提权程序粘贴时提示手动操作。
 - Windows 离线 OCR 与长截图分块识别，缩略图后台补全。
-- 只读导入 EcoPaste 历史及收藏，重复导入按内容去重。
+- 只读导入新版 / 旧版 EcoPaste 历史、收藏及备注；重复项合并收藏和备注。
+- 紧凑卡片、来源应用图标、文本子类型及 CSS 色值预览。
+- 备注参与搜索，列表中带备注记录默认遮住正文，悬停显示。
+- 删除确认、5 分钟多步撤销；收藏和带备注记录删除前始终确认。
 
 ![列表与悬停操作示例（测试数据）](docs/images/list-hover.png)
 
@@ -39,7 +42,10 @@
 | ↑ / ↓ | 选择记录 |
 | Enter / Ctrl+1～9 | 使用选中记录 / 前九条记录，遵循“仅复制”设置 |
 | Alt+P / Ctrl+Space | 打开预览 |
-| Esc | 关闭子页面或隐藏面板 |
+| Ctrl+M | 编辑选中记录的备注 |
+| Delete | 删除选中记录，按保护设置确认 |
+| Ctrl+Z | 撤销最近一次删除 / 清空（备注输入框保留文本撤销） |
+| Esc | 取消删除确认、关闭子页面或隐藏面板 |
 | 预览页空格 | 关闭预览 |
 
 支持 `--hidden`、`--settings`、`--query 关键词`、`--light`、`--dark`、`--size 宽x高` 启动参数。
@@ -48,9 +54,11 @@
 
 历史和图片缓存位于 `%LOCALAPPDATA%\LitePaste\LitePaste\data`，设置中可查看实际路径。升级前退出程序，再替换 EXE；保留数据目录即可继续使用原历史。
 
-导入读取 `%APPDATA%\com.ayangweb.EcoPaste\.store.json`，识别 `globalStore.env.saveDataDir`，并兼容顶层 `saveDataDir` 与默认目录中的 `EcoPaste.db`。源数据库以只读方式打开。
+优先读取新版 `%LOCALAPPDATA%\com.ayangweb.eco-paste\prod\storage.json`（也支持 `dev`）中的 `dataDir`，导入该目录下 `db\clipboard.db`。未找到新版库时，回退旧版 `%APPDATA%\com.ayangweb.EcoPaste\.store.json` 的 `globalStore.env.saveDataDir` / 顶层 `saveDataDir` 及默认目录中的 `EcoPaste.db`。源数据库只读打开。
 
-导入图片目前引用 EcoPaste 原图路径，因此导入后请保留原图片目录。重复项、空内容、不支持类型或原图已丢失的记录可能被跳过。
+新版文件列表按换行分隔，旧版按 JSON 数组解析；HTML / RTF 使用可用纯文本。重复导入仍会合并收藏、补齐备注并恢复软删除记录。空内容、不支持类型或原图已丢失的记录可能被略过。导入图片引用 EcoPaste 原图路径，请保留原目录。
+
+升级自动迁移至 schema v2 并重建一次搜索索引。备注会遮住列表正文，但不是加密保护。清空未收藏项始终确认；回收站保留 5 分钟，通常最多 200 条。为保证批量撤销完整，最新一次超过 200 条的清空批次会整体保留至过期，旧批次整批清理。已过期删除不可撤销，原图 / 缩略图在清理时回收（不删除外部 EcoPaste 原图）。
 
 ## 构建与验证
 

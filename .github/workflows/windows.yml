@@ -97,6 +97,7 @@ jobs:
             target/ci-logs/
             target/load-more-preview.png
             target/followup-hover-preview.png
+            target/alignment-*-preview.png
           if-no-files-found: warn
           retention-days: 14
       - name: Upload portable build
