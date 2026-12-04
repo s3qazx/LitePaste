@@ -68,6 +68,15 @@ jobs:
           $code = $LASTEXITCODE
           Get-Content target/ci-logs/tests.log -Tail 40
           if ($code -ne 0) { exit $code }
+      - name: Desktop layout regression (100 percent scale)
+        timeout-minutes: 5
+        env:
+          SLINT_SCALE_FACTOR: '1'
+        run: |
+          cargo test --locked --target $env:BUILD_TARGET render_load_more -- --ignored --test-threads=1 --nocapture *> target/ci-logs/desktop-100.log
+          $code = $LASTEXITCODE
+          Get-Content target/ci-logs/desktop-100.log -Tail 60
+          if ($code -ne 0) { exit $code }
       - name: Desktop regression tests (150 percent scale)
         timeout-minutes: 5
         env:
@@ -98,6 +107,7 @@ jobs:
             target/load-more-preview.png
             target/followup-hover-preview.png
             target/alignment-*-preview.png
+            target/hig-*.png
           if-no-files-found: warn
           retention-days: 14
       - name: Upload portable build

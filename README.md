@@ -15,7 +15,7 @@
 
 **下载来源说明：** Releases 中的正式 ZIP 由 GitHub Actions 的 Windows runner 从版本标签源码编译并发布。每次推送的试用构建位于对应 [Actions 运行](https://github.com/s3qazx/LitePaste/actions/workflows/windows.yml)的 Artifacts 中，需要登录 GitHub 下载。两者都不同于开发者本机 `target/release` 下的编译产物。
 
-每个发布包包含 `BUILD-INFO.json`，记录源码提交、工具链、构建任务链接和 EXE 的 SHA-256；Release 同时提供 `SHA256SUMS.txt`。在 PowerShell 中用 `Get-FileHash .\LitePaste-v0.2.0-windows-x64.zip -Algorithm SHA256` 核对下载文件。
+每个发布包包含 `BUILD-INFO.json`，记录源码提交、工具链、构建任务链接和 EXE 的 SHA-256；Release 同时提供 `SHA256SUMS.txt`。在 PowerShell 中用 `Get-FileHash .\LitePaste-v0.2.2-windows-x64.zip -Algorithm SHA256` 核对下载文件。
 
 ## 功能
 
@@ -25,7 +25,7 @@
 - 无焦点面板、仅复制模式、钉住后连续粘贴；向提权程序粘贴时提示手动操作。
 - Windows 离线 OCR 与长截图分块识别，缩略图后台补全。
 - 只读导入新版 / 旧版 EcoPaste 历史、收藏及备注；重复项合并收藏和备注。
-- 紧凑卡片、来源应用图标、文本子类型及 CSS 色值预览。
+- 石墨深色 / 素纸浅色界面、分组设置和紧凑卡片；来源应用图标、文本子类型及 CSS 色值预览。
 - 备注参与搜索，列表中带备注记录默认遮住正文，悬停显示。
 - 删除确认、5 分钟多步撤销；收藏和带备注记录删除前始终确认。
 

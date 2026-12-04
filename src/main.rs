@@ -1686,7 +1686,7 @@ mod ui_tests {
         app.on_delete_item(move |id| deleted.borrow_mut().push(("delete", id)));
         app.window().set_size(slint::LogicalSize::new(440.0, 660.0));
         let weak = app.as_weak();
-        slint::Timer::single_shot(Duration::from_millis(500), move || {
+        capture_hig_views(weak.clone(), 0, Box::new(move || {
             let app = weak.upgrade().unwrap();
             let snapshot = app.window().take_snapshot().unwrap();
             image::save_buffer("target/load-more-preview.png", snapshot.as_bytes(),
@@ -1774,8 +1774,37 @@ mod ui_tests {
             app.set_items(Rc::new(VecModel::from(vec![row])).into());
             queue_thumbnail(&item);
             finish_thumbnail_test(app.as_weak(), id, 250);
-        });
+        }));
         app.run().unwrap();
+    }
+
+    fn capture_hig_views(weak: slint::Weak<AppWindow>, index: usize, done: Box<dyn FnOnce()>) {
+        let app = weak.upgrade().unwrap();
+        if index == 20 {
+            app.set_settings_open(false);
+            app.invoke_apply_theme(true);
+            app.window().set_size(slint::LogicalSize::new(440.0, 660.0));
+            slint::Timer::single_shot(Duration::from_millis(200), done);
+            return;
+        }
+        let theme = if index < 10 { "dark" } else { "light" };
+        let width = if index % 10 < 5 { 440.0 } else { 360.0 };
+        let page = ["list", "clipboard", "history", "general", "shortcut"][index % 5];
+        app.invoke_apply_theme(theme == "dark");
+        app.set_set_theme_mode(theme.into());
+        app.window().set_size(slint::LogicalSize::new(width, 660.0));
+        app.set_settings_open(page != "list");
+        app.set_settings_tab(page.into());
+        // 等待原生窗口尺寸和短过渡动画落实，截图才代表目标布局。
+        slint::Timer::single_shot(Duration::from_millis(200), move || {
+            let app = weak.upgrade().unwrap();
+            let scale = app.window().scale_factor();
+            let shot = app.window().take_snapshot().unwrap();
+            assert!((shot.width() as f32 - width * scale).abs() <= 1.0);
+            image::save_buffer(format!("target/hig-{theme}-{page}-{width}-{}.png", (scale * 100.0).round()),
+                shot.as_bytes(), shot.width(), shot.height(), image::ColorType::Rgba8).unwrap();
+            capture_hig_views(weak, index + 1, done);
+        });
     }
 
     fn finish_thumbnail_test(weak: slint::Weak<AppWindow>, id: i64, attempts: usize) {
