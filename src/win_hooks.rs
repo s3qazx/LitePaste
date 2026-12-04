@@ -900,7 +900,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
         if PANEL_VISIBLE.load(Ordering::Relaxed) && PANEL_NOACTIVATE.load(Ordering::Relaxed) {
             let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
             let alt_preview = GetAsyncKeyState(VK_MENU.0 as i32) < 0 && kb.vkCode == 0x50;
-            let nav = alt_preview || matches!(kb.vkCode, 0x26 | 0x28 | 0x0D | 0x1B) || (ctrl && matches!(kb.vkCode, 0x46 | 0x50 | 0x20 | 0x31..=0x39));
+            let nav = alt_preview || matches!(kb.vkCode, 0x26 | 0x28 | 0x0D | 0x1B | 0x2E) || (ctrl && matches!(kb.vkCode, 0x46 | 0x50 | 0x20 | 0x5A | 0x4D | 0x31..=0x39));
             if nav {
                 if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
                     let host = HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _);

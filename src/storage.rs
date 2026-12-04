@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, Ordering};
+pub use crate::content::detect_text_sub_kind;
 
 /// EcoPaste 导入结果统计
 #[derive(Debug, Clone)]
@@ -25,6 +27,7 @@ pub struct AppSettings {
     pub last_y: i32,
     pub win_width: i32,             // 记住用户拖拽调整后的物理宽度（0 表示默认）
     pub win_height: i32,            // 记住用户拖拽调整后的物理高度（0 表示默认）
+    pub confirm_delete: bool,
     pub blur_auto_hide: bool,
     pub show_taskbar_icon: bool,
     pub default_focus_search: bool,
@@ -47,6 +50,7 @@ impl Default for AppSettings {
             last_y: i32::MIN,
             win_width: 440,
             win_height: 660,
+            confirm_delete: false,
             blur_auto_hide: true,
             show_taskbar_icon: false,
             default_focus_search: true,
@@ -69,6 +73,9 @@ pub struct ClipItem {
     pub kind: String,       // "text" | "image" | "files"
     pub content: String,    // 文本正文 / 文件路径列表 / 图片路径
     pub preview: String,    // 卡片预览文本
+    pub sub_kind: String,
+    pub note: String,
+    pub source_exe: String,
     pub match_source: String,
     pub ocr_text: String,   // 图片离线 OCR 识别文本
     pub image_path: String, // 原图路径
@@ -87,6 +94,7 @@ pub struct Storage {
     conn: Arc<Mutex<Connection>>,
     data_dir: PathBuf,
     images_dir: PathBuf,
+    app_icons_dir: PathBuf,
 }
 
 impl Storage {
@@ -99,6 +107,8 @@ impl Storage {
     }
 
     fn open_at(data_dir: PathBuf) -> Result<Self, String> {
+        let app_icons_dir = data_dir.join("app_icons");
+        fs::create_dir_all(&app_icons_dir).map_err(|e| e.to_string())?;
         let images_dir = data_dir.join("images");
         fs::create_dir_all(&images_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
 
@@ -117,6 +127,10 @@ impl Storage {
                  content TEXT NOT NULL,
                  preview TEXT NOT NULL,
                  ocr_text TEXT NOT NULL DEFAULT '',
+                 note TEXT NOT NULL DEFAULT '',
+                 sub_kind TEXT NOT NULL DEFAULT '',
+                 source_exe TEXT NOT NULL DEFAULT '',
+                 deleted_at INTEGER NOT NULL DEFAULT 0,
                  hash TEXT NOT NULL UNIQUE,
                  image_path TEXT NOT NULL DEFAULT '',
                  thumb_path TEXT NOT NULL DEFAULT '',
@@ -139,11 +153,9 @@ impl Storage {
 
         initialize_search(&conn).map_err(|e| format!("初始化搜索索引失败: {e}"))?;
 
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            data_dir,
-            images_dir,
-        })
+        let storage = Self { conn: Arc::new(Mutex::new(conn)), data_dir, images_dir, app_icons_dir };
+        storage.purge_expired_deleted(300_000, 200)?;
+        Ok(storage)
     }
 
     pub fn migrate_window_dip(&self, settings: &mut AppSettings, scale: f32) -> Result<(), String> {
@@ -184,6 +196,7 @@ impl Storage {
                     "last_y" => s.last_y = v.parse().unwrap_or(i32::MIN),
                     "win_width" => s.win_width = v.parse().unwrap_or(0),
                     "win_height" => s.win_height = v.parse().unwrap_or(0),
+                    "confirm_delete" => s.confirm_delete = v == "1",
                     "blur_auto_hide" => s.blur_auto_hide = v == "1",
                     "show_taskbar_icon" => s.show_taskbar_icon = v == "1",
                     "default_focus_search" => s.default_focus_search = v == "1",
@@ -206,6 +219,7 @@ impl Storage {
     pub fn save_settings(&self, s: &AppSettings) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let pairs = [
+            ("confirm_delete", if s.confirm_delete { "1" } else { "0" }.to_string()),
             ("theme_mode", s.theme_mode.clone()),
             ("window_position", s.window_position.clone()),
             ("last_x", s.last_x.to_string()),
@@ -250,6 +264,7 @@ impl Storage {
 
     /// 按历史上限与保留天数清理超限未收藏记录
     pub fn prune_history(&self, max_count: i32, retention_days: i32) -> Result<(), String> {
+        self.purge_expired_deleted(300_000, 200)?;
         let mut files = Vec::new();
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -259,7 +274,7 @@ impl Storage {
                 let mut stmt = tx
                     .prepare(
                         "SELECT id, image_path, thumb_path FROM clips
-                         WHERE pinned = 0 AND updated_at < ?1",
+                         WHERE pinned = 0 AND deleted_at = 0 AND updated_at < ?1",
                     )
                     .map_err(|e| e.to_string())?;
                 let rows: Vec<(i64, String, String)> = stmt
@@ -277,7 +292,7 @@ impl Storage {
                 let mut stmt = tx
                     .prepare(
                         "SELECT id, image_path, thumb_path FROM clips
-                         WHERE pinned = 0
+                         WHERE pinned = 0 AND deleted_at = 0
                          ORDER BY updated_at DESC
                          LIMIT -1 OFFSET ?1",
                     )
@@ -337,7 +352,11 @@ impl Storage {
     }
 
     /// 写入或置顶纯文本记录
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn upsert_text(&self, text: &str, source_app: &str) -> Result<i64, String> {
+        self.upsert_text_with_exe(text, source_app, "")
+    }
+    pub fn upsert_text_with_exe(&self, text: &str, source_app: &str, source_exe: &str) -> Result<i64, String> {
         let now = Local::now().timestamp_millis();
         let hash = Self::sha256_hex(format!("text:{text}").as_bytes());
         let preview = Self::make_preview(text, 240);
@@ -350,24 +369,28 @@ impl Storage {
             })
         {
             conn.execute(
-                "UPDATE clips SET updated_at = ?1, source_app = ?2 WHERE id = ?3",
-                params![now, source_app, existing_id],
+                "UPDATE clips SET updated_at = ?1, source_app = ?2, source_exe = CASE WHEN ?4 != '' THEN ?4 ELSE source_exe END, deleted_at = 0 WHERE id = ?3",
+                params![now, source_app, existing_id, source_exe],
             )
             .map_err(|e| e.to_string())?;
             return Ok(existing_id);
         }
 
         conn.execute(
-            "INSERT INTO clips (kind, content, preview, hash, char_count, source_app, created_at, updated_at)
-             VALUES ('text', ?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![text, preview, hash, char_count, source_app, now],
+            "INSERT INTO clips (kind, content, preview, hash, char_count, source_app, created_at, updated_at, source_exe, sub_kind)
+             VALUES ('text', ?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)",
+            params![text, preview, hash, char_count, source_app, now, source_exe, detect_text_sub_kind(text)],
         )
         .map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid())
     }
 
     /// 写入或置顶文件列表记录
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn upsert_files(&self, paths: &[String], source_app: &str) -> Result<i64, String> {
+        self.upsert_files_with_exe(paths, source_app, "")
+    }
+    pub fn upsert_files_with_exe(&self, paths: &[String], source_app: &str, source_exe: &str) -> Result<i64, String> {
         let now = Local::now().timestamp_millis();
         let joined = paths.join("\n");
         let hash = Self::sha256_hex(format!("files:{joined}").as_bytes());
@@ -395,30 +418,35 @@ impl Storage {
             })
         {
             conn.execute(
-                "UPDATE clips SET updated_at = ?1, source_app = ?2 WHERE id = ?3",
-                params![now, source_app, existing_id],
+                "UPDATE clips SET updated_at = ?1, source_app = ?2, source_exe = CASE WHEN ?4 != '' THEN ?4 ELSE source_exe END, deleted_at = 0 WHERE id = ?3",
+                params![now, source_app, existing_id, source_exe],
             )
             .map_err(|e| e.to_string())?;
             return Ok(existing_id);
         }
 
         conn.execute(
-            "INSERT INTO clips (kind, content, preview, hash, char_count, source_app, created_at, updated_at)
-             VALUES ('files', ?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![joined, preview, hash, paths.len() as i32, source_app, now],
+            "INSERT INTO clips (kind, content, preview, hash, char_count, source_app, created_at, updated_at, source_exe)
+             VALUES ('files', ?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+            params![joined, preview, hash, paths.len() as i32, source_app, now, source_exe],
         )
         .map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid())
     }
 
     /// 写入或置顶图片记录，返回 (记录ID, 原图路径, 是否为新图片需触发OCR)
-    pub fn upsert_image(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn upsert_image(&self, rgba: &[u8], raw_png: Option<&[u8]>, width: u32, height: u32, source_app: &str) -> Result<(i64, PathBuf, bool), String> {
+        self.upsert_image_with_exe(rgba, raw_png, width, height, source_app, "")
+    }
+    pub fn upsert_image_with_exe(
         &self,
         rgba: &[u8],
         raw_png: Option<&[u8]>,
         width: u32,
         height: u32,
         source_app: &str,
+        source_exe: &str,
     ) -> Result<(i64, PathBuf, bool), String> {
         let now = Local::now().timestamp_millis();
         let hash = Self::sha256_hex(raw_png.unwrap_or(rgba));
@@ -432,8 +460,8 @@ impl Storage {
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
             ) {
                 conn.execute(
-                    "UPDATE clips SET updated_at = ?1, source_app = ?2 WHERE id = ?3",
-                    params![now, source_app, existing_id],
+                    "UPDATE clips SET updated_at = ?1, source_app = ?2, source_exe = CASE WHEN ?4 != '' THEN ?4 ELSE source_exe END, deleted_at = 0 WHERE id = ?3",
+                    params![now, source_app, existing_id, source_exe],
                 )
                 .map_err(|e| e.to_string())?;
                 if Path::new(&img_path).is_file() && Path::new(&thumb_path).is_file() {
@@ -478,8 +506,8 @@ impl Storage {
             return Ok((id, image_path, needs_ocr));
         }
         conn.execute(
-            "INSERT INTO clips (kind, content, preview, hash, image_path, thumb_path, width, height, source_app, created_at, updated_at)
-             VALUES ('image', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            "INSERT INTO clips (kind, content, preview, hash, image_path, thumb_path, width, height, source_app, created_at, updated_at, source_exe)
+             VALUES ('image', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
             params![
                 img_str,
                 preview,
@@ -489,7 +517,8 @@ impl Storage {
                 width as i32,
                 height as i32,
                 source_app,
-                now
+                now,
+                source_exe
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -518,7 +547,7 @@ impl Storage {
     ) -> Result<(Vec<ClipItem>, usize), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let kw = keyword.to_lowercase();
-        let mut conditions = Vec::new();
+        let mut conditions = vec!["deleted_at = 0".to_string()];
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
         if matches!(range, "favorite" | "pinned") {
             conditions.push("pinned = 1".to_string());
@@ -531,8 +560,8 @@ impl Storage {
         if !kw.is_empty() {
             values.push(kw.clone().into());
             let n = values.len();
-            match_column = format!("match_window_icase(content, ocr_text, ?{n})");
-            conditions.push(format!("(contains_icase(content, ?{n}) OR contains_icase(ocr_text, ?{n}) OR contains_icase(source_app, ?{n}))"));
+            match_column = format!("match_window_icase(content, ocr_text, note, ?{n})");
+            conditions.push(format!("(contains_icase(content, ?{n}) OR contains_icase(ocr_text, ?{n}) OR contains_icase(source_app, ?{n}) OR contains_icase(note, ?{n}))"));
             if keyword.chars().count() >= 3 && !kw.contains('\0') {
                 // 双引号转义为 FTS 短语，所有符号都按字面值处理。
                 values.push(format!("\"{}\"", keyword.replace('"', "\"\"")).into());
@@ -548,7 +577,7 @@ impl Storage {
             "SELECT id, kind,
              CASE WHEN kind = 'files' THEN substr(content, 1, 32768)
                   WHEN kind = 'text' AND char_count <= 64 THEN substr(content, 1, 64) ELSE '' END,
-             preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, {match_column}
+             preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, {match_column}, sub_kind, note, source_exe
              FROM clips{filter} ORDER BY updated_at DESC, id DESC LIMIT ?{}", values.len());
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
@@ -558,6 +587,7 @@ impl Storage {
                 |r| {
                     Ok(ClipItem {
                         match_source: r.get(13)?,
+                        sub_kind: r.get(14)?, note: r.get(15)?, source_exe: r.get(16)?,
                         id: r.get(0)?,
                         kind: r.get(1)?,
                         content: r.get(2)?,
@@ -588,8 +618,8 @@ impl Storage {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, kind, content, preview, ocr_text, image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at
-                 FROM clips WHERE id = ?1",
+                "SELECT id, kind, content, preview, ocr_text, image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, sub_kind, note, source_exe
+                 FROM clips WHERE id = ?1 AND deleted_at = 0",
             )
             .map_err(|e| e.to_string())?;
 
@@ -597,6 +627,7 @@ impl Storage {
             .query_map(params![id], |r| {
                 Ok(ClipItem {
                     match_source: String::new(),
+                    sub_kind: r.get(13)?, note: r.get(14)?, source_exe: r.get(15)?,
                     id: r.get(0)?,
                     kind: r.get(1)?,
                     content: r.get(2)?,
@@ -629,6 +660,7 @@ impl Storage {
     }
 
     /// 删除单条记录并清理磁盘关联图片
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn delete(&self, id: i64) -> Result<(), String> {
         let paths: Option<(String, String)> = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -722,6 +754,7 @@ impl Storage {
     }
 
     /// 清空所有未收藏记录并清理对应图片
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_unpinned(&self) -> Result<(), String> {
         let paths: Vec<(String, String)> = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -751,185 +784,179 @@ impl Storage {
         self.conn
             .lock()
             .ok()
-            .and_then(|c| c.query_row("SELECT COUNT(*) FROM clips", [], |r| r.get::<_, i64>(0)).ok())
+            .and_then(|c| c.query_row("SELECT COUNT(*) FROM clips WHERE deleted_at = 0", [], |r| r.get::<_, i64>(0)).ok())
             .unwrap_or(0) as usize
+    }
+
+    pub fn update_note(&self, id: i64, note: &str) -> Result<(), String> {
+        self.conn.lock().map_err(|e| e.to_string())?.execute("UPDATE clips SET note = ?1 WHERE id = ?2 AND deleted_at = 0", params![note.trim(),id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn soft_delete(&self, id: i64) -> Result<bool, String> {
+        self.conn.lock().map_err(|e| e.to_string())?.execute("UPDATE clips SET deleted_at = ?1 WHERE id = ?2 AND deleted_at = 0", params![next_delete_batch_token(),id]).map(|n| n > 0).map_err(|e| e.to_string())
+    }
+
+    pub fn soft_clear_unpinned(&self) -> Result<usize, String> {
+        self.conn.lock().map_err(|e| e.to_string())?.execute("UPDATE clips SET deleted_at = ?1 WHERE pinned = 0 AND deleted_at = 0", params![next_delete_batch_token()]).map_err(|e| e.to_string())
+    }
+
+    pub fn count_unpinned_active(&self) -> usize {
+        self.conn.lock().ok().and_then(|c| c.query_row("SELECT COUNT(*) FROM clips WHERE pinned = 0 AND deleted_at = 0", [], |r| r.get(0)).ok()).unwrap_or(0)
+    }
+
+    pub fn can_undo_delete(&self) -> bool {
+        self.conn.lock().ok().and_then(|c| c.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE deleted_at > ?1)", [Local::now().timestamp_millis()-300_000], |r| r.get(0)).ok()).unwrap_or(false)
+    }
+
+    pub fn undo_last_delete(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("UPDATE clips SET deleted_at = 0 WHERE deleted_at > ?1 AND deleted_at = (SELECT MAX(deleted_at) FROM clips)", [Local::now().timestamp_millis()-300_000]).map_err(|e| e.to_string())
+    }
+
+    pub fn purge_expired_deleted(&self, max_age_ms: i64, max_keep: usize) -> Result<usize, String> {
+        let (paths, removed) = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let cutoff = Local::now().timestamp_millis().saturating_sub(max_age_ms);
+            // 容量按完整批次回收；最新超大清空批次保留到过期，避免只恢复半批。
+            let predicate = "deleted_at > 0 AND (deleted_at <= ?1 OR ?2 = 0 OR (deleted_at < (SELECT MAX(deleted_at) FROM clips) AND deleted_at <= COALESCE((SELECT deleted_at FROM clips WHERE deleted_at > 0 ORDER BY deleted_at DESC,id DESC LIMIT 1 OFFSET ?2),0)))";
+            let paths = tx.prepare(&format!("SELECT image_path,thumb_path FROM clips WHERE {predicate}")).map_err(|e| e.to_string())?
+                .query_map(params![cutoff,max_keep as i64], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+            let removed = tx.execute(&format!("DELETE FROM clips WHERE {predicate}"), params![cutoff,max_keep as i64]).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            (paths, removed)
+        };
+        for (image,thumb) in paths { self.remove_managed_file(&image); self.remove_managed_file(&thumb); }
+        Ok(removed)
+    }
+
+    pub fn ensure_app_icon(&self, source_exe: &str) -> Option<PathBuf> {
+        if source_exe.is_empty() || source_exe.starts_with(r"\\") || source_exe.starts_with("//") { return None; }
+        let path = Path::new(source_exe);
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) && path.is_file() { return Some(path.to_path_buf()); }
+        let hash = Self::sha256_hex(source_exe.to_lowercase().as_bytes());
+        let target = self.app_icons_dir.join(format!("app_{}.png", &hash[..24]));
+        if !target.is_file() {
+            let (w,h,pixels) = crate::clipboard::extract_exe_icon_rgba(path)?;
+            image::save_buffer(&target, &pixels, w, h, image::ColorType::Rgba8).ok()?;
+        }
+        Some(target)
     }
 
     /// 只读扫描并导入本机原 EcoPaste 的历史记录与收藏夹（幂等去重，不修改原库）
     pub fn import_from_ecopaste(&self) -> Result<ImportReport, String> {
-        let eco_dir = detect_ecopaste_data_dir()
-            .ok_or_else(|| "未检测到本机 EcoPaste 数据库目录".to_string())?;
-        let eco_db = eco_dir.join("EcoPaste.db");
-        if !eco_db.exists() {
-            return Err(format!("未找到 EcoPaste 数据库文件: {}", eco_db.display()));
+        if let Some(root) = std::env::var_os("LOCALAPPDATA").and_then(|p| detect_modern_ecopaste_root_at(&PathBuf::from(p).join("com.ayangweb.eco-paste"))) {
+            return self.import_ecopaste_at(&root, true);
         }
-        let eco_images_dir = eco_dir.join("images");
+        let root = detect_ecopaste_data_dir().ok_or("未找到新版 clipboard.db 或旧版 EcoPaste.db，请检查 EcoPaste 存储目录")?;
+        self.import_ecopaste_at(&root, false)
+    }
 
-        let src_conn = Connection::open_with_flags(&eco_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| format!("只读打开 EcoPaste.db 失败: {e}"))?;
-
-        let mut stmt = src_conn
-            .prepare(
-                "SELECT type, value, search, width, height, favorite, CAST(createTime AS TEXT)
-                 FROM history
-                 ORDER BY createTime ASC",
-            )
-            .map_err(|e| format!("读取 EcoPaste history 表失败: {e}"))?;
-
-        struct EcoRow {
-            kind: String,
-            value: String,
-            search: String,
-            width: i32,
-            height: i32,
-            favorite: bool,
-            create_time: String,
-        }
-
-        let rows: Vec<EcoRow> = stmt
-            .query_map([], |r| {
-                Ok(EcoRow {
-                    kind: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                    value: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    search: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    width: r.get::<_, Option<i32>>(3)?.unwrap_or(0),
-                    height: r.get::<_, Option<i32>>(4)?.unwrap_or(0),
-                    favorite: r.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0,
-                    create_time: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                })
-            })
-            .map_err(|e| format!("查询 EcoPaste 记录失败: {e}"))?
-            .flatten()
-            .collect();
-
-        let total_scanned = rows.len();
-        let mut imported = 0usize;
-        let mut skipped = 0usize;
-
-        let mut dst = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = dst.transaction().map_err(|e| format!("开启事务失败: {e}"))?;
-
+    fn import_ecopaste_at(&self, root: &Path, modern: bool) -> Result<ImportReport, String> {
+        let db = root.join(if modern { "db/clipboard.db" } else { "EcoPaste.db" });
+        let src = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+        src.busy_timeout(std::time::Duration::from_millis(3000)).map_err(|e| e.to_string())?;
+        let sql = if modern {
+            "SELECT i.kind,COALESCE(i.sub_kind,''),i.content,COALESCE(i.search_text,''),COALESCE(i.summary,''),COALESCE(i.width,0),COALESCE(i.height,0),i.is_favorite,COALESCE(i.note,''),i.created_at,i.updated_at,COALESCE(a.name,''),COALESCE(i.source_app_id,''),COALESCE(a.icon_file,'') FROM clipboard_items i LEFT JOIN clipboard_apps a ON a.id = i.source_app_id ORDER BY i.created_at,i.rowid".to_string()
+        } else {
+            let columns = src.prepare("PRAGMA table_info(history)").map_err(|e| e.to_string())?.query_map([], |r| r.get::<_,String>(1)).map_err(|e| e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+            let note = if columns.iter().any(|c| c == "note") { "COALESCE(note,'')" } else { "''" };
+            let sub = if columns.iter().any(|c| c == "subtype") { "COALESCE(subtype,'')" } else { "''" };
+            format!("SELECT type,{sub},COALESCE(value,''),COALESCE(search,''),'',COALESCE(width,0),COALESCE(height,0),COALESCE(favorite,0),{note},CAST(createTime AS TEXT),CAST(createTime AS TEXT),'EcoPaste导入','','' FROM history ORDER BY createTime,rowid")
+        };
+        let mut statement = src.prepare(&sql).map_err(|e| format!("读取 EcoPaste 表失败: {e}"))?;
+        let mut rows = statement.query([]).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut report = ImportReport { imported: 0, skipped: 0, total_scanned: 0 };
         {
-            let mut insert_stmt = tx
-                .prepare(
-                    "INSERT OR IGNORE INTO clips
-                     (kind, content, preview, ocr_text, hash, image_path, thumb_path, width, height, char_count, source_app, pinned, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7, ?8, ?9, 'EcoPaste导入', ?10, ?11, ?11)",
-                )
-                .map_err(|e| e.to_string())?;
-
-            for row in rows {
-                let ts_ms = parse_ecopaste_time(&row.create_time);
-                let pinned = if row.favorite { 1i64 } else { 0i64 };
-
-                let inserted = match row.kind.as_str() {
-                    "text" | "html" | "rtf" => {
-                        let text = if row.kind == "text" {
-                            row.value
-                        } else if !row.search.trim().is_empty() {
-                            row.search
-                        } else {
-                            row.value
-                        };
-                        if text.trim().is_empty() {
-                            0
-                        } else {
-                            let hash = Self::sha256_hex(format!("text:{text}").as_bytes());
-                            let preview = Self::make_preview(&text, 240);
-                            let chars = text.chars().count() as i32;
-                            insert_stmt
-                                .execute(params![
-                                    "text", text, preview, "", hash, "", 0, 0, chars, pinned, ts_ms
-                                ])
-                                .unwrap_or(0)
-                        }
+            let mut insert = tx.prepare("INSERT INTO clips(kind,sub_kind,content,preview,ocr_text,note,hash,image_path,thumb_path,width,height,char_count,source_app,source_exe,pinned,deleted_at,created_at,updated_at)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,?10,?11,?12,?13,?14,0,?15,?16)
+                ON CONFLICT(hash) DO UPDATE SET deleted_at=0,pinned=MAX(clips.pinned,excluded.pinned),
+                note=CASE WHEN excluded.note!='' THEN excluded.note ELSE clips.note END,
+                sub_kind=CASE WHEN excluded.sub_kind!='' THEN excluded.sub_kind ELSE clips.sub_kind END,
+                ocr_text=CASE WHEN clips.ocr_text='' THEN excluded.ocr_text ELSE clips.ocr_text END,
+                source_app=CASE WHEN clips.source_app='' OR clips.source_app='EcoPaste导入' THEN excluded.source_app ELSE clips.source_app END,
+                source_exe=CASE WHEN clips.source_exe='' THEN excluded.source_exe ELSE clips.source_exe END,
+                updated_at=MAX(clips.updated_at,excluded.updated_at)").map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                report.total_scanned += 1;
+                let string = |n| row.get::<_,String>(n).map_err(|e| e.to_string());
+                let mut kind = string(0)?;
+                let mut sub = string(1)?;
+                let mut content = string(2)?;
+                let search = string(3)?;
+                let summary = string(4)?;
+                let width: i32 = row.get(5).map_err(|e| e.to_string())?;
+                let height: i32 = row.get(6).map_err(|e| e.to_string())?;
+                let pinned: i64 = row.get(7).map_err(|e| e.to_string())?;
+                let note = string(8)?;
+                let created = parse_ecopaste_time(&string(9)?);
+                let updated = parse_ecopaste_time(&string(10)?);
+                let source = string(11)?;
+                let mut source_exe = string(12)?;
+                let icon = string(13)?;
+                if modern && !icon.is_empty() {
+                    let icon_path = root.join("resources/app-icons").join(Path::new(&icon).file_name().unwrap_or_default());
+                    if icon_path.is_file() { source_exe = icon_path.to_string_lossy().into_owned(); }
+                }
+                if kind == "html" || kind == "rtf" { sub = kind.clone(); kind = "text".into(); }
+                let (hash,preview,image_path,ocr,chars) = match kind.as_str() {
+                    "text" => {
+                        if sub == "html" || sub == "rtf" { content = if !search.trim().is_empty() { search.clone() } else if !summary.trim().is_empty() { summary } else { content }; }
+                        if content.trim().is_empty() { report.skipped += 1; continue; }
+                        if sub.is_empty() { sub = detect_text_sub_kind(&content).into(); }
+                        (Self::sha256_hex(format!("text:{content}").as_bytes()),Self::make_preview(&content,240),String::new(),String::new(),content.chars().count() as i32)
                     }
                     "files" => {
-                        let paths = parse_json_string_array(&row.value);
-                        if paths.is_empty() {
-                            0
-                        } else {
-                            let joined = paths.join("\n");
-                            let hash = Self::sha256_hex(format!("files:{joined}").as_bytes());
-                            let names: Vec<String> = paths
-                                .iter()
-                                .take(4)
-                                .map(|p| {
-                                    Path::new(p)
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or(p)
-                                        .to_string()
-                                })
-                                .collect();
-                            let mut preview = names.join("\n");
-                            if paths.len() > 4 {
-                                preview.push_str(&format!("\n… 共 {} 个文件", paths.len()));
-                            }
-                            insert_stmt
-                                .execute(params![
-                                    "files",
-                                    joined,
-                                    preview,
-                                    "",
-                                    hash,
-                                    "",
-                                    0,
-                                    0,
-                                    paths.len() as i32,
-                                    pinned,
-                                    ts_ms
-                                ])
-                                .unwrap_or(0)
-                        }
+                        let paths = if modern { content.lines().filter(|p| !p.trim().is_empty()).map(str::to_owned).collect() } else { parse_json_string_array(&content) };
+                        if paths.is_empty() { report.skipped += 1; continue; }
+                        content = paths.join("\n");
+                        (Self::sha256_hex(format!("files:{content}").as_bytes()),Self::make_preview(&content,240),String::new(),String::new(),paths.len() as i32)
                     }
                     "image" => {
-                        let img_path = if Path::new(&row.value).is_absolute() {
-                            PathBuf::from(&row.value)
-                        } else {
-                            eco_images_dir.join(&row.value)
-                        };
-                        if !img_path.exists() {
-                            0
-                        } else {
-                            let img_str = img_path.to_string_lossy().to_string();
-                            let hash = Self::sha256_hex(format!("ecoimg:{img_str}").as_bytes());
-                            let preview = format!("图片 {} × {}", row.width, row.height);
-                            insert_stmt
-                                .execute(params![
-                                    "image",
-                                    img_str,
-                                    preview,
-                                    row.search.trim(),
-                                    hash,
-                                    img_str,
-                                    row.width,
-                                    row.height,
-                                    0,
-                                    pinned,
-                                    ts_ms
-                                ])
-                                .unwrap_or(0)
-                        }
+                        let path = if modern {
+                            let name = Path::new(&content).file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            let shard = name.get(..2).unwrap_or("00");
+                            root.join("resources/clipboard-images/origin").join(shard).join(name)
+                        } else if Path::new(&content).is_absolute() { PathBuf::from(&content) } else { root.join("images").join(&content) };
+                        if !path.is_file() { report.skipped += 1; continue; }
+                        content = path.to_string_lossy().into_owned();
+                        (Self::sha256_hex(format!("ecoimg:{content}").as_bytes()),format!("图片 {width} × {height}"),content.clone(),search,0)
                     }
-                    _ => 0,
+                    _ => { report.skipped += 1; continue; }
                 };
-
-                if inserted > 0 {
-                    imported += 1;
-                } else {
-                    skipped += 1;
-                }
+                let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE hash=?1)", [&hash], |r| r.get::<_,bool>(0)).map_err(|e| e.to_string())?;
+                insert.execute(params![kind,sub,content,preview,ocr,note.trim(),hash,image_path,width,height,chars,source,source_exe,pinned,created,updated]).map_err(|e| e.to_string())?;
+                if exists { report.skipped += 1; } else { report.imported += 1; }
             }
         }
-
-        tx.commit().map_err(|e| format!("提交导入事务失败: {e}"))?;
-        Ok(ImportReport {
-            imported,
-            skipped,
-            total_scanned,
-        })
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(report)
     }
+}
+
+static DELETE_BATCH: AtomicI64 = AtomicI64::new(0);
+fn next_delete_batch_token() -> i64 {
+    let now = Local::now().timestamp_millis();
+    DELETE_BATCH.fetch_max(now, Ordering::SeqCst);
+    DELETE_BATCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn detect_modern_ecopaste_root_at(package: &Path) -> Option<PathBuf> {
+    for env in ["prod", "dev"] {
+        let default = package.join(env);
+        if let Ok(json) = fs::read_to_string(default.join("storage.json")) {
+            if let Some(path) = extract_json_string_field(&json, "dataDir") {
+                let path = PathBuf::from(path);
+                if path.join("db/clipboard.db").is_file() { return Some(path); }
+            }
+        }
+        if default.join("db/clipboard.db").is_file() { return Some(default); }
+    }
+    None
 }
 
 /// 从 %APPDATA%\com.ayangweb.EcoPaste\.store.json 中自动探测 EcoPaste 真实数据目录
@@ -1002,8 +1029,8 @@ pub(crate) fn match_range_icase(text: &str, keyword: &str) -> Option<(usize, usi
     None
 }
 
-fn match_window_icase(content: &str, ocr: &str, keyword: &str) -> String {
-    for text in [content, ocr] {
+fn match_window_icase(content: &str, ocr: &str, note: &str, keyword: &str) -> String {
+    for text in [note, content, ocr] {
         if let Some((start, end)) = match_range_icase(text, keyword) {
             let left = text[..start].char_indices().rev().nth(47).map_or(0, |x| x.0);
             let right = text[end..].char_indices().nth(48).map_or(text.len(), |x| end + x.0);
@@ -1013,7 +1040,15 @@ fn match_window_icase(content: &str, ocr: &str, keyword: &str) -> String {
     String::new()
 }
 
+fn ensure_column(conn: &Connection, column: &str, declaration: &str) -> rusqlite::Result<()> {
+    let columns = conn.prepare("PRAGMA table_info(clips)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|name| name == column) { conn.execute_batch(&format!("ALTER TABLE clips ADD COLUMN {column} {declaration}"))?; }
+    Ok(())
+}
+
 fn initialize_search(conn: &Connection) -> rusqlite::Result<()> {
+    for column in ["sub_kind", "note", "source_exe"] { ensure_column(conn, column, "TEXT NOT NULL DEFAULT ''")?; }
+    ensure_column(conn, "deleted_at", "INTEGER NOT NULL DEFAULT 0")?;
     conn.create_scalar_function("contains_icase", 2,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
@@ -1021,28 +1056,40 @@ fn initialize_search(conn: &Connection) -> rusqlite::Result<()> {
             let needle = ctx.get::<String>(1)?;
             Ok(text.to_lowercase().contains(&needle.to_lowercase()))
         })?;
-    conn.create_scalar_function("match_window_icase", 3,
+    conn.create_scalar_function("match_window_icase", 4,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| Ok(match_window_icase(ctx.get_raw(0).as_str()?, ctx.get_raw(1).as_str()?, ctx.get_raw(2).as_str()?)))?;
+        |ctx| Ok(match_window_icase(ctx.get_raw(0).as_str()?, ctx.get_raw(1).as_str()?, ctx.get_raw(2).as_str()?, ctx.get_raw(3).as_str()?)))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < 1 {
+    if version < 2 {
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch("CREATE VIRTUAL TABLE clips_fts USING fts5(content, ocr_text, source_app, content='clips', content_rowid='id', tokenize='trigram');
+        tx.execute_batch("DROP TRIGGER IF EXISTS clips_ai; DROP TRIGGER IF EXISTS clips_ad; DROP TRIGGER IF EXISTS clips_au;
+            DROP TABLE IF EXISTS clips_fts;
+            CREATE VIRTUAL TABLE clips_fts USING fts5(content, ocr_text, source_app, note, content='clips', content_rowid='id', tokenize='trigram');
             CREATE TRIGGER clips_ai AFTER INSERT ON clips BEGIN
-                INSERT INTO clips_fts(rowid, content, ocr_text, source_app) VALUES(new.id, new.content, new.ocr_text, new.source_app);
+                INSERT INTO clips_fts(rowid,content,ocr_text,source_app,note) VALUES(new.id,new.content,new.ocr_text,new.source_app,new.note);
             END;
             CREATE TRIGGER clips_ad AFTER DELETE ON clips BEGIN
-                INSERT INTO clips_fts(clips_fts, rowid, content, ocr_text, source_app) VALUES('delete', old.id, old.content, old.ocr_text, old.source_app);
+                INSERT INTO clips_fts(clips_fts,rowid,content,ocr_text,source_app,note) VALUES('delete',old.id,old.content,old.ocr_text,old.source_app,old.note);
             END;
-            CREATE TRIGGER clips_au AFTER UPDATE OF content, ocr_text, source_app ON clips BEGIN
-                INSERT INTO clips_fts(clips_fts, rowid, content, ocr_text, source_app) VALUES('delete', old.id, old.content, old.ocr_text, old.source_app);
-                INSERT INTO clips_fts(rowid, content, ocr_text, source_app) VALUES(new.id, new.content, new.ocr_text, new.source_app);
+            CREATE TRIGGER clips_au AFTER UPDATE OF content,ocr_text,source_app,note ON clips BEGIN
+                INSERT INTO clips_fts(clips_fts,rowid,content,ocr_text,source_app,note) VALUES('delete',old.id,old.content,old.ocr_text,old.source_app,old.note);
+                INSERT INTO clips_fts(rowid,content,ocr_text,source_app,note) VALUES(new.id,new.content,new.ocr_text,new.source_app,new.note);
             END;
-            CREATE INDEX idx_clips_page ON clips(updated_at DESC, id DESC);
-            CREATE INDEX idx_clips_kind_page ON clips(kind, updated_at DESC, id DESC);
-            CREATE INDEX idx_clips_pinned_page ON clips(pinned, updated_at DESC, id DESC);
-            INSERT INTO clips_fts(clips_fts) VALUES('rebuild');
-            PRAGMA user_version = 1;")?;
+            DROP INDEX IF EXISTS idx_clips_page; DROP INDEX IF EXISTS idx_clips_kind_page; DROP INDEX IF EXISTS idx_clips_pinned_page;
+            CREATE INDEX idx_clips_page ON clips(deleted_at,updated_at DESC,id DESC);
+            CREATE INDEX idx_clips_kind_page ON clips(deleted_at,kind,updated_at DESC,id DESC);
+            CREATE INDEX idx_clips_pinned_page ON clips(deleted_at,pinned,updated_at DESC,id DESC);
+            CREATE INDEX IF NOT EXISTS idx_clips_deleted_at ON clips(deleted_at) WHERE deleted_at > 0;
+            INSERT INTO clips_fts(clips_fts) VALUES('rebuild'); PRAGMA user_version = 2;")?;
+        {
+            let mut rows = tx.prepare("SELECT id,content FROM clips WHERE kind = 'text' AND sub_kind = ''")?;
+            let mut rows = rows.query([])?;
+            while let Some(row) = rows.next()? {
+                let content: String = row.get(1)?;
+                let kind = detect_text_sub_kind(&content);
+                if !kind.is_empty() { tx.execute("UPDATE clips SET sub_kind = ?1 WHERE id = ?2", params![kind,row.get::<_,i64>(0)?])?; }
+            }
+        }
         tx.commit()?;
     }
     Ok(())
@@ -1058,6 +1105,134 @@ pub(crate) mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("storage-tests")
             .join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         Storage::open_at(root).unwrap()
+    }
+
+    #[test]
+    fn ecopaste_modern_clipboard_db_and_favorite_merge() {
+        let store = fixture();
+        let package = store.data_dir.join("package");
+        let custom = store.data_dir.join("EcoPasteData/prod");
+        fs::create_dir_all(package.join("prod")).unwrap();
+        fs::create_dir_all(custom.join("db")).unwrap();
+        fs::create_dir_all(custom.join("resources/clipboard-images/origin/ab")).unwrap();
+        fs::create_dir_all(custom.join("resources/app-icons")).unwrap();
+        fs::write(package.join("prod/storage.json"), serde_json::json!({"dataDir":custom}).to_string()).unwrap();
+        let image = custom.join("resources/clipboard-images/origin/ab/abcdef.png");
+        image::save_buffer(&image,&[1,2,3,255],1,1,image::ColorType::Rgba8).unwrap();
+        let icon = custom.join("resources/app-icons/chrome_icon.png");
+        fs::copy(&image,&icon).unwrap();
+        let src = Connection::open(custom.join("db/clipboard.db")).unwrap();
+        src.execute_batch("CREATE TABLE clipboard_apps(id TEXT PRIMARY KEY,name TEXT,icon_file TEXT);
+            CREATE TABLE clipboard_items(kind TEXT,sub_kind TEXT,content TEXT,search_text TEXT,summary TEXT,width INTEGER,height INTEGER,is_favorite INTEGER,note TEXT,created_at TEXT,updated_at TEXT,source_app_id TEXT);
+            INSERT INTO clipboard_apps VALUES('chrome.exe','Chrome','chrome_icon.png');
+            INSERT INTO clipboard_items VALUES('text','','secret','','',0,0,0,'','2025-01-01','2025-01-01','chrome.exe');
+            INSERT INTO clipboard_items VALUES('text','','secret','','',0,0,1,'国区ID密码','2025-01-02','2025-01-02','chrome.exe');
+            INSERT INTO clipboard_items VALUES('text','html','<b>plain</b>','plain','summary',0,0,0,'','2025-01-03','2025-01-03','chrome.exe');
+            INSERT INTO clipboard_items VALUES('image','','abcdef.png','image OCR','',1,1,0,'','2025-01-04','2025-01-04','chrome.exe');
+            INSERT INTO clipboard_items VALUES('files','','C:/one.txt' || char(10) || 'C:/two.txt','','',0,0,0,'','2025-01-05','2025-01-05','chrome.exe');").unwrap();
+        assert_eq!(detect_modern_ecopaste_root_at(&package),Some(custom.clone()));
+        let existing = store.upsert_text("secret", "").unwrap();
+        store.soft_delete(existing).unwrap();
+        assert_eq!(store.import_ecopaste_at(&custom,true).unwrap().total_scanned,5);
+        let item = store.get_by_id(existing).unwrap().unwrap();
+        assert!(item.pinned);
+        assert_eq!(item.note,"国区ID密码");
+        assert_eq!(item.source_app,"Chrome");
+        assert_eq!(Path::new(&item.source_exe),icon);
+        assert_eq!(store.query("all","","国区ID密码",80).unwrap().0[0].id,existing);
+        assert_eq!(store.query("all","","plain",80).unwrap().0[0].sub_kind,"html");
+        let images = store.query("all","image","",80).unwrap().0;
+        assert_eq!(Path::new(&images[0].image_path),image);
+        assert_eq!(store.import_ecopaste_at(&custom,true).unwrap().imported,0);
+        assert_eq!(store.total_count(),4);
+        assert_eq!(store.query("all","files","",80).unwrap().0[0].content,"C:/one.txt\nC:/two.txt");
+    }
+
+    #[test]
+    fn legacy_ecopaste_duplicate_preserves_favorite_and_note() {
+        let store = fixture();
+        let root = store.data_dir.join("legacy");
+        fs::create_dir_all(&root).unwrap();
+        let src = Connection::open(root.join("EcoPaste.db")).unwrap();
+        src.execute_batch("CREATE TABLE history(type TEXT,value TEXT,search TEXT,width INTEGER,height INTEGER,favorite INTEGER,createTime TEXT,note TEXT,subtype TEXT);
+            INSERT INTO history VALUES('text','password','',0,0,0,'2025-01-01','','');
+            INSERT INTO history VALUES('text','password','',0,0,1,'2025-01-02','旧库备注','');").unwrap();
+        store.import_ecopaste_at(&root,false).unwrap();
+        let row = &store.query("favorite","","",80).unwrap().0[0];
+        assert_eq!(row.note,"旧库备注");
+        assert_eq!(store.total_count(),1);
+        store.update_note(row.id,"修改后的备注").unwrap();
+        assert_eq!(store.query("all","","修改后的",80).unwrap().1,1);
+    }
+
+    #[test]
+    fn soft_delete_buffer_multi_step_undo_revive_and_purge() {
+        let store = fixture();
+        let text = store.upsert_text("keep note","test").unwrap();
+        store.update_note(text,"备注").unwrap();
+        let (img,path,_) = store.upsert_image(&[1,2,3,255],None,1,1,"test").unwrap();
+        let thumb = store.get_by_id(img).unwrap().unwrap().thumb_path;
+        store.soft_delete(text).unwrap();
+        assert_eq!(store.query("all","","keep",80).unwrap().1,0);
+        assert!(store.get_by_id(text).unwrap().is_none());
+        assert_eq!(store.soft_clear_unpinned().unwrap(),1);
+        assert!(path.exists() && Path::new(&thumb).exists());
+        assert_eq!(store.undo_last_delete().unwrap(),1);
+        assert!(store.get_by_id(img).unwrap().is_some());
+        assert!(store.get_by_id(text).unwrap().is_none());
+        assert_eq!(store.undo_last_delete().unwrap(),1);
+        assert_eq!(store.get_by_id(text).unwrap().unwrap().note,"备注");
+        store.toggle_pin(text).unwrap();
+        store.soft_delete(text).unwrap();
+        assert_eq!(store.upsert_text("keep note","new").unwrap(),text);
+        assert!(store.get_by_id(text).unwrap().unwrap().pinned);
+        assert_eq!(store.get_by_id(text).unwrap().unwrap().note,"备注");
+        store.update_note(img,"图片备注").unwrap();
+        store.soft_delete(img).unwrap();
+        assert_eq!(store.upsert_image(&[1,2,3,255],None,1,1,"test").unwrap().0,img);
+        assert_eq!(store.get_by_id(img).unwrap().unwrap().note,"图片备注");
+        store.soft_delete(img).unwrap();
+        assert_eq!(store.purge_expired_deleted(0,0).unwrap(),1);
+        assert!(!path.exists() && !Path::new(&thumb).exists());
+        assert_eq!(store.undo_last_delete().unwrap(),0);
+        store.soft_delete(text).unwrap();
+        store.conn.lock().unwrap().execute("UPDATE clips SET deleted_at=1 WHERE id=?1",[text]).unwrap();
+        assert_eq!(store.undo_last_delete().unwrap(),0);
+    }
+
+    #[test]
+    fn large_clear_is_never_partially_restored() {
+        let store = fixture();
+        for n in 0..250 { store.upsert_text(&format!("batch {n}"),"test").unwrap(); }
+        assert_eq!(store.soft_clear_unpinned().unwrap(),250);
+        assert_eq!(store.purge_expired_deleted(300_000,200).unwrap(),0);
+        assert_eq!(store.undo_last_delete().unwrap(),250);
+    }
+
+    #[test]
+    fn text_sub_kind_and_relative_time_formatting() {
+        use chrono::TimeZone;
+        for text in ["HTTPS://example.org","ftp://a","file://C:/a","www.example.com"] { assert_eq!(detect_text_sub_kind(text),"url"); }
+        for text in ["a+b@example.com","中文@host.cn"] { assert_eq!(detect_text_sub_kind(text),"email"); }
+        for text in ["#abc","#abcd","#aabbccdd","rgb(1,2,3)","rgba(1,2,3,0.5)","hsl(120,100%,50%)","hsla(240,100%,50%,50%)"] { assert_eq!(detect_text_sub_kind(text),"color","{text}"); }
+        for text in ["#mm9yMfOfjf","http://","www..","a..b@c.com","a@b@c.com","rgb(1,2,3);x","hsl(nan,0%,0%)",r"\\server\share","one\ntwo"] { assert_eq!(detect_text_sub_kind(text),"","{text}"); }
+        assert_eq!(crate::content::parse_css_color("hsl(120,100%,50%)"),Some((0,255,0,255)));
+        assert_eq!(detect_text_sub_kind(std::env::current_exe().unwrap().to_str().unwrap()),"path");
+        let now = Local.with_ymd_and_hms(2026,12,4,12,0,0).unwrap();
+        for seconds in 45..=59 { assert_eq!(crate::format_relative_time_at(now.timestamp_millis()-seconds*1000,now),"刚刚"); }
+        assert_eq!(crate::format_relative_time_at(Local.with_ymd_and_hms(2025,10,12,10,16,0).unwrap().timestamp_millis(),now),"2025-10-12 10:16");
+    }
+
+    #[test]
+    fn schema_v1_migrates_notes_and_subtypes_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE clips(id INTEGER PRIMARY KEY,kind TEXT,content TEXT,ocr_text TEXT,source_app TEXT,updated_at INTEGER,pinned INTEGER);
+            INSERT INTO clips VALUES(1,'text','https://example.org','','test',0,0);
+            CREATE INDEX idx_clips_page ON clips(updated_at); PRAGMA user_version=1;").unwrap();
+        initialize_search(&conn).unwrap(); initialize_search(&conn).unwrap();
+        assert_eq!(conn.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(conn.query_row("SELECT sub_kind FROM clips WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"url");
+        assert!(conn.query_row("SELECT sql FROM sqlite_master WHERE name='idx_clips_page'",[],|r|r.get::<_,String>(0)).unwrap().contains("deleted_at"));
     }
 
     #[test]

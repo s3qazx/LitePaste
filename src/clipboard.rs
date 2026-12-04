@@ -76,10 +76,12 @@ pub enum ClipboardSnapshot {
     Text {
         text: String,
         source_app: String,
+        source_exe: String,
     },
     Files {
         paths: Vec<String>,
         source_app: String,
+        source_exe: String,
     },
     Image {
         rgba: Vec<u8>,
@@ -87,6 +89,7 @@ pub enum ClipboardSnapshot {
         width: u32,
         height: u32,
         source_app: String,
+        source_exe: String,
     },
 }
 
@@ -105,18 +108,21 @@ pub fn take_ignore_next_update() -> bool {
 }
 
 /// 获取指定窗口（或当前前台窗口）的进程名
-pub fn get_window_process_name(hwnd: HWND) -> String {
+#[allow(dead_code)] // 保留原进程名查询接口。
+pub fn get_window_process_name(hwnd: HWND) -> String { get_window_process_info(hwnd).0 }
+
+pub fn get_window_process_info(hwnd: HWND) -> (String, String) {
     if hwnd.0.is_null() {
-        return String::new();
+        return (String::new(), String::new());
     }
     unsafe {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
-            return String::new();
+            return (String::new(), String::new());
         }
         let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return String::new();
+            return (String::new(), String::new());
         };
         let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
@@ -128,14 +134,15 @@ pub fn get_window_process_name(hwnd: HWND) -> String {
         );
         let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
         if ok.is_err() || len == 0 {
-            return String::new();
+            return (String::new(), String::new());
         }
         let full = String::from_utf16_lossy(&buf[..len as usize]);
-        Path::new(&full)
+        let name = Path::new(&full)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
-            .to_string()
+            .to_string();
+        (name, full)
     }
 }
 
@@ -224,23 +231,23 @@ fn read_image_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn image_snapshot(bytes: &[u8], source_app: String) -> Option<ClipboardSnapshot> {
+fn image_snapshot(bytes: &[u8], source_app: String, source_exe: String) -> Option<ClipboardSnapshot> {
     if bytes.len() > IMAGE_LIMIT { return None; }
     let raw_png = png_dimensions(bytes).map(|_| bytes.to_vec());
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let (w,h) = reader.into_dimensions().ok()?;
     if w == 0 || h == 0 || w > 16384 || h > 16384 || w as usize * h as usize * 4 > IMAGE_LIMIT { return None; }
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    Some(ClipboardSnapshot::Image { rgba: img.into_raw(), width: w, height: h, raw_png, source_app })
+    Some(ClipboardSnapshot::Image { rgba: img.into_raw(), width: w, height: h, raw_png, source_app, source_exe })
 }
 pub fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
-    let fg = get_window_process_name(unsafe { GetForegroundWindow() });
+    let (fg, fg_exe) = get_window_process_info(unsafe { GetForegroundWindow() });
     let owner = unsafe { GetClipboardOwner() }.unwrap_or_default();
-    let owner_name = get_window_process_name(owner);
+    let (owner_name, owner_exe) = get_window_process_info(owner);
     if [fg.as_str(), owner_name.as_str()].iter().any(|n| BLOCKED_APPS.iter().any(|b| n.eq_ignore_ascii_case(b))) { return None; }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)); }
-    let source_app = if !owner_name.is_empty() && pid != std::process::id() { owner_name } else { fg };
+    let (source_app, source_exe) = if !owner_name.is_empty() && pid != std::process::id() { (owner_name, owner_exe) } else { (fg, fg_exe) };
     let (files, text, png, dib) = unsafe {
         let _guard = open_clipboard_with_retry(HWND::default())?;
         if has_privacy_exclusion() { return None; }
@@ -252,20 +259,20 @@ pub fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
     if let Some(paths) = files.as_deref().and_then(read_hdrop_files) {
         if paths.len() == 1 && is_image_file_path(&paths[0]) && is_ephemeral_clipboard_image(&paths[0]) {
             if let Some(text) = text.as_deref().and_then(read_unicode_text) {
-                return Some(ClipboardSnapshot::Text { text, source_app });
+                return Some(ClipboardSnapshot::Text { text, source_app, source_exe });
             }
             if let Ok(bytes) = read_image_bytes(Path::new(&paths[0])) {
-                if let Some(img) = image_snapshot(&bytes, source_app.clone()) { return Some(img); }
+                if let Some(img) = image_snapshot(&bytes, source_app.clone(), source_exe.clone()) { return Some(img); }
             }
         }
-        return Some(ClipboardSnapshot::Files { paths, source_app });
+        return Some(ClipboardSnapshot::Files { paths, source_app, source_exe });
     }
-    if let Some(text) = text.as_deref().and_then(read_unicode_text) { return Some(ClipboardSnapshot::Text { text, source_app }); }
+    if let Some(text) = text.as_deref().and_then(read_unicode_text) { return Some(ClipboardSnapshot::Text { text, source_app, source_exe }); }
     if let Some(png) = png.filter(|p| png_dimensions(p).is_some()) {
-        if let Some(img) = image_snapshot(&png, source_app.clone()) { return Some(img); }
+        if let Some(img) = image_snapshot(&png, source_app.clone(), source_exe.clone()) { return Some(img); }
     }
     let (rgba,width,height) = read_dib_rgba(dib.as_deref()?)?;
-    Some(ClipboardSnapshot::Image { rgba, width, height, raw_png: None, source_app })
+    Some(ClipboardSnapshot::Image { rgba, width, height, raw_png: None, source_app, source_exe })
 }
 fn meaningful_text(text: String) -> Option<String> {
     if text.trim().is_empty() { None } else { Some(text) }
@@ -356,7 +363,7 @@ pub fn write_text_to_clipboard(text: &str) -> Result<(), String> {
 }
 pub fn write_image_file_to_clipboard(path: &Path) -> Result<(), String> {
     let bytes = read_image_bytes(path).map_err(|e| e.to_string())?;
-    let ClipboardSnapshot::Image { rgba, width:w, height:h, raw_png, .. } = image_snapshot(&bytes, String::new()).ok_or("无效或过大的图片")? else { unreachable!() };
+    let ClipboardSnapshot::Image { rgba, width:w, height:h, raw_png, .. } = image_snapshot(&bytes, String::new(), String::new()).ok_or("无效或过大的图片")? else { unreachable!() };
     let mut dib = vec![0u8;40+rgba.len()];
     let header = BITMAPINFOHEADER { biSize:40, biWidth:w as i32, biHeight:h as i32, biPlanes:1, biBitCount:32, biCompression:BI_RGB.0, biSizeImage:rgba.len() as u32, ..Default::default() };
     unsafe { ptr::write_unaligned(dib.as_mut_ptr() as *mut BITMAPINFOHEADER,header); }
@@ -473,6 +480,69 @@ pub fn suppress_start_menu() {
 }
 
 
+// Shell 图标及 GDI 位图各有独立所有权，任何错误分支均成对释放。
+pub fn extract_exe_icon_rgba(exe_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, GetDIBits, GetObjectW, DeleteObject, BITMAP, BITMAPINFO, HDC, DIB_RGB_COLORS};
+    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, HICON};
+    struct Icon(HICON);
+    impl Drop for Icon { fn drop(&mut self) { unsafe { let _ = DestroyIcon(self.0); } } }
+    struct Bitmaps(ICONINFO);
+    impl Drop for Bitmaps { fn drop(&mut self) { unsafe {
+        if !self.0.hbmColor.0.is_null() { let _ = DeleteObject(self.0.hbmColor); }
+        if !self.0.hbmMask.0.is_null() { let _ = DeleteObject(self.0.hbmMask); }
+    } } }
+    struct Dc(HDC);
+    impl Drop for Dc { fn drop(&mut self) { unsafe { ReleaseDC(HWND::default(), self.0); } } }
+    let path = exe_path.to_string_lossy();
+    if path.is_empty() || path.starts_with(r"\\") || path.starts_with("//") || !exe_path.is_file() { return None; }
+    let wide: Vec<u16> = exe_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let mut icon = None;
+        for size in [SHGFI_LARGEICON, SHGFI_SMALLICON] {
+            let mut info = SHFILEINFOW::default();
+            SHGetFileInfoW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | size);
+            if !info.hIcon.0.is_null() { icon = Some(Icon(info.hIcon)); break; }
+        }
+        let icon = icon?;
+        let mut bitmaps = Bitmaps(ICONINFO::default());
+        GetIconInfo(icon.0, &mut bitmaps.0).ok()?;
+        let mono = bitmaps.0.hbmColor.0.is_null();
+        let bitmap = if mono { bitmaps.0.hbmMask } else { bitmaps.0.hbmColor };
+        let mut dimensions = BITMAP::default();
+        if GetObjectW(bitmap, std::mem::size_of::<BITMAP>() as i32, Some((&mut dimensions as *mut BITMAP).cast())) == 0 { return None; }
+        let w = u32::try_from(dimensions.bmWidth).ok()?;
+        let full_h = u32::try_from(dimensions.bmHeight).ok()?;
+        let h = if mono { full_h / 2 } else { full_h };
+        if w == 0 || h == 0 || w > 256 || full_h > 512 { return None; }
+        let dc = Dc(GetDC(HWND::default()));
+        if dc.0.0.is_null() { return None; }
+        let read = |bitmap, height| {
+            let mut info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(height as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+            let mut pixels = vec![0u8; (w*height*4) as usize];
+            (GetDIBits(dc.0, bitmap, 0, height, Some(pixels.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS) == height as i32).then_some(pixels)
+        };
+        let mut pixels = read(bitmap, full_h)?;
+        let mask = if mono { Some(pixels[..(w*h*4) as usize].to_vec()) }
+            else if pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0) { read(bitmaps.0.hbmMask, h) } else { None };
+        if mono { pixels.drain(..(w*h*4) as usize); }
+        let zero_alpha = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel.swap(0,2);
+            if zero_alpha { pixel[3] = if mask.as_ref().map_or(pixel[..3].iter().any(|&c| c != 0), |m| m[i*4] == 0) { 255 } else { 0 }; }
+            else if pixel[3] > 0 { // Win32 彩色图标为预乘 alpha，转换成 image 库使用的直 alpha。
+                for c in 0..3 { pixel[c] = ((pixel[c] as u16 * 255) / pixel[3] as u16).min(255) as u8; }
+            }
+        }
+        let image = image::RgbaImage::from_raw(w,h,pixels)?;
+        let image = image::imageops::resize(&image,32,32,image::imageops::FilterType::Triangle);
+        Some((32,32,image.into_raw()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,6 +553,19 @@ mod tests {
         b.extend_from_slice(pixels);
         b
     }
+    #[test]
+    #[ignore = "需要 Windows Shell，验证应用图标和 GDI/USER 资源释放"]
+    fn application_icons_release_gdi_handles() {
+        use windows::Win32::System::Threading::{GetGuiResources, GetCurrentProcess, GR_GDIOBJECTS, GR_USEROBJECTS};
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(extract_exe_icon_rgba(&exe).unwrap().2.len(),32*32*4);
+        let count = || unsafe { (GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS),GetGuiResources(GetCurrentProcess(),GR_USEROBJECTS)) };
+        let before = count();
+        for _ in 0..40 { assert!(extract_exe_icon_rgba(&exe).is_some()); }
+        assert_eq!(count(),before);
+        assert!(extract_exe_icon_rgba(Path::new(r"\\server\missing.exe")).is_none());
+    }
+
     #[test]
     fn dib_bounds_and_compression() {
         for len in 0..40 { assert!(read_dib_rgba(&vec![0;len]).is_none()); }
@@ -542,7 +625,7 @@ mod tests {
         image.write_to(&mut output, image::ImageFormat::Png).unwrap();
         let bytes = output.into_inner();
         assert_eq!(png_dimensions(&bytes), Some((1,1)));
-        let ClipboardSnapshot::Image { raw_png, rgba, .. } = image_snapshot(&bytes, String::new()).unwrap() else { panic!() };
+        let ClipboardSnapshot::Image { raw_png, rgba, .. } = image_snapshot(&bytes, String::new(), String::new()).unwrap() else { panic!() };
         assert_eq!(raw_png.unwrap(), bytes);
         assert_eq!(rgba, [1,2,3,4]);
         let mut invalid = bytes;

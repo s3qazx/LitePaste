@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clipboard;
+mod content;
+use content::parse_css_color;
 mod icon;
 mod ocr;
 mod storage;
 mod win_hooks;
 
-use chrono::Local;
+use chrono::{Datelike, Local};
 use slint::{
     CloseRequestResponse, Color, ComponentHandle, Image, Model, ModelRc, PhysicalPosition,
     Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
@@ -28,6 +30,7 @@ const MAX_THUMB_CACHE: usize = 64;
 
 // 缩略图内存缓存（UI 主线程局部存储，隐藏窗口时统一清空释放像素内存）
 thread_local! {
+    static APP_ICON_CACHE: RefCell<HashMap<String, Option<Image>>> = RefCell::new(HashMap::new());
     static THUMB_CACHE: RefCell<HashMap<i64, Image>> = RefCell::new(HashMap::new());
 }
 
@@ -49,36 +52,41 @@ fn start_thumbnail_worker(storage: Storage, weak: slint::Weak<AppWindow>, visibl
     THUMB_WORKER.set(tx).expect("缩略图线程只能启动一次");
     std::thread::Builder::new().name("litepaste-thumb".into()).spawn(move || {
         while let Ok(item) = rx.recv() {
-            // 重新读取完整路径，列表里的 files 正文可能已截断。
-            let path = storage.get_by_id(item.id).ok().flatten()
-                .and_then(|current| storage.ensure_thumb_for_item(&current));
-            if let Some(path) = path {
-                let weak = weak.clone();
-                let visible = visible.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if visible.load(Ordering::Relaxed) {
-                        if let Some(app) = weak.upgrade() {
-                            let model = app.get_items();
-                            for index in 0..model.row_count() {
-                                if let Some(mut row) = model.row_data(index) {
-                                    if row.id as i64 == item.id {
-                                        if let Ok(image) = Image::load_from_path(&path) {
-                                            cache_thumbnail(item.id, image.clone());
-                                            row.thumb = image;
-                                            row.has_thumb = true;
-                                            model.set_row_data(index, row);
-                                        }
-                                        break;
+            let current = if item.kind == "text" { Some(item.clone()) } else { storage.get_by_id(item.id).ok().flatten() };
+            let path = current.as_ref().and_then(|current| storage.ensure_thumb_for_item(current));
+            let icon = current.as_ref().and_then(|current| storage.ensure_app_icon(&current.source_exe));
+            let weak = weak.clone();
+            let visible = visible.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if visible.load(Ordering::Relaxed) {
+                    if let Some(app) = weak.upgrade() {
+                        let icon = icon.and_then(|path| Image::load_from_path(&path).ok());
+                        if !item.source_exe.is_empty() {
+                            APP_ICON_CACHE.with(|cache| {
+                                let mut cache = cache.borrow_mut();
+                                if cache.len() >= MAX_THUMB_CACHE { cache.clear(); }
+                                cache.insert(item.source_exe.clone(), icon.clone());
+                            });
+                        }
+                        let model = app.get_items();
+                        for index in 0..model.row_count() {
+                            if let Some(mut row) = model.row_data(index) {
+                                if row.id as i64 == item.id {
+                                    if let Some(image) = path.as_ref().and_then(|path| Image::load_from_path(path).ok()) {
+                                        cache_thumbnail(item.id, image.clone());
+                                        row.thumb = image;
+                                        row.has_thumb = true;
                                     }
+                                    if let Some(icon) = icon { row.app_icon = icon; row.has_app_icon = true; }
+                                    model.set_row_data(index, row);
+                                    break;
                                 }
                             }
                         }
                     }
-                    if let Some(pending) = THUMB_PENDING.lock().unwrap().as_mut() { pending.remove(&item.id); }
-                });
-            } else if let Some(pending) = THUMB_PENDING.lock().unwrap().as_mut() {
-                pending.remove(&item.id);
-            }
+                }
+                if let Some(pending) = THUMB_PENDING.lock().unwrap().as_mut() { pending.remove(&item.id); }
+            });
         }
     }).expect("启动缩略图后台线程失败");
 }
@@ -92,6 +100,7 @@ fn cache_thumbnail(id: i64, image: Image) {
 }
 
 fn clear_thumb_cache() {
+    APP_ICON_CACHE.with(|c| c.borrow_mut().clear());
     THUMB_CACHE.with(|c| c.borrow_mut().clear());
 }
 
@@ -103,9 +112,12 @@ fn remove_thumb_cache(id: i64) {
 
 /// 格式化相对时间（刚刚 / N分钟前 / 小时前 / 月-日）
 fn format_relative_time(ts_ms: i64) -> String {
-    let now = Local::now().timestamp_millis();
-    let diff_sec = ((now - ts_ms) / 1000).max(0);
-    if diff_sec < 45 {
+    format_relative_time_at(ts_ms, Local::now())
+}
+
+fn format_relative_time_at(ts_ms: i64, now: chrono::DateTime<Local>) -> String {
+    let diff_sec = ((now.timestamp_millis() - ts_ms) / 1000).max(0);
+    if diff_sec < 60 {
         "刚刚".to_string()
     } else if diff_sec < 3600 {
         format!("{}分钟前", diff_sec / 60)
@@ -113,7 +125,7 @@ fn format_relative_time(ts_ms: i64) -> String {
         format!("{}小时前", diff_sec / 3600)
     } else {
         chrono::DateTime::from_timestamp_millis(ts_ms)
-            .map(|dt| dt.with_timezone(&Local).format("%m-%d %H:%M").to_string())
+            .map(|dt| { let local = dt.with_timezone(&Local); local.format(if local.year() == now.year() { "%m-%d %H:%M" } else { "%Y-%m-%d %H:%M" }).to_string() })
             .unwrap_or_else(|| "更早".to_string())
     }
 }
@@ -191,81 +203,6 @@ fn extract_match_snippet(content: &str, ocr_text: &str, keyword: &str) -> Option
     find_in(content).or_else(|| find_in(ocr_text))
 }
 
-/// 解析常见 CSS 颜色字面量（#RGB / #RGBA / #RRGGBB / #RRGGBBAA / rgb() / rgba()），用于卡片色块预览
-fn parse_css_color(raw: &str) -> Option<(u8, u8, u8, u8)> {
-    let s = raw.trim();
-    if s.is_empty() || s.len() > 40 || s.contains('\n') || s.contains('\r') {
-        return None;
-    }
-
-    if let Some(hex) = s.strip_prefix('#') {
-        let bytes = hex.as_bytes();
-        if !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        return match bytes.len() {
-            3 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                Some((r, g, b, 255))
-            }
-            4 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
-                Some((r, g, b, a))
-            }
-            6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                Some((r, g, b, 255))
-            }
-            8 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-                Some((r, g, b, a))
-            }
-            _ => None,
-        };
-    }
-
-    let lower = s.to_ascii_lowercase();
-    let inner = lower
-        .strip_prefix("rgba(")
-        .or_else(|| lower.strip_prefix("rgb("))?
-        .strip_suffix(')')?;
-    let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
-    if parts.len() != 3 && parts.len() != 4 {
-        return None;
-    }
-    let r = parts[0].parse::<u8>().ok()?;
-    let g = parts[1].parse::<u8>().ok()?;
-    let b = parts[2].parse::<u8>().ok()?;
-    let a = if parts.len() == 4 {
-        if let Some(pct) = parts[3].strip_suffix('%') {
-            let v = pct.trim().parse::<f32>().ok()?;
-            if !(0.0..=100.0).contains(&v) {
-                return None;
-            }
-            ((v / 100.0) * 255.0).round() as u8
-        } else {
-            let v = parts[3].parse::<f32>().ok()?;
-            if !(0.0..=1.0).contains(&v) {
-                return None;
-            }
-            (v * 255.0).round() as u8
-        }
-    } else {
-        255
-    };
-    Some((r, g, b, a))
-}
-
 /// 检测文件类记录引用的本地路径是否已全部失效（跳过 UNC 网络路径防止阻塞 UI）
 fn check_files_missing(content: &str) -> bool {
     let mut has_any = false;
@@ -284,7 +221,14 @@ fn check_files_missing(content: &str) -> bool {
 
 /// 将存储层 ClipItem 映射为 Slint UI 卡片模型（带缩略图内存缓存、搜索词高亮、色块与失效检测）
 fn to_card_data(item: &ClipItem, keyword: &str) -> ClipCardData {
-    let meta = format_item_meta(item);
+    let meta = match item.kind.as_str() {
+        "image" => format!("图片 · {}×{}",item.width,item.height),
+        "files" => format!("{} 个文件",item.char_count),
+        _ => match item.sub_kind.as_str() { "url" => "链接", "email" => "邮箱", "color" => "颜色", "path" => "路径", "html" => "HTML", "rtf" => "RTF", _ => "文本" }.into(),
+    };
+    let cached_icon = APP_ICON_CACHE.with(|cache| cache.borrow().get(&item.source_exe).cloned());
+    if !item.source_exe.is_empty() && cached_icon.is_none() { queue_thumbnail(item); }
+    let app_icon = cached_icon.flatten();
 
     let (has_thumb, thumb) = if item.kind == "image" || item.kind == "files" {
         let cached = THUMB_CACHE.with(|c| c.borrow().get(&item.id).cloned());
@@ -341,6 +285,11 @@ fn to_card_data(item: &ClipItem, keyword: &str) -> ClipCardData {
 
     ClipCardData {
         id: item.id as i32,
+        card_x: 0.0,
+        card_width: 0.0,
+        note: item.note.clone().into(),
+        has_app_icon: app_icon.is_some(),
+        app_icon: app_icon.unwrap_or_default(),
         card_y: 0.0,
         card_height: 0.0,
         kind: SharedString::from(item.kind.as_str()),
@@ -368,6 +317,7 @@ fn sync_settings_to_ui(win: &AppWindow, s: &AppSettings) {
     win.set_set_theme_mode(SharedString::from(if is_dark { "dark" } else { "light" }));
     win.invoke_apply_theme(is_dark);
     win.set_set_autostart(win_hooks::is_autostart_enabled());
+    win.set_set_confirm_delete(s.confirm_delete);
     win.set_set_blur_hide(s.blur_auto_hide);
     win.set_set_show_taskbar(s.show_taskbar_icon);
     win.set_set_window_position(SharedString::from(s.window_position.as_str()));
@@ -404,6 +354,7 @@ fn refresh_ui_list(app: &AppWindow, storage: &Storage) {
     let model = Rc::new(VecModel::from(cards));
     app.set_items(ModelRc::from(model));
     app.set_total_count(filtered_count as i32);
+    app.set_can_undo_delete(storage.can_undo_delete());
 
     let sel = app.get_selected_index();
     if len == 0 {
@@ -455,6 +406,8 @@ fn hide_and_trim(
     win_hooks::set_panel_visible(false);
     let _ = win.hide();
     clear_thumb_cache();
+    win.set_confirm_kind("".into());
+    win_hooks::request_prune_history();
 }
 
 fn copied_feedback(win: &AppWindow, id: i32) {
@@ -578,6 +531,103 @@ fn build_slint_app_icon() -> Image {
     Image::from_rgba8(buf)
 }
 
+fn deletion_feedback(win: &AppWindow, storage: &Storage, message: String) {
+    refresh_ui_list(win, storage);
+    win.set_status_hint(message.into());
+    win.set_undo_highlight(true);
+    let weak = win.as_weak();
+    slint::Timer::single_shot(Duration::from_secs(8), move || {
+        if let Some(win) = weak.upgrade() { win.set_undo_highlight(false); }
+    });
+}
+
+fn execute_soft_delete_one(win: &AppWindow, storage: &Storage, id: i64) {
+    match storage.soft_delete(id) {
+        Ok(true) => { remove_thumb_cache(id); deletion_feedback(win, storage, "已移入删除缓冲".into()); },
+        Ok(false) => {},
+        Err(error) => win.set_status_hint(error.into()),
+    }
+}
+
+fn bind_delete_callbacks(app: &AppWindow, storage: &Storage, settings: &Arc<Mutex<AppSettings>>) {
+    let weak = app.as_weak(); let st = storage.clone(); let cfg = settings.clone();
+    app.on_delete_item(move |id| {
+        if let (Some(win), Ok(Some(item))) = (weak.upgrade(), st.get_by_id(id as i64)) {
+            if item.pinned || !item.note.trim().is_empty() || cfg.lock().map(|s| s.confirm_delete).unwrap_or(true) {
+                win.set_confirm_kind("delete-one".into()); win.set_confirm_target_id(id);
+                win.set_confirm_message(if item.pinned { "该记录已收藏，确认删除？" } else if !item.note.is_empty() { "该记录含备注，确认删除？" } else { "确认删除这条记录？" }.into());
+            } else { execute_soft_delete_one(&win,&st,id as i64); }
+        }
+    });
+    let weak = app.as_weak();
+    app.on_delete_selected(move || {
+        if let Some(win) = weak.upgrade() {
+            if let Some(row) = win.get_items().row_data(win.get_selected_index().max(0) as usize) { win.invoke_delete_item(row.id); }
+        }
+    });
+    let weak = app.as_weak(); let st = storage.clone();
+    app.on_clear_unpinned(move || {
+        if let Some(win) = weak.upgrade() {
+            let count = st.count_unpinned_active();
+            if count == 0 { win.set_status_hint("暂无可清空的未收藏记录".into()); return; }
+            win.set_confirm_kind("clear-unpinned".into());
+            win.set_confirm_message(format!("清空 {count} 条未收藏记录？可撤销").into());
+        }
+    });
+    let weak = app.as_weak();
+    app.on_confirm_cancel(move || { if let Some(win) = weak.upgrade() { win.set_confirm_kind("".into()); win.set_confirm_target_id(-1); } });
+    let weak = app.as_weak(); let st = storage.clone();
+    app.on_confirm_proceed(move || {
+        if let Some(win) = weak.upgrade() {
+            let kind = win.get_confirm_kind(); let id = win.get_confirm_target_id();
+            win.set_confirm_kind("".into()); win.set_confirm_target_id(-1);
+            match kind.as_str() {
+                "delete-one" => execute_soft_delete_one(&win,&st,id as i64),
+                "clear-unpinned" => match st.soft_clear_unpinned() {
+                    Ok(count) => { clear_thumb_cache(); deletion_feedback(&win,&st,format!("已清空 {count} 条记录（可撤销）")); },
+                    Err(error) => win.set_status_hint(error.into()),
+                },
+                _ => {},
+            }
+        }
+    });
+    let weak = app.as_weak(); let st = storage.clone();
+    app.on_undo_delete(move || {
+        if let Some(win) = weak.upgrade() {
+            match st.undo_last_delete() {
+                Ok(count) => { refresh_ui_list(&win,&st); win.set_status_hint(if count > 0 { format!("✓ 已恢复 {count} 条记录") } else { "没有可撤销的删除记录".into() }.into()); },
+                Err(error) => win.set_status_hint(error.into()),
+            }
+        }
+    });
+    let weak = app.as_weak(); let st = storage.clone(); let cfg = settings.clone();
+    app.on_toggle_confirm_delete(move || {
+        if let (Some(win), Ok(mut settings)) = (weak.upgrade(),cfg.lock()) {
+            settings.confirm_delete = !settings.confirm_delete;
+            if let Err(error) = st.save_settings(&settings) { win.set_status_hint(error.into()); }
+            win.set_set_confirm_delete(settings.confirm_delete);
+        }
+    });
+}
+
+fn bind_card_geometry(app: &AppWindow) {
+    let geometry_weak = app.as_weak();
+    app.on_card_geometry(move |index, x, y, width, height| {
+        if let Some(app) = geometry_weak.upgrade() {
+            let model = app.get_items();
+            if let Some(mut row) = model.row_data(index as usize) {
+                if (row.card_y - y).abs() > 0.5 || (row.card_height - height).abs() > 0.5 || (row.card_width-width).abs() > 0.5 || (row.card_x-x).abs() > 0.5 {
+                    row.card_x = x;
+                    row.card_width = width;
+                    row.card_y = y;
+                    row.card_height = height;
+                    model.set_row_data(index as usize, row);
+                }
+            }
+        }
+    });
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. 单实例保护：若已有实例在后台运行，直接唤醒已有窗口并退出
     let Some(_instance_guard) = win_hooks::acquire_single_instance() else {
@@ -616,19 +666,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    let geometry_weak = app.as_weak();
-    app.on_card_geometry(move |index, y, height| {
-        if let Some(app) = geometry_weak.upgrade() {
-            let model = app.get_items();
-            if let Some(mut row) = model.row_data(index as usize) {
-                if (row.card_y - y).abs() > 0.5 || (row.card_height - height).abs() > 0.5 {
-                    row.card_y = y;
-                    row.card_height = height;
-                    model.set_row_data(index as usize, row);
-                }
-            }
-        }
-    });
+    bind_card_geometry(&app);
     app.set_app_icon(build_slint_app_icon());
     app.set_data_dir_path(SharedString::from(
         storage.data_dir().to_string_lossy().to_string(),
@@ -1184,6 +1222,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
             if let Some(win) = weak.upgrade() {
+                win.set_note_editing(false);
+                win.set_preview_note(item.note.clone().into());
                 win.set_preview_id(item.id as i32);
                 win.set_preview_kind(SharedString::from(item.kind.as_str()));
                 win.set_preview_meta(SharedString::from(format_item_meta(&item)));
@@ -1211,6 +1251,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    {
+        let weak = app_weak.clone();
+        let preview = open_preview_by_id.clone();
+        app.on_edit_note_selected(move || {
+            if let Some(win) = weak.upgrade() {
+                let id = if win.get_preview_open() { Some(win.get_preview_id()) } else { win.get_items().row_data(win.get_selected_index().max(0) as usize).map(|c| c.id) };
+                if let Some(id) = id { preview(id as i64); win.set_note_editing(true); }
+            }
+        });
+    }
+    bind_note_save(&app, &storage);
     {
         let preview_fn = open_preview_by_id.clone();
         app.on_open_preview(move |id| preview_fn(id as i64));
@@ -1255,7 +1306,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 refresh_ui_list(&win, &st_ui);
                                 win.set_settings_open(false);
                                 win.set_status_hint(SharedString::from(format!(
-                                    "✓ 导入完成：新增 {} 条，跳过重复 {} 条（共扫描 {} 条）",
+                                    "✓ 导入完成：新增 {} 条，合并/略过 {} 条（共扫描 {} 条）",
                                     report.imported, report.skipped, report.total_scanned
                                 )));
                             }
@@ -1284,29 +1335,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    {
-        let st = storage.clone();
-        let weak = app_weak.clone();
-        app.on_delete_item(move |id| {
-            let _ = st.delete(id as i64);
-            remove_thumb_cache(id as i64);
-            if let Some(win) = weak.upgrade() {
-                refresh_ui_list(&win, &st);
-            }
-        });
-    }
-    {
-        let st = storage.clone();
-        let weak = app_weak.clone();
-        app.on_clear_unpinned(move || {
-            let _ = st.clear_unpinned();
-            clear_thumb_cache();
-            if let Some(win) = weak.upgrade() {
-                refresh_ui_list(&win, &st);
-                win.set_status_hint(SharedString::from("✓ 已清空所有未收藏历史"));
-            }
-        });
-    }
+    bind_delete_callbacks(&app, &storage, &settings);
+    let deletion_cleanup = slint::Timer::default();
+    deletion_cleanup.start(slint::TimerMode::Repeated, Duration::from_secs(60), win_hooks::request_prune_history);
 
     // 15. 启动 Win32 后台服务（剪贴板监听 + Win+V + Alt+C + Alt+X 设置 + 失焦钩子 + 托盘）
     {
@@ -1328,9 +1359,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match key {
                             0x26 => win.invoke_move_selection(-1),
                             0x28 => win.invoke_move_selection(1),
-                            0x0D => win.invoke_paste_selected(),
+                            0x0D => { if !win.get_confirm_kind().is_empty() { win.invoke_confirm_proceed(); } else { win.invoke_paste_selected(); } },
+                            0x2E => win.invoke_delete_selected(),
+                            0x5A => win.invoke_undo_delete(),
+                            0x4D => win.invoke_edit_note_selected(),
                             0x1B => {
-                                if win.get_preview_open() || win.get_settings_open() { win.invoke_close_subview(); }
+                                if !win.get_confirm_kind().is_empty() { win.invoke_confirm_cancel(); }
+                                else if win.get_preview_open() || win.get_settings_open() { win.invoke_close_subview(); }
                                 else { win.invoke_hide_requested(); }
                             }
                             0x46 => win.invoke_focus_search(),
@@ -1354,6 +1389,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (max_h, days) = cfg.lock()
                     .map(|s| (s.max_history, s.retention_days)).unwrap_or((0, 0));
                 let _ = st.prune_history(max_h, days);
+                if !vis.load(Ordering::Relaxed) { return; }
                 let st_ui = st.clone();
                 let weak_ui = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -1369,11 +1405,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|s| (s.enable_ocr, s.max_history, s.retention_days))
                         .unwrap_or((true, 0, 0));
                     let changed = match snap {
-                        clipboard::ClipboardSnapshot::Text { text, source_app } => {
-                            st.upsert_text(&text, &source_app).is_ok()
+                        clipboard::ClipboardSnapshot::Text { text, source_app, source_exe } => {
+                            st.upsert_text_with_exe(&text, &source_app, &source_exe).is_ok()
                         }
-                        clipboard::ClipboardSnapshot::Files { paths, source_app } => {
-                            st.upsert_files(&paths, &source_app).is_ok()
+                        clipboard::ClipboardSnapshot::Files { paths, source_app, source_exe } => {
+                            st.upsert_files_with_exe(&paths, &source_app, &source_exe).is_ok()
                         }
                         clipboard::ClipboardSnapshot::Image {
                             rgba,
@@ -1381,7 +1417,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             width,
                             height,
                             source_app,
-                        } => match st.upsert_image(&rgba, raw_png.as_deref(), width, height, &source_app) {
+                            source_exe,
+                        } => match st.upsert_image_with_exe(&rgba, raw_png.as_deref(), width, height, &source_app, &source_exe) {
                             Ok((id, img_path, need_ocr)) => {
                                 if need_ocr && enable_ocr {
                                     let _ = ocr_sender.send(ocr::OcrJob {
@@ -1500,7 +1537,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let vis_ui = vis.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(win) = weak_ui.upgrade() {
-                            hide_and_trim(&win, &st_ui, &cfg_ui, &vis_ui);
+                            if win.get_confirm_kind().is_empty() { hide_and_trim(&win, &st_ui, &cfg_ui, &vis_ui); }
                         }
                     });
                 }
@@ -1509,17 +1546,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 import_fn();
             }
             WinEvent::ClearUnpinned => {
-                let _ = st.clear_unpinned();
-                if vis.load(Ordering::Relaxed) {
-                    let st_ui = st.clone();
-                    let weak_ui = weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(win) = weak_ui.upgrade() {
-                            clear_thumb_cache();
-                            refresh_ui_list(&win, &st_ui);
+                let st_ui = st.clone(); let cfg_ui = cfg.clone(); let weak_ui = weak.clone();
+                let vis_ui = vis.clone(); let last_ui = last_show.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_ui.upgrade() {
+                        if !vis_ui.load(Ordering::Relaxed) {
+                            let mut confirm_settings = cfg_ui.lock().map(|s| s.clone()).unwrap_or_default();
+                            confirm_settings.default_focus_search = false;
+                            show_popup_window(&win,&st_ui,&Mutex::new(confirm_settings),&vis_ui,&last_ui,win_hooks::cursor_position(),false);
                         }
-                    });
-                }
+                        win.invoke_clear_unpinned();
+                    }
+                });
             }
             WinEvent::ExitRequested => {
                 win_hooks::request_shutdown();
@@ -1591,6 +1629,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn bind_note_save(app: &AppWindow, storage: &Storage) {
+    let weak = app.as_weak(); let st = storage.clone();
+    app.on_save_note(move |id, note| {
+        if let Some(win) = weak.upgrade() {
+            match st.update_note(id as i64, note.as_str()) {
+                Ok(()) => { win.set_preview_note(note.trim().into()); win.set_note_editing(false); refresh_ui_list(&win,&st); win.set_status_hint("✓ 备注已保存".into()); win.invoke_focus_root(); }
+                Err(e) => win.set_status_hint(e.into()),
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod ui_tests {
     use super::*;
@@ -1603,9 +1653,11 @@ mod ui_tests {
         builder.with_any_thread(true);
         slint::BackendSelector::new().with_winit_event_loop_builder(builder).select().unwrap();
         let app = AppWindow::new().unwrap();
-        app.set_items(Rc::new(VecModel::from((0..3).map(|id| ClipCardData {
+        bind_card_geometry(&app);
+        app.set_app_icon(build_slint_app_icon());
+        app.set_items(Rc::new(VecModel::from((0..12).map(|id| ClipCardData {
             id, kind: "text".into(), preview: format!("测试记录 {}：100% user_id ＡＢＣ 😀", id + 1).into(),
-            meta: "文本 · 测试".into(), time_text: "2分钟前".into(), ..Default::default()
+            meta: "文本".into(), time_text: "2分钟前".into(), ..Default::default()
         }).collect::<Vec<_>>())).into());
         app.set_total_count(160);
         app.set_set_auto_paste("single".into());
@@ -1620,29 +1672,75 @@ mod ui_tests {
         app.on_open_preview(move |id| previewed.borrow_mut().push(("preview", id)));
         let deleted = actions.clone();
         app.on_delete_item(move |id| deleted.borrow_mut().push(("delete", id)));
-        app.window().set_size(slint::PhysicalSize::new(440, 660));
+        app.window().set_size(slint::LogicalSize::new(440.0, 660.0));
         let weak = app.as_weak();
         slint::Timer::single_shot(Duration::from_millis(500), move || {
             let app = weak.upgrade().unwrap();
             let snapshot = app.window().take_snapshot().unwrap();
             image::save_buffer("target/load-more-preview.png", snapshot.as_bytes(),
                 snapshot.width(), snapshot.height(), image::ColorType::Rgba8).unwrap();
-            // 固定尺寸测试布局中的第二行，按实际快照宽度与缩放转换命中坐标。
             use slint::platform::{PointerEventButton, WindowEvent};
-            let scale = app.window().scale_factor();
-            let point = |x, y| slint::LogicalPosition::new(x / scale, y / scale);
-            app.window().dispatch_event(WindowEvent::PointerMoved { position: point(200.0, 300.0) });
-            for offset in [126.0, 87.0, 168.0, 48.0] {
-                let position = point(snapshot.width() as f32 - offset, 271.0);
+            let row = app.get_items().row_data(1).unwrap();
+            assert!((48.0..=56.0).contains(&row.card_height), "卡片高度 {}",row.card_height);
+            let y = 70.0 + row.card_y + 6.0 + 10.0;
+            let point = |x,y| slint::LogicalPosition::new(x,y);
+            app.window().dispatch_event(WindowEvent::PointerMoved { position: point(row.card_x+25.0,y+20.0) });
+            for offset in [64.0,42.0,86.0,20.0] {
+                let position = point(row.card_x + row.card_width - offset,y);
                 app.window().dispatch_event(WindowEvent::PointerMoved { position });
                 let hovered = app.window().take_snapshot().unwrap();
-                image::save_buffer("target/followup-hover-preview.png", hovered.as_bytes(),
-                    hovered.width(), hovered.height(), image::ColorType::Rgba8).unwrap();
-                app.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
-                app.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+                image::save_buffer("target/followup-hover-preview.png",hovered.as_bytes(),hovered.width(),hovered.height(),image::ColorType::Rgba8).unwrap();
+                app.window().dispatch_event(WindowEvent::PointerPressed { position,button: PointerEventButton::Left });
+                app.window().dispatch_event(WindowEvent::PointerReleased { position,button: PointerEventButton::Left });
             }
             assert_eq!(*actions.borrow(), [("copy", 1), ("star", 1), ("preview", 1), ("delete", 1)]);
             let store = storage::tests::fixture();
+            let plain = store.upsert_text("ordinary", "test").unwrap();
+            let protected = store.upsert_text("sensitive body", "test").unwrap();
+            store.update_note(protected,"账号备注").unwrap();
+            bind_delete_callbacks(&app,&store,&Arc::new(Mutex::new(AppSettings::default())));
+            refresh_ui_list(&app,&store);
+            app.invoke_delete_item(protected as i32);
+            assert_eq!(app.get_confirm_kind(),"delete-one");
+            assert!(store.get_by_id(protected).unwrap().is_some());
+            let confirmation = app.window().take_snapshot().unwrap();
+            image::save_buffer("target/alignment-confirm-preview.png",confirmation.as_bytes(),confirmation.width(),confirmation.height(),image::ColorType::Rgba8).unwrap();
+            app.invoke_focus_root();
+            app.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
+            app.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Escape.into() });
+            assert!(app.get_confirm_kind().is_empty());
+            assert!(store.get_by_id(protected).unwrap().is_some());
+            app.invoke_delete_item(protected as i32);
+            app.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Return.into() });
+            app.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Return.into() });
+            assert!(store.get_by_id(protected).unwrap().is_none());
+            app.invoke_delete_item(plain as i32);
+            assert!(app.get_confirm_kind().is_empty());
+            app.invoke_undo_delete();
+            assert!(store.get_by_id(plain).unwrap().is_some());
+            assert!(store.get_by_id(protected).unwrap().is_none());
+            app.invoke_undo_delete();
+            assert_eq!(store.get_by_id(protected).unwrap().unwrap().note,"账号备注");
+            app.invoke_clear_unpinned();
+            assert_eq!(app.get_confirm_kind(),"clear-unpinned");
+            app.invoke_confirm_proceed();
+            assert_eq!(store.total_count(),0);
+            app.invoke_undo_delete();
+            assert_eq!(store.total_count(),2);
+            bind_note_save(&app, &store);
+            app.set_preview_id(protected as i32);
+            app.set_preview_kind("text".into());
+            app.set_preview_body("sensitive body".into());
+            app.set_preview_note("更新后的账号备注 😀".into());
+            app.set_preview_open(true);
+            app.set_note_editing(true);
+            let note = app.window().take_snapshot().unwrap();
+            image::save_buffer("target/alignment-note-preview.png",note.as_bytes(),note.width(),note.height(),image::ColorType::Rgba8).unwrap();
+            app.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Return.into() });
+            app.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Return.into() });
+            assert_eq!(store.get_by_id(protected).unwrap().unwrap().note,"更新后的账号备注 😀");
+            assert!(!app.get_note_editing());
+            app.set_preview_open(false);
             let (id, _, _) = store.upsert_image(&[40, 100, 120, 255], None, 1, 1, "thumb-test").unwrap();
             let item = store.get_by_id(id).unwrap().unwrap();
             std::fs::remove_file(&item.thumb_path).unwrap();
