@@ -1,0 +1,82 @@
+# LitePaste
+
+[![Windows CI](https://github.com/s3qazx/LitePaste/actions/workflows/windows.yml/badge.svg)](https://github.com/s3qazx/LitePaste/actions/workflows/windows.yml)
+[![Release](https://img.shields.io/github/v/release/s3qazx/LitePaste)](https://github.com/s3qazx/LitePaste/releases/latest)
+
+基于 Rust + Slint 的 Windows 剪贴板工作台，使用软件渲染，不依赖 WebView2。
+
+## 下载与使用
+
+1. 打开 [GitHub Releases](https://github.com/s3qazx/LitePaste/releases/latest)，下载 `LitePaste-v版本号-windows-x64.zip`。
+2. 解压到固定目录，双击 `litepaste.exe`。按 **Win+V** 呼出面板。
+3. 退出时使用系统托盘菜单中的“退出 LitePaste”；窗口关闭按钮会隐藏面板。
+
+面向 Windows 11 x64。离线 OCR 使用 Windows 自带的 OCR 引擎，需要系统安装相应语言支持。Windows 10、ARM64、跨屏和提权应用的具体使用情况请以实机验证为准。
+
+**下载来源说明：** Releases 中的正式 ZIP 由 GitHub Actions 的 Windows runner 从版本标签源码编译并发布。每次推送的试用构建位于对应 [Actions 运行](https://github.com/s3qazx/LitePaste/actions/workflows/windows.yml)的 Artifacts 中，需要登录 GitHub 下载。两者都不同于开发者本机 `target/release` 下的编译产物。
+
+每个发布包包含 `BUILD-INFO.json`，记录源码提交、工具链、构建任务链接和 EXE 的 SHA-256；Release 同时提供 `SHA256SUMS.txt`。在 PowerShell 中用 `Get-FileHash .\LitePaste-v0.1.0-windows-x64.zip -Algorithm SHA256` 核对下载文件。
+
+## 功能
+
+- 文本、图片和文件历史，收藏、搜索、预览、分页加载。
+- 有效文本优先采集；普通图片文件仍以文件列表保留。PNG 支持原字节保存。
+- Unicode 字面搜索，长文本及 OCR 搜索命中上下文高亮。
+- 无焦点面板、仅复制模式、钉住后连续粘贴；向提权程序粘贴时提示手动操作。
+- Windows 离线 OCR 与长截图分块识别，缩略图后台补全。
+- 只读导入 EcoPaste 历史及收藏，重复导入按内容去重。
+
+![列表与悬停操作示例（测试数据）](docs/images/list-hover.png)
+
+## 快捷键
+
+| 快捷键 | 行为 |
+| --- | --- |
+| Win+V | 显示 / 隐藏面板 |
+| Alt+X | 打开设置 |
+| Ctrl+F | 聚焦搜索 |
+| Ctrl+P | 钉住 / 取消钉住 |
+| ↑ / ↓ | 选择记录 |
+| Enter / Ctrl+1～9 | 使用选中记录 / 前九条记录，遵循“仅复制”设置 |
+| Alt+P / Ctrl+Space | 打开预览 |
+| Esc | 关闭子页面或隐藏面板 |
+| 预览页空格 | 关闭预览 |
+
+支持 `--hidden`、`--settings`、`--query 关键词`、`--light`、`--dark`、`--size 宽x高` 启动参数。
+
+## 数据与 EcoPaste 导入
+
+历史和图片缓存位于 `%LOCALAPPDATA%\LitePaste\LitePaste\data`，设置中可查看实际路径。升级前退出程序，再替换 EXE；保留数据目录即可继续使用原历史。
+
+导入读取 `%APPDATA%\com.ayangweb.EcoPaste\.store.json`，识别 `globalStore.env.saveDataDir`，并兼容顶层 `saveDataDir` 与默认目录中的 `EcoPaste.db`。源数据库以只读方式打开。
+
+导入图片目前引用 EcoPaste 原图路径，因此导入后请保留原图片目录。重复项、空内容、不支持类型或原图已丢失的记录可能被跳过。
+
+## 构建与验证
+
+安装 Rust stable 和 Visual Studio Build Tools 的 C++ / Windows SDK 组件，在 Windows PowerShell 执行：
+
+```powershell
+rustup target add x86_64-pc-windows-msvc
+cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+cargo test --locked --target x86_64-pc-windows-msvc
+cargo build --locked --release --target x86_64-pc-windows-msvc
+```
+
+EXE 位于 `target/x86_64-pc-windows-msvc/release/litepaste.exe`。MinGW GNU 构建也可用；没有 `windres` 时会跳过 PE 图标和版本资源嵌入并给出警告。
+
+需要桌面会话的测试单独运行，固定截图测试的缩放条件：
+
+```powershell
+$env:SLINT_SCALE_FACTOR = '1.5'
+cargo test --locked --target x86_64-pc-windows-msvc -- --ignored --test-threads=1 --nocapture
+Remove-Item Env:SLINT_SCALE_FACTOR
+```
+
+### 云端验证边界
+
+工作流分别运行 Clippy、常规测试、桌面回归、Release 构建和 20 轮剪贴板 / 单实例唤醒冒烟测试，并上传日志、截图与运行指标。**工作流文件存在不代表通过，请查看对应提交或标签的实际运行结果。**
+
+Hosted runner 的测试不能代替真实用户环境中的 Office / 微信粘贴、锁屏恢复、多显示器 DPI、管理员权限或长时间使用测试。历史上的本机测试结果也不等于 GitHub Actions 成功。
+
+发布操作见 [发布说明](docs/RELEASING.md)，版本变化见 [CHANGELOG](CHANGELOG.md)。遇到问题请提交 [Issue](https://github.com/s3qazx/LitePaste/issues)，注明版本、系统、复现步骤；避免上传包含私人剪贴板内容的数据库。
