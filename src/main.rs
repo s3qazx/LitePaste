@@ -541,7 +541,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 source_app,
             } => {
                 if let Ok((id, img_path, need_ocr)) =
-                    storage.upsert_image(&rgba, width, height, &source_app)
+                    storage.upsert_image(&rgba, None, width, height, &source_app)
                 {
                     if need_ocr && initial_settings.enable_ocr {
                         let _ = ocr_tx.send(ocr::OcrJob {
@@ -1205,7 +1205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             width,
                             height,
                             source_app,
-                        } => match st.upsert_image(&rgba, width, height, &source_app) {
+                        } => match st.upsert_image(&rgba, None, width, height, &source_app) {
                             Ok((id, img_path, need_ocr)) => {
                                 if need_ocr && enable_ocr {
                                     let _ = ocr_sender.send(ocr::OcrJob {

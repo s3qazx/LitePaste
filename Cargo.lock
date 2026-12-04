@@ -2357,6 +2357,7 @@ dependencies = [
  "directories",
  "image",
  "rusqlite",
+ "serde_json",
  "sha2",
  "slint",
  "slint-build",

@@ -7,9 +7,10 @@ description = "极简轻量、零 WebView2 的 Rust + Slint 现代剪贴板管�
 [dependencies]
 # Slint 纯 Rust 软件渲染器：零 WebView2、零 OpenGL 上下文显存膨胀，兼容 MinGW GNU
 slint = { version = "1.9", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "std"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif", "webp"] }
 sha2 = "0.10"
+serde_json = "1"
 chrono = "0.4"
 directories = "5"
 

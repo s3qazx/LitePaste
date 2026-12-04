@@ -2,6 +2,7 @@ use chrono::{Local, NaiveDateTime, TimeZone};
 use directories::ProjectDirs;
 use image::{imageops::FilterType, ImageBuffer, Rgba};
 use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::functions::FunctionFlags;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,8 +45,8 @@ impl Default for AppSettings {
             window_position: "remember".to_string(),
             last_x: i32::MIN,
             last_y: i32::MIN,
-            win_width: 0,
-            win_height: 0,
+            win_width: 440,
+            win_height: 660,
             blur_auto_hide: true,
             show_taskbar_icon: false,
             default_focus_search: true,
@@ -93,6 +94,10 @@ impl Storage {
         let proj_dirs = ProjectDirs::from("dev", "LitePaste", "LitePaste")
             .ok_or_else(|| "无法定位本地应用数据目录".to_string())?;
         let data_dir = proj_dirs.data_local_dir().to_path_buf();
+        Self::open_at(data_dir)
+    }
+
+    fn open_at(data_dir: PathBuf) -> Result<Self, String> {
         let images_dir = data_dir.join("images");
         fs::create_dir_all(&images_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
 
@@ -129,6 +134,8 @@ impl Storage {
              );",
         )
         .map_err(|e| format!("初始化数据表失败: {e}"))?;
+
+        initialize_search(&conn).map_err(|e| format!("初始化搜索索引失败: {e}"))?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -390,26 +397,31 @@ impl Storage {
     pub fn upsert_image(
         &self,
         rgba: &[u8],
+        raw_png: Option<&[u8]>,
         width: u32,
         height: u32,
         source_app: &str,
     ) -> Result<(i64, PathBuf, bool), String> {
         let now = Local::now().timestamp_millis();
-        let hash = Self::sha256_hex(rgba);
+        let hash = Self::sha256_hex(raw_png.unwrap_or(rgba));
 
+        let mut existing = None;
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            if let Ok((existing_id, img_path, ocr_text)) = conn.query_row(
-                "SELECT id, image_path, ocr_text FROM clips WHERE hash = ?1",
+            if let Ok((existing_id, img_path, ocr_text, thumb_path)) = conn.query_row(
+                "SELECT id, image_path, ocr_text, thumb_path FROM clips WHERE hash = ?1",
                 params![hash],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
             ) {
                 conn.execute(
                     "UPDATE clips SET updated_at = ?1, source_app = ?2 WHERE id = ?3",
                     params![now, source_app, existing_id],
                 )
                 .map_err(|e| e.to_string())?;
-                return Ok((existing_id, PathBuf::from(img_path), ocr_text.is_empty()));
+                if Path::new(&img_path).is_file() && Path::new(&thumb_path).is_file() {
+                    return Ok((existing_id, PathBuf::from(img_path), ocr_text.is_empty()));
+                }
+                existing = Some((existing_id, ocr_text.is_empty()));
             }
         }
 
@@ -421,8 +433,11 @@ impl Storage {
         let image_path = self.images_dir.join(format!("{hash}.png"));
         let thumb_path = self.images_dir.join(format!("{hash}_thumb.png"));
 
-        img.save(&image_path)
-            .map_err(|e| format!("保存原图失败: {e}"))?;
+        if let Some(png) = raw_png {
+            fs::write(&image_path, png).map_err(|e| format!("保存原图失败: {e}"))?;
+        } else {
+            img.save(&image_path).map_err(|e| format!("保存原图失败: {e}"))?;
+        }
 
         let dyn_img = image::DynamicImage::ImageRgba8(img);
         let thumb = if width > 360 || height > 200 {
@@ -439,6 +454,11 @@ impl Storage {
         let preview = format!("图片 {width} × {height}");
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if let Some((id, needs_ocr)) = existing {
+            conn.execute("UPDATE clips SET content = ?1, image_path = ?1, thumb_path = ?2 WHERE id = ?3",
+                params![img_str, thumb_str, id]).map_err(|e| e.to_string())?;
+            return Ok((id, image_path, needs_ocr));
+        }
         conn.execute(
             "INSERT INTO clips (kind, content, preview, hash, image_path, thumb_path, width, height, source_app, created_at, updated_at)
              VALUES ('image', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
@@ -479,44 +499,42 @@ impl Storage {
         limit: usize,
     ) -> Result<(Vec<ClipItem>, usize), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let kw = keyword.trim().to_lowercase();
-        let like_kw = format!("%{kw}%");
-        let only_fav: i64 = if matches!(range, "favorite" | "pinned") {
-            1
-        } else {
-            0
-        };
-        let kind_filter = match category {
-            "text" | "image" | "files" => category,
-            _ => "",
-        };
-
-        let filtered_count: usize = conn
-            .query_row(
-                "SELECT COUNT(*) FROM clips
-                 WHERE (?1 = 0 OR pinned = 1)
-                   AND (?2 = '' OR kind = ?2)
-                   AND (?3 = '' OR lower(content) LIKE ?4 OR lower(ocr_text) LIKE ?4 OR lower(source_app) LIKE ?4)",
-                params![only_fav, kind_filter, kw, like_kw],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0) as usize;
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, kind, content, preview, ocr_text, image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at
-                 FROM clips
-                 WHERE (?1 = 0 OR pinned = 1)
-                   AND (?2 = '' OR kind = ?2)
-                   AND (?3 = '' OR lower(content) LIKE ?4 OR lower(ocr_text) LIKE ?4 OR lower(source_app) LIKE ?4)
-                 ORDER BY updated_at DESC
-                 LIMIT ?5",
-            )
-            .map_err(|e| e.to_string())?;
+        let kw = keyword.to_lowercase();
+        let mut conditions = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if matches!(range, "favorite" | "pinned") {
+            conditions.push("pinned = 1".to_string());
+        }
+        if matches!(category, "text" | "image" | "files") {
+            values.push(category.to_string().into());
+            conditions.push(format!("kind = ?{}", values.len()));
+        }
+        if !kw.is_empty() {
+            values.push(kw.clone().into());
+            let n = values.len();
+            conditions.push(format!("(contains_icase(content, ?{n}) OR contains_icase(ocr_text, ?{n}) OR contains_icase(source_app, ?{n}))"));
+            if keyword.chars().count() >= 3 && !kw.contains('\0') {
+                // 双引号转义为 FTS 短语，所有符号都按字面值处理。
+                values.push(format!("\"{}\"", keyword.replace('"', "\"\"")).into());
+                conditions.push(format!("id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?{})", values.len()));
+            }
+        }
+        let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
+        let filtered_count: usize = conn.query_row(
+            &format!("SELECT COUNT(*) FROM clips{filter}"), rusqlite::params_from_iter(values.iter()), |r| r.get(0)
+        ).map_err(|e| e.to_string())?;
+        values.push((limit as i64).into());
+        let sql = format!(
+            "SELECT id, kind,
+             CASE WHEN kind = 'files' THEN substr(content, 1, 32768)
+                  WHEN kind = 'text' AND char_count <= 64 THEN substr(content, 1, 64) ELSE '' END,
+             preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at
+             FROM clips{filter} ORDER BY updated_at DESC, id DESC LIMIT ?{}", values.len());
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
         let rows = stmt
             .query_map(
-                params![only_fav, kind_filter, kw, like_kw, limit as i64],
+                rusqlite::params_from_iter(values.iter()),
                 |r| {
                     Ok(ClipItem {
                         id: r.get(0)?,
@@ -538,8 +556,8 @@ impl Storage {
             .map_err(|e| e.to_string())?;
 
         let mut items = Vec::new();
-        for row in rows.flatten() {
-            items.push(row);
+        for row in rows {
+            items.push(row.map_err(|e| e.to_string())?);
         }
         Ok((items, filtered_count))
     }
@@ -686,7 +704,7 @@ impl Storage {
         let paths: Vec<(String, String)> = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn
-                .prepare("SELECT image_path, thumb_path FROM clips WHERE pinned = 0 AND kind = 'image'")
+                .prepare("SELECT image_path, thumb_path FROM clips WHERE pinned = 0 AND (image_path != '' OR thumb_path != '')")
                 .map_err(|e| e.to_string())?;
             let list: Vec<(String, String)> = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -730,7 +748,7 @@ impl Storage {
 
         let mut stmt = src_conn
             .prepare(
-                "SELECT type, value, search, width, height, favorite, createTime
+                "SELECT type, value, search, width, height, favorite, CAST(createTime AS TEXT)
                  FROM history
                  ORDER BY createTime ASC",
             )
@@ -913,102 +931,145 @@ fn detect_ecopaste_data_dir() -> Option<PathBuf> {
     None
 }
 
-/// 轻量提取 JSON 中指定字符串字段的值（支持标准反斜杠转义）
+/// 用标准 JSON 解码处理转义及 UTF-16 代理对。
 fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let pattern = format!("\"{key}\"");
-    let start = json.find(&pattern)?;
-    let rest = &json[start + pattern.len()..];
-    let colon = rest.find(':')?;
-    let after_colon = rest[colon + 1..].trim_start();
-    if !after_colon.starts_with('"') {
-        return None;
-    }
-    let (val, _) = parse_json_string_literal(after_colon)?;
-    Some(val)
+    serde_json::from_str::<serde_json::Value>(json).ok()?.get(key)?.as_str().map(str::to_owned)
 }
 
-/// 轻量解析 JSON 字符串数组（如 `["F:\\foo\\bar","D:\\a.txt"]`）
 fn parse_json_string_array(input: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut s = input.trim();
-    if !s.starts_with('[') {
-        return out;
-    }
-    s = &s[1..];
-    while !s.is_empty() {
-        s = s.trim_start();
-        if s.starts_with(']') {
-            break;
-        }
-        if s.starts_with(',') {
-            s = &s[1..];
-            continue;
-        }
-        if s.starts_with('"') {
-            if let Some((item, rest)) = parse_json_string_literal(s) {
-                if !item.is_empty() {
-                    out.push(item);
-                }
-                s = rest;
-                continue;
-            }
-        }
-        break;
-    }
-    out
+    serde_json::from_str::<Vec<String>>(input).unwrap_or_default()
+        .into_iter().filter(|s| !s.is_empty()).collect()
 }
 
-/// 解析以双引号开头的 JSON 字符串字面量，返回 (解码后的字符串, 剩余切片)
-fn parse_json_string_literal(s: &str) -> Option<(String, &str)> {
-    let mut chars = s.char_indices();
-    let (_, first) = chars.next()?;
-    if first != '"' {
-        return None;
-    }
-    let mut out = String::new();
-    let mut escaped = false;
-    while let Some((idx, ch)) = chars.next() {
-        if escaped {
-            match ch {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let mut hex = String::with_capacity(4);
-                    for _ in 0..4 {
-                        if let Some((_, h)) = chars.next() {
-                            hex.push(h);
-                        }
-                    }
-                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                        if let Some(c) = char::from_u32(code) {
-                            out.push(c);
-                        }
-                    }
-                }
-                other => out.push(other),
-            }
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some((out, &s[idx + 1..]));
-        } else {
-            out.push(ch);
-        }
-    }
-    None
-}
-
-/// 将 EcoPaste 的 `"YYYY-MM-DD HH:MM:SS"` 本地时间解析为毫秒时间戳
 fn parse_ecopaste_time(s: &str) -> i64 {
-    if let Ok(naive) = NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S") {
-        if let Some(dt) = Local.from_local_datetime(&naive).single() {
-            return dt.timestamp_millis();
+    let s = s.trim();
+    if let Ok(value) = s.parse::<i64>() {
+        let millis = if value.unsigned_abs() < 100_000_000_000 { value.checked_mul(1000) } else { Some(value) };
+        if let Some(ms) = millis.filter(|&ms| chrono::DateTime::from_timestamp_millis(ms).is_some()) { return ms; }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) { return dt.timestamp_millis(); }
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(s, format) {
+            if let Some(dt) = Local.from_local_datetime(&naive).single() { return dt.timestamp_millis(); }
         }
     }
     Local::now().timestamp_millis()
+}
+
+fn initialize_search(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function("contains_icase", 2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let text = ctx.get::<String>(0)?;
+            let needle = ctx.get::<String>(1)?;
+            Ok(text.to_lowercase().contains(&needle.to_lowercase()))
+        })?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 1 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("CREATE VIRTUAL TABLE clips_fts USING fts5(content, ocr_text, source_app, content='clips', content_rowid='id', tokenize='trigram');
+            CREATE TRIGGER clips_ai AFTER INSERT ON clips BEGIN
+                INSERT INTO clips_fts(rowid, content, ocr_text, source_app) VALUES(new.id, new.content, new.ocr_text, new.source_app);
+            END;
+            CREATE TRIGGER clips_ad AFTER DELETE ON clips BEGIN
+                INSERT INTO clips_fts(clips_fts, rowid, content, ocr_text, source_app) VALUES('delete', old.id, old.content, old.ocr_text, old.source_app);
+            END;
+            CREATE TRIGGER clips_au AFTER UPDATE OF content, ocr_text, source_app ON clips BEGIN
+                INSERT INTO clips_fts(clips_fts, rowid, content, ocr_text, source_app) VALUES('delete', old.id, old.content, old.ocr_text, old.source_app);
+                INSERT INTO clips_fts(rowid, content, ocr_text, source_app) VALUES(new.id, new.content, new.ocr_text, new.source_app);
+            END;
+            CREATE INDEX idx_clips_page ON clips(updated_at DESC, id DESC);
+            CREATE INDEX idx_clips_kind_page ON clips(kind, updated_at DESC, id DESC);
+            CREATE INDEX idx_clips_pinned_page ON clips(pinned, updated_at DESC, id DESC);
+            INSERT INTO clips_fts(clips_fts) VALUES('rebuild');
+            PRAGMA user_version = 1;")?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn fixture() -> Storage {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("storage-tests")
+            .join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        Storage::open_at(root).unwrap()
+    }
+
+    #[test]
+    fn literal_and_unicode_search() {
+        let store = fixture();
+        store.upsert_text("100% user_id ÉCOLE ＡＢＣД ЖУК İSTANBUL", "Editor").unwrap();
+        store.upsert_text("1000 userXid unrelated", "Other").unwrap();
+        for needle in ["%", "_", "100%", "user_id", "école", "ａｂｃ", "жук", "é", "ЖУ", "İS", "İSTANBUL"] {
+            let (_, count) = store.query("all", "", needle, 80).unwrap();
+            assert_eq!(count, 1, "{needle}");
+        }
+        let id = store.upsert_text("literal \"quoted\" OR NOT", "source").unwrap();
+        assert_eq!(store.query("all", "", "\"quoted\"", 80).unwrap().0[0].id, id);
+    }
+
+    #[test]
+    fn fts_triggers_rebuild_and_paging() {
+        let store = fixture();
+        let id = store.upsert_text("old phrase", "Origin").unwrap();
+        store.update_ocr_text(id, "needle OCR").unwrap();
+        assert_eq!(store.query("all", "", "needle", 80).unwrap().1, 1);
+        store.update_ocr_text(id, "replacement").unwrap();
+        assert_eq!(store.query("all", "", "needle", 80).unwrap().1, 0);
+        store.delete(id).unwrap();
+        assert_eq!(store.query("all", "", "old phrase", 80).unwrap().1, 0);
+        for n in 0..85 { store.upsert_text(&format!("entry {n}"), "test").unwrap(); }
+        assert_eq!(store.query("all", "", "", 80).unwrap().0.len(), 80);
+        assert_eq!(store.query("all", "", "", 160).unwrap().0.len(), 85);
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch("DROP TRIGGER clips_ai; DROP TRIGGER clips_ad; DROP TRIGGER clips_au;
+            DROP TABLE clips_fts; DROP INDEX idx_clips_page; DROP INDEX idx_clips_kind_page;
+            DROP INDEX idx_clips_pinned_page; PRAGMA user_version = 0;").unwrap();
+        initialize_search(&conn).unwrap();
+        initialize_search(&conn).unwrap();
+        drop(conn);
+        assert_eq!(store.query("all", "", "entry", 160).unwrap().1, 85);
+    }
+
+    #[test]
+    fn list_does_not_load_large_body() {
+        let store = fixture();
+        let body = "large body ".repeat(200_000);
+        let id = store.upsert_text(&body, "test").unwrap();
+        let rows = store.query("all", "", "", 80).unwrap().0;
+        assert!(rows[0].content.is_empty());
+        assert_eq!(store.get_by_id(id).unwrap().unwrap().content, body);
+    }
+
+    #[test]
+    fn image_repair_and_file_thumbnail_cleanup() {
+        let store = fixture();
+        let (id, path, _) = store.upsert_image(&[1,2,3,255], None, 1, 1, "test").unwrap();
+        let thumb = store.get_by_id(id).unwrap().unwrap().thumb_path;
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&thumb).unwrap();
+        assert_eq!(store.upsert_image(&[1,2,3,255], None, 1, 1, "test").unwrap().0, id);
+        assert!(path.is_file() && Path::new(&thumb).is_file());
+        let file_id = store.upsert_files(&[path.to_string_lossy().into_owned()], "test").unwrap();
+        let file_thumb = store.ensure_thumb_for_item(&store.get_by_id(file_id).unwrap().unwrap()).unwrap();
+        assert!(file_thumb.is_file());
+        store.clear_unpinned().unwrap();
+        assert!(!file_thumb.exists());
+    }
+
+    #[test]
+    fn json_surrogates_and_timestamp_formats() {
+        assert_eq!(parse_json_string_array(r#"["C:\\emoji\\\ud83d\ude00.png"]"#), vec!["C:\\emoji\\😀.png"]);
+        assert_eq!(extract_json_string_field(r#"{"saveDataDir":"D:\\\ud83d\ude00"}"#, "saveDataDir"), Some("D:\\😀".into()));
+        assert!(parse_json_string_array(r#"["\ud83d"]"#).is_empty());
+        assert_eq!(parse_ecopaste_time("1700000000"), 1700000000000);
+        assert_eq!(parse_ecopaste_time("1700000000123"), 1700000000123);
+        assert_eq!(parse_ecopaste_time("2023-11-14T22:13:20.123Z"), 1700000000123);
+        assert_eq!(parse_ecopaste_time("2023-11-14 22:13:20.123") - parse_ecopaste_time("2023-11-14 22:13:20"), 123);
+    }
 }
