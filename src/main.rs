@@ -91,26 +91,11 @@ fn extract_match_snippet(content: &str, ocr_text: &str, keyword: &str) -> Option
     if kw.is_empty() {
         return None;
     }
-    let kw_chars: Vec<char> = kw.to_lowercase().chars().collect();
-    if kw_chars.is_empty() {
-        return None;
-    }
-
     let find_in = |src: &str| -> Option<(String, String, String)> {
+        let (start, end) = storage::match_range_icase(src, kw)?;
         let orig: Vec<char> = src.chars().collect();
-        let lower: Vec<char> = orig.iter().flat_map(|c| c.to_lowercase()).collect();
-        // 为避免极少数特殊 Unicode 折叠后长度变化，仅在 1:1 映射时快速定位，否则回退逐字符比较
-        let match_pos = if lower.len() == orig.len() {
-            lower.windows(kw_chars.len()).position(|w| w == kw_chars.as_slice())
-        } else {
-            orig.windows(kw_chars.len()).position(|w| {
-                w.iter()
-                    .flat_map(|c| c.to_lowercase())
-                    .eq(kw_chars.iter().copied())
-            })
-        }?;
-
-        let hit_end = (match_pos + kw_chars.len()).min(orig.len());
+        let match_pos = src[..start].chars().count();
+        let hit_end = match_pos + src[start..end].chars().count();
         let before_start = match_pos.saturating_sub(12);
         let after_end = (hit_end + 28).min(orig.len());
 
@@ -294,7 +279,7 @@ fn to_card_data(item: &ClipItem, storage: &Storage, keyword: &str) -> ClipCardDa
         ocr_flat
     };
     let (has_match, match_before, match_hit, match_after) =
-        match extract_match_snippet(&item.content, &item.ocr_text, keyword) {
+        match extract_match_snippet(&item.match_source, "", keyword) {
             Some((b, h, a)) => (true, b, h, a),
             None => (false, String::new(), String::new(), String::new()),
         };
