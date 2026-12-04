@@ -196,8 +196,13 @@ pub fn is_image_file_path(path: &str) -> bool {
 
 /// 判断路径是否来自微信/微信输入法/SyncClipboard 等临时剪贴板图片目录
 fn is_ephemeral_clipboard_image(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("\\clipboardtmp\\")
+    let lower = path.replace('/', "\\").to_lowercase();
+    let temp = std::env::temp_dir().to_string_lossy().replace('/', "\\").to_lowercase();
+    let temp_prefix = format!("{}\\", temp.trim_end_matches('\\'));
+    lower.starts_with(&temp_prefix)
+        || lower.contains("\\appdata\\local\\temp\\")
+        || lower.contains("\\appdata\\locallow\\")
+        || lower.contains("\\clipboardtmp\\")
         || lower.contains("\\rwtemp\\")
         || lower.contains("\\syncclipboard\\")
 
@@ -262,9 +267,13 @@ pub fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
     let (rgba,width,height) = read_dib_rgba(dib.as_deref()?)?;
     Some(ClipboardSnapshot::Image { rgba, width, height, raw_png: None, source_app })
 }
+fn meaningful_text(text: String) -> Option<String> {
+    if text.trim().is_empty() { None } else { Some(text) }
+}
+
 fn read_unicode_text(bytes: &[u8]) -> Option<String> {
     let wide: Vec<u16> = bytes.as_chunks::<2>().0.iter().take(2_000_000).map(|b| u16::from_le_bytes([b[0],b[1]])).take_while(|&v| v != 0).collect();
-    if wide.is_empty() { None } else { Some(String::from_utf16_lossy(&wide)) }
+    meaningful_text(String::from_utf16_lossy(&wide))
 }
 fn read_hdrop_files(b: &[u8]) -> Option<Vec<String>> {
     if b.len() < 20 { return None; }
@@ -368,22 +377,22 @@ pub fn write_files_to_clipboard(paths: &[String]) -> Result<(), String> {
     write_formats(vec![(CF_HDROP.0 as u32,bytes)])
 }
 
-fn process_elevated(pid: u32) -> Option<bool> {
+fn process_elevated(pid: u32) -> windows::core::Result<bool> {
     use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
     use windows::Win32::System::Threading::OpenProcessToken;
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
         let mut token = HANDLE::default();
         let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
         let _ = windows::Win32::Foundation::CloseHandle(process);
-        opened.ok()?;
+        opened?;
         let mut elevation = TOKEN_ELEVATION::default();
         let mut size = 0;
         let result = GetTokenInformation(token, TokenElevation,
             Some(&mut elevation as *mut _ as *mut _), std::mem::size_of_val(&elevation) as u32, &mut size);
         let _ = windows::Win32::Foundation::CloseHandle(token);
-        result.ok()?;
-        Some(elevation.TokenIsElevated != 0)
+        result?;
+        Ok(elevation.TokenIsElevated != 0)
     }
 }
 
@@ -395,14 +404,20 @@ pub fn restore_focus_and_paste(target_raw: isize, done: impl FnOnce(Result<(), S
             let mut pid = 0;
             GetWindowThreadProcessId(target, Some(&mut pid));
             let manual = "已写入剪贴板，请手动 Ctrl+V";
-            let target_elevated = process_elevated(pid).ok_or(manual.to_string())?;
-            let own_elevated = process_elevated(std::process::id()).ok_or(manual.to_string())?;
-            if target_elevated && !own_elevated {
-                return Err(format!("目标程序以管理员身份运行；{manual}"));
+            let own_elevated = process_elevated(std::process::id()).map_err(|_| manual.to_string())?;
+            match process_elevated(pid) {
+                Ok(true) if !own_elevated => return Err(format!("目标程序以管理员身份运行；{manual}")),
+                Err(error) if pid != 0 && !own_elevated && error.code() == windows::core::HRESULT::from_win32(5) => {
+                    return Err(format!("目标进程权限受限（可能以管理员身份运行）；{manual}"));
+                }
+                Err(_) => return Err(manual.into()),
+                _ => {}
             }
-            if !crate::win_hooks::activate_window(target) { return Err(manual.into()); }
-            thread::sleep(Duration::from_millis(75));
-            if GetForegroundWindow() != target { return Err(manual.into()); }
+            if GetForegroundWindow() != target {
+                if !crate::win_hooks::activate_window(target) { return Err(manual.into()); }
+                thread::sleep(Duration::from_millis(75));
+                if GetForegroundWindow() != target { return Err(manual.into()); }
+            }
             let key_event = |vk, up| INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 { ki: KEYBDINPUT {
@@ -535,8 +550,23 @@ mod tests {
         assert!(png_dimensions(&invalid).is_none());
     }
     #[test]
+    fn system_temp_image_is_ephemeral() {
+        let path = std::env::temp_dir().join("clip_xxx.png");
+        assert!(is_ephemeral_clipboard_image(&path.to_string_lossy()));
+        assert!(!is_ephemeral_clipboard_image("C:\\Pictures\\clip.png"));
+    }
+
+    #[test]
+    fn whitespace_does_not_override_image() {
+        assert!(meaningful_text("   \r\n".into()).is_none());
+        assert!(meaningful_text("\t".into()).is_none());
+        assert_eq!(meaningful_text(" image caption ".into()), Some(" image caption ".into()));
+    }
+
+    #[test]
     fn bounded_unterminated_text() {
-        assert_eq!(read_unicode_text(&[9,0,10,0,65]),Some("\t\n".into()));
+        assert_eq!(read_unicode_text(&[9,0,10,0,65]), None);
+        assert_eq!(read_unicode_text(&[65,0,66]), Some("A".into()));
         assert_eq!(read_unicode_text(&[0,0]),None);
     }
 }
