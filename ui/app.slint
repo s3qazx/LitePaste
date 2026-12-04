@@ -512,11 +512,11 @@ export component AppWindow inherits Window {
                     if (event.text == Key.Return) { root.confirm-proceed(); return accept; }
                     if (event.text == Key.Escape) { root.confirm-cancel(); return accept; }
                 }
-                if (event.modifiers.control && (event.text == "z" || event.text == "Z") && !root.note-editing) { root.undo-delete(); return accept; }
+                if (event.modifiers.control && (event.text == "z" || event.text == "Z") && !root.note-editing && !search-input.has-focus) { root.undo-delete(); return accept; }
                 if (event.modifiers.control && (event.text == "m" || event.text == "M")) { root.edit-note-selected(); return accept; }
                 if (event.text == Key.Delete && !root.preview-open && !root.settings-open && !search-input.has-focus) { root.delete-selected(); return accept; }
 
-                if (root.preview-open && event.text == " ") {
+                if (root.preview-open && !root.note-editing && event.text == " ") {
                     root.close-subview();
                     return accept;
                 }
@@ -878,7 +878,7 @@ export component AppWindow inherits Window {
                                         height: 20px;
                                         spacing: 5px;
 
-                                        if item.has_app_icon: Image { source: item.app_icon; width: 14px; height: 14px; image-fit: contain; }
+                                        Image { y: 3px; source: item.has_app_icon ? item.app_icon : root.app-icon; width: 14px; height: 14px; image-fit: contain; }
                                         if item.pinned && root.active-range != "favorite": Text {
                                             text: "★";
                                             color: Palette.star;
@@ -1199,7 +1199,7 @@ export component AppWindow inherits Window {
                                         font-size: item.has_thumb ? TypeScale.sm : TypeScale.body;
                                         wrap: word-wrap;
                                         overflow: elide;
-                                        height: 18px;
+                                        height: min(self.preferred-height, item.has_thumb ? 18px : 38px);
                                     }
 
                                     // 图片离线识别文字摘要
@@ -1882,15 +1882,17 @@ export component AppWindow inherits Window {
                             padding-left: 12px; padding-right: 8px; spacing: 8px;
                             Rectangle {
                                 horizontal-stretch: 1;
+                                clip: true;
                                 Text { text: root.preview-note == "" ? "添加备注… Ctrl+M" : ""; color: Palette.text-muted; font-size: TypeScale.sm; vertical-alignment: center; }
                                 note-input := TextInput {
+                                    width: parent.width; height: parent.height;
                                     text <=> root.preview-note; single-line: true; font-size: TypeScale.body; color: Palette.text-primary; vertical-alignment: center;
                                     init => { if (root.note-editing) { self.focus(); } }
-                                    changed has-focus => { if (self.has-focus) { root.activate-search(); root.note-editing = true; } }
+                                    changed has-focus => { root.note-editing = self.has-focus; if (self.has-focus) { root.activate-search(); } }
                                     accepted => { root.save-note(root.preview-id, self.text); }
                                 }
                                 property <bool> editing: root.note-editing;
-                                changed editing => { if (root.note-editing) { note-input.focus(); } }
+                                changed editing => { if (root.note-editing && !note-input.has-focus) { note-input.focus(); } }
                             }
                             QuietAction { label: "保存备注"; active: true; clicked => { root.save-note(root.preview-id, root.preview-note); } }
                         }

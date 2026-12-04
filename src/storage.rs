@@ -878,7 +878,7 @@ impl Storage {
                 note=CASE WHEN excluded.note!='' THEN excluded.note ELSE clips.note END,
                 sub_kind=CASE WHEN excluded.sub_kind!='' THEN excluded.sub_kind ELSE clips.sub_kind END,
                 ocr_text=CASE WHEN clips.ocr_text='' THEN excluded.ocr_text ELSE clips.ocr_text END,
-                source_app=CASE WHEN clips.source_app='' OR clips.source_app='EcoPaste导入' THEN excluded.source_app ELSE clips.source_app END,
+                source_app=CASE WHEN excluded.source_app!='' AND (clips.source_app='' OR clips.source_app='EcoPaste导入') THEN excluded.source_app ELSE clips.source_app END,
                 source_exe=CASE WHEN clips.source_exe='' THEN excluded.source_exe ELSE clips.source_exe END,
                 updated_at=MAX(clips.updated_at,excluded.updated_at)").map_err(|e| e.to_string())?;
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
@@ -895,8 +895,14 @@ impl Storage {
                 let note = string(8)?;
                 let created = parse_ecopaste_time(&string(9)?);
                 let updated = parse_ecopaste_time(&string(10)?);
-                let source = string(11)?;
+                let raw_source = string(11)?;
                 let mut source_exe = string(12)?;
+                let source = if !raw_source.trim().is_empty() {
+                    raw_source
+                } else {
+                    Path::new(&source_exe).file_name().and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty()).unwrap_or("EcoPaste导入").to_string()
+                };
                 let icon = string(13)?;
                 if modern && !icon.is_empty() {
                     let icon_path = root.join("resources/app-icons").join(Path::new(&icon).file_name().unwrap_or_default());
@@ -1129,11 +1135,13 @@ pub(crate) mod tests {
             INSERT INTO clipboard_items VALUES('text','','secret','','',0,0,1,'国区ID密码','2025-01-02','2025-01-02','chrome.exe');
             INSERT INTO clipboard_items VALUES('text','html','<b>plain</b>','plain','summary',0,0,0,'','2025-01-03','2025-01-03','chrome.exe');
             INSERT INTO clipboard_items VALUES('image','','abcdef.png','image OCR','',1,1,0,'','2025-01-04','2025-01-04','chrome.exe');
-            INSERT INTO clipboard_items VALUES('files','','C:/one.txt' || char(10) || 'C:/two.txt','','',0,0,0,'','2025-01-05','2025-01-05','chrome.exe');").unwrap();
+            INSERT INTO clipboard_items VALUES('files','','C:/one.txt' || char(10) || 'C:/two.txt','','',0,0,0,'','2025-01-05','2025-01-05','chrome.exe');
+            INSERT INTO clipboard_items VALUES('text','','unknown-source','','',0,0,0,'','2025-01-06','2025-01-06',NULL);
+            INSERT INTO clipboard_items VALUES('text','','exe-source','','',0,0,0,'','2025-01-07','2025-01-07','C:/Apps/editor.exe');").unwrap();
         assert_eq!(detect_modern_ecopaste_root_at(&package),Some(custom.clone()));
         let existing = store.upsert_text("secret", "").unwrap();
         store.soft_delete(existing).unwrap();
-        assert_eq!(store.import_ecopaste_at(&custom,true).unwrap().total_scanned,5);
+        assert_eq!(store.import_ecopaste_at(&custom,true).unwrap().total_scanned,7);
         let item = store.get_by_id(existing).unwrap().unwrap();
         assert!(item.pinned);
         assert_eq!(item.note,"国区ID密码");
@@ -1143,8 +1151,12 @@ pub(crate) mod tests {
         assert_eq!(store.query("all","","plain",80).unwrap().0[0].sub_kind,"html");
         let images = store.query("all","image","",80).unwrap().0;
         assert_eq!(Path::new(&images[0].image_path),image);
+        assert_eq!(store.query("all","","unknown-source",80).unwrap().0[0].source_app,"EcoPaste导入");
+        assert_eq!(store.query("all","","exe-source",80).unwrap().0[0].source_app,"editor.exe");
+        let known = store.upsert_text("unknown-source", "Known app").unwrap();
         assert_eq!(store.import_ecopaste_at(&custom,true).unwrap().imported,0);
-        assert_eq!(store.total_count(),4);
+        assert_eq!(store.get_by_id(known).unwrap().unwrap().source_app,"Known app");
+        assert_eq!(store.total_count(),6);
         assert_eq!(store.query("all","files","",80).unwrap().0[0].content,"C:/one.txt\nC:/two.txt");
     }
 

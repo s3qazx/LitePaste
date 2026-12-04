@@ -250,8 +250,8 @@ fn to_card_data(item: &ClipItem, keyword: &str) -> ClipCardData {
         (false, Image::default())
     };
 
-    let (is_color, swatch_color) = if item.kind == "text" {
-        match parse_css_color(&item.content) {
+    let (is_color, swatch_color) = if item.kind == "text" && item.sub_kind == "color" {
+        match parse_css_color(&item.preview) {
             Some((r, g, b, a)) => (true, Color::from_argb_u8(a, r, g, b)),
             None => (false, Color::from_argb_u8(0, 0, 0, 0)),
         }
@@ -1646,6 +1646,18 @@ mod ui_tests {
     use super::*;
 
     #[test]
+    fn long_color_preview_uses_bounded_list_preview() {
+        let store = storage::tests::fixture();
+        let color = format!("hsla(210.12345,{}100.00000%, 50.00000%, 0.75000)", " ".repeat(30));
+        assert!(color.len() > 64 && color.len() <= 128);
+        store.upsert_text(&color, "test").unwrap();
+        let item = store.query("all", "", "", 80).unwrap().0.remove(0);
+        assert!(item.content.is_empty());
+        assert_eq!(item.sub_kind, "color");
+        assert!(to_card_data(&item, "").is_color);
+    }
+
+    #[test]
     #[ignore = "需要桌面会话，生成加载更多布局截图"]
     fn render_load_more() {
         use slint::winit_030::winit::platform::windows::EventLoopBuilderExtWindows;
@@ -1656,7 +1668,7 @@ mod ui_tests {
         bind_card_geometry(&app);
         app.set_app_icon(build_slint_app_icon());
         app.set_items(Rc::new(VecModel::from((0..12).map(|id| ClipCardData {
-            id, kind: "text".into(), preview: format!("测试记录 {}：100% user_id ＡＢＣ 😀", id + 1).into(),
+            id, kind: "text".into(), preview: if id == 2 { "第一行代码\n第二行代码\n第三行不应完整显示".into() } else { format!("测试记录 {}：100% user_id ＡＢＣ 😀", id + 1).into() },
             meta: "文本".into(), time_text: "2分钟前".into(), ..Default::default()
         }).collect::<Vec<_>>())).into());
         app.set_total_count(160);
@@ -1681,7 +1693,9 @@ mod ui_tests {
                 snapshot.width(), snapshot.height(), image::ColorType::Rgba8).unwrap();
             use slint::platform::{PointerEventButton, WindowEvent};
             let row = app.get_items().row_data(1).unwrap();
-            assert!((48.0..=56.0).contains(&row.card_height), "卡片高度 {}",row.card_height);
+            assert!((48.0..=58.0).contains(&row.card_height), "卡片高度 {}",row.card_height);
+            let multiline = app.get_items().row_data(2).unwrap();
+            assert!(multiline.card_height > row.card_height && multiline.card_height <= 78.0);
             let y = 70.0 + row.card_y + 6.0 + 10.0;
             let point = |x,y| slint::LogicalPosition::new(x,y);
             app.window().dispatch_event(WindowEvent::PointerMoved { position: point(row.card_x+25.0,y+20.0) });
@@ -1736,11 +1750,21 @@ mod ui_tests {
             app.set_note_editing(true);
             let note = app.window().take_snapshot().unwrap();
             image::save_buffer("target/alignment-note-preview.png",note.as_bytes(),note.width(),note.height(),image::ColorType::Rgba8).unwrap();
+            app.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+            app.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+            assert!(app.get_preview_open());
+            app.invoke_focus_root();
+            let _ = app.window().take_snapshot().unwrap();
+            assert!(!app.get_note_editing());
+            app.set_note_editing(true);
+            let _ = app.window().take_snapshot().unwrap();
             app.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Return.into() });
             app.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Return.into() });
             assert_eq!(store.get_by_id(protected).unwrap().unwrap().note,"更新后的账号备注 😀");
             assert!(!app.get_note_editing());
-            app.set_preview_open(false);
+            app.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+            app.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+            assert!(!app.get_preview_open());
             let (id, _, _) = store.upsert_image(&[40, 100, 120, 255], None, 1, 1, "thumb-test").unwrap();
             let item = store.get_by_id(id).unwrap().unwrap();
             std::fs::remove_file(&item.thumb_path).unwrap();

@@ -1,6 +1,6 @@
 [package]
 name = "litepaste"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "极简轻量、零 WebView2 的 Rust + Slint 现代剪贴板管理工具"
 
