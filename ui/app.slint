@@ -1140,20 +1140,25 @@ export component AppWindow inherits Window {
                                             horizontal-stretch: 1;
                                         }
 
-                                        // 非选中卡静默展示相对时间
-                                        Text {
-                                            visible: idx != root.selected-index && !card.row-hovered;
-                                            text: item.time_text;
-                                            color: Palette.text-muted;
-                                            font-size: TypeScale.sm;
-                                            vertical-alignment: center;
-                                        }
-
-                                        // 选中卡原地展示紧凑矢量图标动作栏（无宽大文字按钮挤压行宽）
-                                        HorizontalLayout {
-                                            visible: idx == root.selected-index || card.row-hovered;
-                                            horizontal-stretch: 0;
-                                            spacing: 2px;
+                                        right-slot := Rectangle {
+                                            width: (idx == root.selected-index || card.row-hovered) ? action-bar.preferred-width : time-label.preferred-width;
+                                            height: 24px;
+                                            time-label := Text {
+                                                x: parent.width - self.width;
+                                                width: self.preferred-width;
+                                                height: parent.height;
+                                                visible: idx != root.selected-index && !card.row-hovered;
+                                                text: item.time_text;
+                                                color: Palette.text-muted;
+                                                font-size: TypeScale.sm;
+                                                vertical-alignment: center;
+                                            }
+                                            action-bar := HorizontalLayout {
+                                                x: parent.width - self.width;
+                                                width: self.preferred-width;
+                                                height: 24px;
+                                                visible: idx == root.selected-index || card.row-hovered;
+                                                spacing: 0px;
 
                                             // 直接粘贴（回车箭头图标，矿青色）
                                             paste-btn := IconBtn {
@@ -1174,6 +1179,7 @@ export component AppWindow inherits Window {
                                             }
 
                                             // 预览（眼睛图标）
+                                            Rectangle { width: 2px; }
                                             preview-btn := IconBtn {
                                                 btn-size: 24px;
                                                 clicked => { root.open-preview(item.id); }
@@ -1194,9 +1200,10 @@ export component AppWindow inherits Window {
                                             // 复制 OCR 文字（文档线条图标）
                                             Rectangle {
                                                 visible: item.has_ocr;
-                                                width: item.has_ocr ? 24px : 0px;
+                                                width: item.has_ocr ? 26px : 0px;
                                                 height: 24px;
                                             ocr-btn := IconBtn {
+                                                x: 2px;
                                                 btn-size: 24px;
                                                 active: true;
                                                 clicked => { root.copy-ocr-text(item.id); }
@@ -1217,6 +1224,7 @@ export component AppWindow inherits Window {
                                             }
 
                                             // 复制（双页叠放图标；复制后 1.1s 内变为绿色对勾 ✓）
+                                            Rectangle { width: 2px; }
                                             copy-btn := IconBtn {
                                                 btn-size: 24px;
                                                 clicked => { root.copy-only-item(item.id); }
@@ -1247,6 +1255,7 @@ export component AppWindow inherits Window {
                                             }
 
                                             // 收藏（空心 / 实心暖金星标）
+                                            Rectangle { width: 2px; }
                                             star-btn := IconBtn {
                                                 btn-size: 24px;
                                                 active: item.pinned;
@@ -1268,6 +1277,7 @@ export component AppWindow inherits Window {
                                             }
 
                                             // 删除（垃圾桶图标，悬停变红）
+                                            Rectangle { width: 2px; }
                                             del-btn := IconBtn {
                                                 btn-size: 24px;
                                                 danger: true;
@@ -1286,6 +1296,8 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                         }
+                                    }
+
                                     }
 
                                     // 搜索词上下文高亮摘录（琥珀底精准定位命中词）
