@@ -222,15 +222,16 @@ impl Storage {
             ("max_history", s.max_history.to_string()),
             ("retention_days", s.retention_days.to_string()),
         ];
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         for (k, v) in pairs {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![k, v],
             )
             .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// 将指定记录置顶到最新时间（对应 auto_sort_on_paste）
@@ -250,9 +251,10 @@ impl Storage {
         let mut files = Vec::new();
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
             if retention_days > 0 {
                 let cutoff = Local::now().timestamp_millis() - (retention_days as i64) * 86_400_000;
-                let mut stmt = conn
+                let mut stmt = tx
                     .prepare(
                         "SELECT id, image_path, thumb_path FROM clips
                          WHERE pinned = 0 AND updated_at < ?1",
@@ -261,17 +263,16 @@ impl Storage {
                 let rows: Vec<(i64, String, String)> = stmt
                     .query_map(params![cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .map_err(|e| e.to_string())?
-                    .flatten()
-                    .collect();
+                    .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
                 for (id, img, thumb) in rows {
-                    let _ = conn.execute("DELETE FROM clips WHERE id = ?1", params![id]);
+                    tx.execute("DELETE FROM clips WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
                     if !img.is_empty() || !thumb.is_empty() {
                         files.push((img, thumb));
                     }
                 }
             }
             if max_count > 0 {
-                let mut stmt = conn
+                let mut stmt = tx
                     .prepare(
                         "SELECT id, image_path, thumb_path FROM clips
                          WHERE pinned = 0
@@ -284,15 +285,15 @@ impl Storage {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                     })
                     .map_err(|e| e.to_string())?
-                    .flatten()
-                    .collect();
+                    .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
                 for (id, img, thumb) in rows {
-                    let _ = conn.execute("DELETE FROM clips WHERE id = ?1", params![id]);
+                    tx.execute("DELETE FROM clips WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
                     if !img.is_empty() || !thumb.is_empty() {
                         files.push((img, thumb));
                     }
                 }
             }
+            tx.commit().map_err(|e| e.to_string())?;
         }
         for (img, thumb) in files {
             self.remove_managed_file(&img);
@@ -1013,6 +1014,28 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("storage-tests")
             .join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         Storage::open_at(root).unwrap()
+    }
+
+    #[test]
+    fn settings_and_pruning_roll_back_on_error() {
+        let store = fixture();
+        let original = AppSettings::default();
+        store.save_settings(&original).unwrap();
+        store.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER reject_setting BEFORE UPDATE ON settings WHEN new.key = 'retention_days'
+             BEGIN SELECT RAISE(ABORT, 'test rollback'); END;").unwrap();
+        let updated = AppSettings { theme_mode: "light".into(), ..original };
+        assert!(store.save_settings(&updated).is_err());
+        assert_eq!(store.load_settings().theme_mode, "dark");
+        let first = store.upsert_text("first", "test").unwrap();
+        let second = store.upsert_text("second", "test").unwrap();
+        store.conn.lock().unwrap().execute_batch(&format!(
+            "UPDATE clips SET updated_at = 0;
+             CREATE TRIGGER reject_delete BEFORE DELETE ON clips WHEN old.id = {second}
+             BEGIN SELECT RAISE(ABORT, 'test rollback'); END;")).unwrap();
+        assert!(store.prune_history(0, 1).is_err());
+        assert!(store.get_by_id(first).unwrap().is_some());
+        assert!(store.get_by_id(second).unwrap().is_some());
     }
 
     #[test]
