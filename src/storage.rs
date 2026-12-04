@@ -936,6 +936,10 @@ impl Storage {
 fn detect_ecopaste_data_dir() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
     let default_dir = PathBuf::from(appdata).join("com.ayangweb.EcoPaste");
+    detect_ecopaste_data_dir_at(&default_dir)
+}
+
+fn detect_ecopaste_data_dir_at(default_dir: &Path) -> Option<PathBuf> {
     let store_json = default_dir.join(".store.json");
 
     if let Ok(content) = fs::read_to_string(&store_json) {
@@ -948,14 +952,17 @@ fn detect_ecopaste_data_dir() -> Option<PathBuf> {
     }
 
     if default_dir.join("EcoPaste.db").exists() {
-        return Some(default_dir);
+        return Some(default_dir.to_path_buf());
     }
     None
 }
 
 /// 用标准 JSON 解码处理转义及 UTF-16 代理对。
 fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(json).ok()?.get(key)?.as_str().map(str::to_owned)
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    // EcoPaste 0.5 将存储目录放在 globalStore.env，兼容旧版顶层配置。
+    value.pointer("/globalStore/env").and_then(|env| env.get(key)).and_then(|v| v.as_str())
+        .or_else(|| value.get(key).and_then(|v| v.as_str())).map(str::to_owned)
 }
 
 fn parse_json_string_array(input: &str) -> Vec<String> {
@@ -1156,6 +1163,27 @@ pub(crate) mod tests {
         assert!(file_thumb.is_file());
         store.clear_unpinned().unwrap();
         assert!(!file_thumb.exists());
+    }
+
+    #[test]
+    fn ecopaste_nested_and_legacy_data_directories() {
+        let store = fixture();
+        let config_dir = store.data_dir.join("eco-config");
+        let custom_dir = store.data_dir.join("自定义😀");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(custom_dir.join("EcoPaste.db"), []).unwrap();
+        for config in [
+            serde_json::json!({"globalStore": {"env": {"saveDataDir": custom_dir}}}),
+            serde_json::json!({"saveDataDir": custom_dir}),
+        ] {
+            fs::write(config_dir.join(".store.json"), config.to_string()).unwrap();
+            assert_eq!(detect_ecopaste_data_dir_at(&config_dir), Some(custom_dir.clone()));
+        }
+        fs::write(config_dir.join(".store.json"), "invalid json").unwrap();
+        assert_eq!(detect_ecopaste_data_dir_at(&config_dir), None);
+        fs::write(config_dir.join("EcoPaste.db"), []).unwrap();
+        assert_eq!(detect_ecopaste_data_dir_at(&config_dir), Some(config_dir));
     }
 
     #[test]
