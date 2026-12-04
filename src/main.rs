@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clipboard;
+mod icon;
 mod ocr;
 mod storage;
 mod win_hooks;
