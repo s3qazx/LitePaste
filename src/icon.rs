@@ -62,4 +62,3 @@ pub fn generate_app_icon_rgba() -> Vec<u8> {
     }
     rgba
 }
-
