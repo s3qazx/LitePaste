@@ -1,0 +1,51 @@
+[package]
+name = "litepaste"
+version = "0.1.0"
+edition = "2021"
+description = "极简轻量、零 WebView2 的 Rust + Slint 现代剪贴板管理工具"
+
+[dependencies]
+# Slint 纯 Rust 软件渲染器：零 WebView2、零 OpenGL 上下文显存膨胀，兼容 MinGW GNU
+slint = { version = "1.9", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "std"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif", "webp"] }
+sha2 = "0.10"
+chrono = "0.4"
+directories = "5"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dwm",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Globalization",
+    "Storage",
+    "Storage_Streams",
+    "Foundation",
+    "Foundation_Collections",
+]
+
+[build-dependencies]
+slint-build = "1.9"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
