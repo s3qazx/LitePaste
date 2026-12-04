@@ -559,12 +559,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .select()?;
     let app = AppWindow::new()?;
     app.on_activate_search(win_hooks::focus_search_window);
+    {
+        let weak = app.as_weak();
+        let cfg = settings.clone();
+        app.on_restore_panel_focus_mode(move || {
+            if let Some(win) = weak.upgrade() {
+                let (focus_search, show_tb) = cfg.lock().map(|s| (s.default_focus_search, s.show_taskbar_icon)).unwrap_or((true, false));
+                if focus_search { win.invoke_focus_search(); }
+                else {
+                    win.invoke_focus_root();
+                    win_hooks::style_and_focus_ui_window(show_tb, false);
+                    let target = win_hooks::last_external_hwnd();
+                    if target != 0 { win_hooks::activate_window(windows::Win32::Foundation::HWND(target as *mut _)); }
+                }
+            }
+        });
+    }
     let geometry_weak = app.as_weak();
     app.on_card_geometry(move |index, y, height| {
         if let Some(app) = geometry_weak.upgrade() {
             let model = app.get_items();
             if let Some(mut row) = model.row_data(index as usize) {
-                if row.card_y != y || row.card_height != height {
+                if (row.card_y - y).abs() > 0.5 || (row.card_height - height).abs() > 0.5 {
                     row.card_y = y;
                     row.card_height = height;
                     model.set_row_data(index as usize, row);
@@ -752,8 +768,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         sync_settings_to_ui(&win, &s);
                     }
                 }
-                win.set_settings_open(next);
-                win.invoke_focus_root();
+                if next { win.set_settings_open(true); win.invoke_focus_root(); }
+                else { win.invoke_close_subview(); }
             }
         });
     }
@@ -1269,7 +1285,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             0x26 => win.invoke_move_selection(-1),
                             0x28 => win.invoke_move_selection(1),
                             0x0D => win.invoke_paste_selected(),
-                            0x1B => win.invoke_hide_requested(),
+                            0x1B => {
+                                if win.get_preview_open() || win.get_settings_open() { win.invoke_close_subview(); }
+                                else { win.invoke_hide_requested(); }
+                            }
                             0x46 => win.invoke_focus_search(),
                             0x50 => win.invoke_toggle_pin_window(),
                             0x20 | 0x100 => win.invoke_preview_selected(),
@@ -1545,6 +1564,18 @@ mod ui_tests {
             meta: "文本 · 测试".into(), ..Default::default()
         }).collect::<Vec<_>>())).into());
         app.set_total_count(160);
+        app.set_set_auto_paste("single".into());
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let copied = actions.clone();
+        app.on_copy_only_item(move |id| copied.borrow_mut().push(("copy", id)));
+        let pasted = actions.clone();
+        app.on_paste_item(move |id| pasted.borrow_mut().push(("paste", id)));
+        let starred = actions.clone();
+        app.on_toggle_pin(move |id| starred.borrow_mut().push(("star", id)));
+        let previewed = actions.clone();
+        app.on_open_preview(move |id| previewed.borrow_mut().push(("preview", id)));
+        let deleted = actions.clone();
+        app.on_delete_item(move |id| deleted.borrow_mut().push(("delete", id)));
         app.window().set_size(slint::PhysicalSize::new(440, 660));
         let weak = app.as_weak();
         slint::Timer::single_shot(Duration::from_millis(500), move || {
@@ -1552,6 +1583,21 @@ mod ui_tests {
             let snapshot = app.window().take_snapshot().unwrap();
             image::save_buffer("target/load-more-preview.png", snapshot.as_bytes(),
                 snapshot.width(), snapshot.height(), image::ColorType::Rgba8).unwrap();
+            // 固定尺寸测试布局中的第二行，按实际快照宽度与缩放转换命中坐标。
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let scale = app.window().scale_factor();
+            let point = |x, y| slint::LogicalPosition::new(x / scale, y / scale);
+            app.window().dispatch_event(WindowEvent::PointerMoved { position: point(200.0, 300.0) });
+            for offset in [126.0, 87.0, 168.0, 48.0] {
+                let position = point(snapshot.width() as f32 - offset, 271.0);
+                app.window().dispatch_event(WindowEvent::PointerMoved { position });
+                let hovered = app.window().take_snapshot().unwrap();
+                image::save_buffer("target/followup-hover-preview.png", hovered.as_bytes(),
+                    hovered.width(), hovered.height(), image::ColorType::Rgba8).unwrap();
+                app.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+                app.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+            }
+            assert_eq!(*actions.borrow(), [("copy", 1), ("star", 1), ("preview", 1), ("delete", 1)]);
             slint::quit_event_loop().unwrap();
         });
         app.run().unwrap();

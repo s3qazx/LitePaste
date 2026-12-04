@@ -400,6 +400,7 @@ export component AppWindow inherits Window {
 
     callback search-changed(string);
     callback activate-search();
+    callback restore-panel-focus-mode();
     callback filter-changed(string, string);
     callback paste-item(int);
     callback copy-only-item(int);
@@ -439,6 +440,12 @@ export component AppWindow inherits Window {
     callback paste-selected();
     callback paste-by-slot(int);
     callback preview-selected();
+
+    public function close-subview() {
+        root.preview-open = false;
+        root.settings-open = false;
+        root.restore-panel-focus-mode();
+    }
 
     public function focus-root() {
         key-handler.focus();
@@ -481,8 +488,7 @@ export component AppWindow inherits Window {
             height: 100%;
             key-pressed(event) => {
                 if (root.preview-open && event.text == " ") {
-                    root.preview-open = false;
-                    root.focus-root();
+                    root.close-subview();
                     return accept;
                 }
                 if (event.modifiers.alt && (event.text == "p" || event.text == "P")) {
@@ -490,15 +496,8 @@ export component AppWindow inherits Window {
                     return accept;
                 }
                 if (event.text == Key.Escape) {
-                    if (root.preview-open) {
-                        root.preview-open = false;
-                        root.focus-root();
-                    } else if (root.settings-open) {
-                        root.settings-open = false;
-                        root.focus-root();
-                    } else {
-                        root.hide-requested();
-                    }
+                    if (root.preview-open || root.settings-open) { root.close-subview(); }
+                    else { root.hide-requested(); }
                     return accept;
                 }
                 if (event.modifiers.control && (event.text == "p" || event.text == "P")) {
@@ -1076,7 +1075,9 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            for item[idx] in root.items: Rectangle {
+                            for item[idx] in root.items: card := Rectangle {
+                                property <bool> row-hovered: card-ta.has-hover || paste-btn.hovered || preview-btn.hovered
+                                    || (item.has_ocr && ocr-btn.hovered) || copy-btn.hovered || star-btn.hovered || del-btn.hovered;
                                 changed y => { root.card-geometry(idx, self.y / 1px, self.height / 1px); }
                                 changed height => { root.card-geometry(idx, self.y / 1px, self.height / 1px); }
                                 border-radius: 8px;
@@ -1084,7 +1085,7 @@ export component AppWindow inherits Window {
                                 border-color: idx == root.selected-index ? Palette.accent : Palette.card-border;
                                 background: idx == root.selected-index
                                     ? Palette.bg-selected
-                                    : (card-ta.has-hover ? Palette.bg-card-hover : Palette.bg-surface);
+                                    : (card.row-hovered ? Palette.bg-card-hover : Palette.bg-surface);
                                 animate background, border-color { duration: 120ms; easing: ease-out; }
 
                                 card-ta := TouchArea {
@@ -1140,7 +1141,8 @@ export component AppWindow inherits Window {
                                         }
 
                                         // 非选中卡静默展示相对时间
-                                        if idx != root.selected-index && !card-ta.has-hover: Text {
+                                        Text {
+                                            visible: idx != root.selected-index && !card.row-hovered;
                                             text: item.time_text;
                                             color: Palette.text-muted;
                                             font-size: TypeScale.sm;
@@ -1148,7 +1150,8 @@ export component AppWindow inherits Window {
                                         }
 
                                         // 选中卡原地展示紧凑矢量图标动作栏（无宽大文字按钮挤压行宽）
-                                        if idx == root.selected-index || card-ta.has-hover: HorizontalLayout {
+                                        HorizontalLayout {
+                                            visible: idx == root.selected-index || card.row-hovered;
                                             horizontal-stretch: 0;
                                             spacing: 2px;
 
@@ -1189,7 +1192,11 @@ export component AppWindow inherits Window {
                                             }
 
                                             // 复制 OCR 文字（文档线条图标）
-                                            if item.has_ocr: ocr-btn := IconBtn {
+                                            Rectangle {
+                                                visible: item.has_ocr;
+                                                width: item.has_ocr ? 24px : 0px;
+                                                height: 24px;
+                                            ocr-btn := IconBtn {
                                                 btn-size: 24px;
                                                 active: true;
                                                 clicked => { root.copy-ocr-text(item.id); }
@@ -1205,6 +1212,8 @@ export component AppWindow inherits Window {
                                                     stroke-width: 1.4px;
                                                     commands: "M 3 2.5 L 13 2.5 L 13 13.5 L 3 13.5 Z M 5.5 6 L 10.5 6 M 5.5 8.5 L 10.5 8.5 M 5.5 11 L 8.5 11";
                                                 }
+                                            }
+
                                             }
 
                                             // 复制（双页叠放图标；复制后 1.1s 内变为绿色对勾 ✓）
@@ -1533,9 +1542,7 @@ export component AppWindow inherits Window {
                             y: 5px;
                             label: "返回列表 (Esc)";
                             clicked => {
-                                root.settings-open = false;
-                                root.activate-search();
-                                search-input.focus();
+                                root.close-subview();
                             }
                         }
                     }
@@ -2070,9 +2077,7 @@ export component AppWindow inherits Window {
                                 y: 8px;
                                 label: "返回 (Esc)";
                                 clicked => {
-                                    root.preview-open = false;
-                                    root.activate-search();
-                                    search-input.focus();
+                                    root.close-subview();
                                 }
                             }
 
