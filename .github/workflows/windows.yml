@@ -1,0 +1,133 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  RUSTFLAGS: '-C target-feature=+crt-static'
+  BUILD_TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  verify:
+    name: Windows checks and package
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install stable Rust and check release version
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "version=$(rustc --version)" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Path target/ci-logs -Force | Out-Null
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            if ($env:GITHUB_REF_NAME -ne "v$version") { throw '标签与 Cargo.toml 版本不一致' }
+          }
+      - name: Cache Rust dependencies and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            target/release
+            target/x86_64-pc-windows-msvc
+          key: windows-msvc-static-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+      - name: Clippy (all targets, deny warnings)
+        run: |
+          cargo clippy --locked --target $env:BUILD_TARGET --all-targets -- -D warnings *> target/ci-logs/clippy.log
+          $code = $LASTEXITCODE
+          Get-Content target/ci-logs/clippy.log -Tail 40
+          if ($code -ne 0) { exit $code }
+      - name: Unit tests
+        run: |
+          cargo test --locked --target $env:BUILD_TARGET *> target/ci-logs/tests.log
+          $code = $LASTEXITCODE
+          Get-Content target/ci-logs/tests.log -Tail 40
+          if ($code -ne 0) { exit $code }
+      - name: Desktop regression tests (150 percent scale)
+        timeout-minutes: 5
+        env:
+          SLINT_SCALE_FACTOR: '1.5'
+        run: |
+          cargo test --locked --target $env:BUILD_TARGET -- --ignored --test-threads=1 --nocapture *> target/ci-logs/desktop.log
+          $code = $LASTEXITCODE
+          Get-Content target/ci-logs/desktop.log -Tail 60
+          if ($code -ne 0) { exit $code }
+      - name: Build release
+        run: |
+          cargo build --locked --release --target $env:BUILD_TARGET *> target/ci-logs/release.log
+          $code = $LASTEXITCODE
+          Get-Content target/ci-logs/release.log -Tail 40
+          if ($code -ne 0) { exit $code }
+      - name: Runtime smoke test (20 clipboard and wake cycles)
+        timeout-minutes: 3
+        run: ./.github/scripts/windows-smoke.ps1 -Exe "target/$env:BUILD_TARGET/release/litepaste.exe"
+      - name: Package with build provenance and checksums
+        run: ./.github/scripts/package.ps1
+      - name: Upload verification logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-verification-${{ github.sha }}
+          path: |
+            target/ci-logs/
+            target/load-more-preview.png
+            target/followup-hover-preview.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload portable build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-portable-${{ github.sha }}
+          path: target/dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-portable-${{ github.sha }}
+          path: dist
+      - name: Publish verified cloud artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp CHANGELOG.md release-notes.md
+          printf '\n云端验证与构建记录：[GitHub Actions](%s/%s/actions/runs/%s)。\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> release-notes.md
+          printf '\n附件由该任务从标签源码编译；BUILD-INFO.json 可追溯到提交，SHA256SUMS.txt 用于校验下载。\n' >> release-notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "LitePaste $GITHUB_REF_NAME" --notes-file release-notes.md
+          gh release upload "$GITHUB_REF_NAME" dist/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false
