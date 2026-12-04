@@ -27,15 +27,19 @@ where
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
 
+            let mut engine = None;
             while let Ok(job) = rx.recv() {
-                if let Ok(text) = recognize_image_file(&job.image_path) {
-                    let cleaned = text.trim().to_string();
-                    if !cleaned.is_empty() {
-                        on_done(job.clip_id, cleaned);
+                if engine.is_none() { engine = create_ocr_engine().ok(); }
+                if let Some(ref engine) = engine {
+                    if let Ok(text) = recognize_with_engine(&job.image_path, engine) {
+                        let cleaned = text.trim().to_string();
+                        if !cleaned.is_empty() {
+                            on_done(job.clip_id, cleaned);
+                        }
                     }
                 }
             }
-
+            drop(engine);
             unsafe {
                 CoUninitialize();
             }
@@ -45,9 +49,14 @@ where
 }
 
 /// 调用 Windows 原生离线 OCR 识别图片文字（零额外模型、用完即释放）
+#[allow(dead_code)] // 保留独立调用入口。
 pub fn recognize_image_file(path: &Path) -> Result<String, String> {
+    recognize_with_engine(path, &create_ocr_engine()?)
+}
+
+fn create_ocr_engine() -> Result<OcrEngine, String> {
     // 优先使用用户系统语言（中文 Windows 下原生支持中英混排）
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+    OcrEngine::TryCreateFromUserProfileLanguages()
         .or_else(|_| {
             let lang = Language::CreateLanguage(&HSTRING::from("zh-Hans-CN"))?;
             OcrEngine::TryCreateFromLanguage(&lang)
@@ -56,8 +65,10 @@ pub fn recognize_image_file(path: &Path) -> Result<String, String> {
             let lang = Language::CreateLanguage(&HSTRING::from("en-US"))?;
             OcrEngine::TryCreateFromLanguage(&lang)
         })
-        .map_err(|e| format!("初始化 Windows OCR 引擎失败: {e}"))?;
+        .map_err(|e| format!("初始化 Windows OCR 引擎失败: {e}"))
+}
 
+fn recognize_with_engine(path: &Path, engine: &OcrEngine) -> Result<String, String> {
     let max = OcrEngine::MaxImageDimension().unwrap_or(4096).max(1);
     let mut image = image::open(path).map_err(|e| format!("读取 OCR 图片失败: {e}"))?;
     if image.width() > max {
@@ -69,7 +80,7 @@ pub fn recognize_image_file(path: &Path) -> Result<String, String> {
         let chunk = image.crop_imm(0, top, image.width(), height);
         let mut bytes = std::io::Cursor::new(Vec::new());
         chunk.write_to(&mut bytes, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-        let lines = recognize_chunk(&engine, &bytes.into_inner()).map_err(|e| format!("OCR 分块 {top} 失败: {e}"))?;
+        let lines = recognize_chunk(engine, &bytes.into_inner()).map_err(|e| format!("OCR 分块 {top} 失败: {e}"))?;
         append_lines(&mut output, lines);
     }
     Ok(output.join("\n"))

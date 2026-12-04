@@ -12,11 +12,11 @@ use slint::{
     Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 use storage::{AppSettings, ClipItem, Storage};
 use win_hooks::WinEvent;
@@ -29,6 +29,66 @@ const MAX_THUMB_CACHE: usize = 64;
 // 缩略图内存缓存（UI 主线程局部存储，隐藏窗口时统一清空释放像素内存）
 thread_local! {
     static THUMB_CACHE: RefCell<HashMap<i64, Image>> = RefCell::new(HashMap::new());
+}
+
+static THUMB_WORKER: OnceLock<mpsc::Sender<ClipItem>> = OnceLock::new();
+static THUMB_PENDING: Mutex<Option<HashSet<i64>>> = Mutex::new(None);
+
+fn queue_thumbnail(item: &ClipItem) {
+    if let Some(sender) = THUMB_WORKER.get() {
+        let mut pending = THUMB_PENDING.lock().unwrap();
+        let pending = pending.get_or_insert_with(HashSet::new);
+        if pending.insert(item.id) && sender.send(item.clone()).is_err() {
+            pending.remove(&item.id);
+        }
+    }
+}
+
+fn start_thumbnail_worker(storage: Storage, weak: slint::Weak<AppWindow>, visible: Arc<AtomicBool>) {
+    let (tx, rx) = mpsc::channel::<ClipItem>();
+    THUMB_WORKER.set(tx).expect("缩略图线程只能启动一次");
+    std::thread::Builder::new().name("litepaste-thumb".into()).spawn(move || {
+        while let Ok(item) = rx.recv() {
+            // 重新读取完整路径，列表里的 files 正文可能已截断。
+            let path = storage.get_by_id(item.id).ok().flatten()
+                .and_then(|current| storage.ensure_thumb_for_item(&current));
+            if let Some(path) = path {
+                let weak = weak.clone();
+                let visible = visible.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if visible.load(Ordering::Relaxed) {
+                        if let Some(app) = weak.upgrade() {
+                            let model = app.get_items();
+                            for index in 0..model.row_count() {
+                                if let Some(mut row) = model.row_data(index) {
+                                    if row.id as i64 == item.id {
+                                        if let Ok(image) = Image::load_from_path(&path) {
+                                            cache_thumbnail(item.id, image.clone());
+                                            row.thumb = image;
+                                            row.has_thumb = true;
+                                            model.set_row_data(index, row);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pending) = THUMB_PENDING.lock().unwrap().as_mut() { pending.remove(&item.id); }
+                });
+            } else if let Some(pending) = THUMB_PENDING.lock().unwrap().as_mut() {
+                pending.remove(&item.id);
+            }
+        }
+    }).expect("启动缩略图后台线程失败");
+}
+
+fn cache_thumbnail(id: i64, image: Image) {
+    THUMB_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_THUMB_CACHE { cache.clear(); }
+        cache.insert(id, image);
+    });
 }
 
 fn clear_thumb_cache() {
@@ -223,28 +283,23 @@ fn check_files_missing(content: &str) -> bool {
 }
 
 /// 将存储层 ClipItem 映射为 Slint UI 卡片模型（带缩略图内存缓存、搜索词高亮、色块与失效检测）
-fn to_card_data(item: &ClipItem, storage: &Storage, keyword: &str) -> ClipCardData {
+fn to_card_data(item: &ClipItem, keyword: &str) -> ClipCardData {
     let meta = format_item_meta(item);
 
     let (has_thumb, thumb) = if item.kind == "image" || item.kind == "files" {
         let cached = THUMB_CACHE.with(|c| c.borrow().get(&item.id).cloned());
         if let Some(img) = cached {
             (true, img)
-        } else if let Some(thumb_path) = storage.ensure_thumb_for_item(item) {
-            match Image::load_from_path(&thumb_path) {
+        } else if !item.thumb_path.is_empty() && Path::new(&item.thumb_path).is_file() {
+            match Image::load_from_path(Path::new(&item.thumb_path)) {
                 Ok(img) => {
-                    THUMB_CACHE.with(|c| {
-                        let mut map = c.borrow_mut();
-                        if map.len() >= MAX_THUMB_CACHE {
-                            map.clear();
-                        }
-                        map.insert(item.id, img.clone());
-                    });
+                    cache_thumbnail(item.id, img.clone());
                     (true, img)
                 }
                 Err(_) => (false, Image::default()),
             }
         } else {
+            queue_thumbnail(item);
             (false, Image::default())
         }
     } else {
@@ -342,7 +397,7 @@ fn refresh_ui_list(app: &AppWindow, storage: &Storage) {
         .unwrap_or_default();
     let cards: Vec<ClipCardData> = rows
         .iter()
-        .map(|item| to_card_data(item, storage, &keyword))
+        .map(|item| to_card_data(item, &keyword))
         .collect();
     let len = cards.len() as i32;
 
@@ -538,6 +593,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (cursor_x, cursor_y) = win_hooks::cursor_position();
     storage.migrate_window_dip(&mut initial_settings, win_hooks::monitor_work_area(cursor_x, cursor_y).1)?;
     let settings = Arc::new(Mutex::new(initial_settings.clone()));
+    let blur_auto_hide = Arc::new(AtomicBool::new(initial_settings.blur_auto_hide));
 
     slint::BackendSelector::new()
         .with_winit_window_attributes_hook(|attributes| attributes.with_active(false))
@@ -582,6 +638,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let prev_hwnd = Arc::new(AtomicIsize::new(0));
     let is_visible = Arc::new(AtomicBool::new(true));
+    start_thumbnail_worker(storage.clone(), app_weak.clone(), is_visible.clone());
     let pin_window = Arc::new(AtomicBool::new(false));
     let last_show_ms = Arc::new(AtomicI64::new(Local::now().timestamp_millis()));
 
@@ -823,9 +880,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let st = storage.clone();
         let cfg = settings.clone();
         let weak = app_weak.clone();
+        let blur_hide = blur_auto_hide.clone();
         app.on_toggle_blur_hide(move || {
             if let Ok(mut s) = cfg.lock() {
                 s.blur_auto_hide = !s.blur_auto_hide;
+                blur_hide.store(s.blur_auto_hide, Ordering::Relaxed);
                 let _ = st.save_settings(&s);
                 if let Some(win) = weak.upgrade() {
                     win.set_set_blur_hide(s.blur_auto_hide);
@@ -1428,7 +1487,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
             WinEvent::FocusLost => {
-                let blur_hide = cfg.try_lock().map(|s| s.blur_auto_hide).unwrap_or(true);
+                let blur_hide = blur_auto_hide.load(Ordering::Relaxed);
                 let elapsed = Local::now().timestamp_millis() - last_show.load(Ordering::Relaxed);
                 if blur_hide
                     && vis.load(Ordering::Relaxed)
@@ -1463,7 +1522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             WinEvent::ExitRequested => {
-                win_hooks::shutdown_win_service();
+                win_hooks::request_shutdown();
                 let _ = slint::quit_event_loop();
             }
         });
@@ -1546,7 +1605,7 @@ mod ui_tests {
         let app = AppWindow::new().unwrap();
         app.set_items(Rc::new(VecModel::from((0..3).map(|id| ClipCardData {
             id, kind: "text".into(), preview: format!("测试记录 {}：100% user_id ＡＢＣ 😀", id + 1).into(),
-            meta: "文本 · 测试".into(), ..Default::default()
+            meta: "文本 · 测试".into(), time_text: "2分钟前".into(), ..Default::default()
         }).collect::<Vec<_>>())).into());
         app.set_total_count(160);
         app.set_set_auto_paste("single".into());
@@ -1583,8 +1642,32 @@ mod ui_tests {
                 app.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
             }
             assert_eq!(*actions.borrow(), [("copy", 1), ("star", 1), ("preview", 1), ("delete", 1)]);
-            slint::quit_event_loop().unwrap();
+            let store = storage::tests::fixture();
+            let (id, _, _) = store.upsert_image(&[40, 100, 120, 255], None, 1, 1, "thumb-test").unwrap();
+            let item = store.get_by_id(id).unwrap().unwrap();
+            std::fs::remove_file(&item.thumb_path).unwrap();
+            start_thumbnail_worker(store, app.as_weak(), Arc::new(AtomicBool::new(true)));
+            let row = to_card_data(&item, "");
+            assert!(!row.has_thumb);
+            app.set_items(Rc::new(VecModel::from(vec![row])).into());
+            queue_thumbnail(&item);
+            finish_thumbnail_test(app.as_weak(), id, 250);
         });
         app.run().unwrap();
     }
+
+    fn finish_thumbnail_test(weak: slint::Weak<AppWindow>, id: i64, attempts: usize) {
+        slint::Timer::single_shot(Duration::from_millis(20), move || {
+            let app = weak.upgrade().unwrap();
+            if app.get_items().row_data(0).unwrap().has_thumb {
+                assert!(THUMB_CACHE.with(|cache| cache.borrow().contains_key(&id)));
+                assert!(!THUMB_PENDING.lock().unwrap().as_ref().unwrap().contains(&id));
+                slint::quit_event_loop().unwrap();
+            } else {
+                assert!(attempts > 0, "后台缩略图未更新对应行");
+                finish_thumbnail_test(weak, id, attempts - 1);
+            }
+        });
+    }
+
 }

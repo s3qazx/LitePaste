@@ -2,7 +2,8 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
+
 use std::thread;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -49,6 +50,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::clipboard;
+
+static WIN32_THREAD: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_APP_TOGGLE: u32 = WM_APP + 2;
@@ -348,20 +352,34 @@ where
     request_prune_history();
     emit(WinEvent::ClipboardChanged);
 
-    thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("litepaste-win32".into())
         .spawn(move || unsafe {
             run_win32_loop();
         })
         .expect("启动 Win32 后台监听线程失败");
+    *WIN32_THREAD.lock().unwrap() = Some(handle);
 }
 
 /// 通知 Win32 后台线程优雅清理钩子与托盘图标并退出
-pub fn shutdown_win_service() {
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
     let raw = HIDDEN_HWND.load(Ordering::SeqCst);
     if raw != 0 {
         unsafe {
             let _ = PostMessageW(HWND(raw as *mut _), WM_APP_SHUTDOWN, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn shutdown_win_service() {
+    request_shutdown();
+    let handle = WIN32_THREAD.lock().unwrap().take();
+    if let Some(handle) = handle {
+        if handle.thread().id() != thread::current().id() {
+            let _ = handle.join();
+        } else {
+            *WIN32_THREAD.lock().unwrap() = Some(handle);
         }
     }
 }
@@ -742,6 +760,7 @@ unsafe fn run_win32_loop() {
     .expect("创建隐藏 Win32 宿主窗口失败");
 
     HIDDEN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) { request_shutdown(); }
     TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
     // 1. 注册系统剪贴板监听
