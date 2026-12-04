@@ -69,6 +69,7 @@ pub struct ClipItem {
     pub kind: String,       // "text" | "image" | "files"
     pub content: String,    // 文本正文 / 文件路径列表 / 图片路径
     pub preview: String,    // 卡片预览文本
+    pub match_source: String,
     pub ocr_text: String,   // 图片离线 OCR 识别文本
     pub image_path: String, // 原图路径
     pub thumb_path: String, // 缩略图路径
@@ -108,6 +109,7 @@ impl Storage {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 3000;
              PRAGMA temp_store = MEMORY;
              CREATE TABLE IF NOT EXISTS clips (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -525,9 +527,11 @@ impl Storage {
             values.push(category.to_string().into());
             conditions.push(format!("kind = ?{}", values.len()));
         }
+        let mut match_column = "''".to_string();
         if !kw.is_empty() {
             values.push(kw.clone().into());
             let n = values.len();
+            match_column = format!("match_window_icase(content, ocr_text, ?{n})");
             conditions.push(format!("(contains_icase(content, ?{n}) OR contains_icase(ocr_text, ?{n}) OR contains_icase(source_app, ?{n}))"));
             if keyword.chars().count() >= 3 && !kw.contains('\0') {
                 // 双引号转义为 FTS 短语，所有符号都按字面值处理。
@@ -544,7 +548,7 @@ impl Storage {
             "SELECT id, kind,
              CASE WHEN kind = 'files' THEN substr(content, 1, 32768)
                   WHEN kind = 'text' AND char_count <= 64 THEN substr(content, 1, 64) ELSE '' END,
-             preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at
+             preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, {match_column}
              FROM clips{filter} ORDER BY updated_at DESC, id DESC LIMIT ?{}", values.len());
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
@@ -553,6 +557,7 @@ impl Storage {
                 rusqlite::params_from_iter(values.iter()),
                 |r| {
                     Ok(ClipItem {
+                        match_source: r.get(13)?,
                         id: r.get(0)?,
                         kind: r.get(1)?,
                         content: r.get(2)?,
@@ -591,6 +596,7 @@ impl Storage {
         let mut rows = stmt
             .query_map(params![id], |r| {
                 Ok(ClipItem {
+                    match_source: String::new(),
                     id: r.get(0)?,
                     kind: r.get(1)?,
                     content: r.get(2)?,
@@ -972,6 +978,34 @@ fn parse_ecopaste_time(s: &str) -> i64 {
     Local::now().timestamp_millis()
 }
 
+// 保留原文 UTF-8 边界，Unicode 小写展开也能定位；内存只随关键词长度增长。
+pub(crate) fn match_range_icase(text: &str, keyword: &str) -> Option<(usize, usize)> {
+    let needle: Vec<char> = keyword.to_lowercase().chars().collect();
+    if needle.is_empty() { return None; }
+    let mut window = std::collections::VecDeque::with_capacity(needle.len());
+    for (start, ch) in text.char_indices() {
+        for lower in ch.to_lowercase() {
+            window.push_back((lower, start, start + ch.len_utf8()));
+            if window.len() > needle.len() { window.pop_front(); }
+            if window.len() == needle.len() && window.iter().map(|x| x.0).eq(needle.iter().copied()) {
+                return Some((window.front()?.1, window.back()?.2));
+            }
+        }
+    }
+    None
+}
+
+fn match_window_icase(content: &str, ocr: &str, keyword: &str) -> String {
+    for text in [content, ocr] {
+        if let Some((start, end)) = match_range_icase(text, keyword) {
+            let left = text[..start].char_indices().rev().nth(47).map_or(0, |x| x.0);
+            let right = text[end..].char_indices().nth(48).map_or(text.len(), |x| end + x.0);
+            return text[left..right].to_string();
+        }
+    }
+    String::new()
+}
+
 fn initialize_search(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function("contains_icase", 2,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
@@ -980,6 +1014,9 @@ fn initialize_search(conn: &Connection) -> rusqlite::Result<()> {
             let needle = ctx.get::<String>(1)?;
             Ok(text.to_lowercase().contains(&needle.to_lowercase()))
         })?;
+    conn.create_scalar_function("match_window_icase", 3,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(match_window_icase(ctx.get_raw(0).as_str()?, ctx.get_raw(1).as_str()?, ctx.get_raw(2).as_str()?)))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
         let tx = conn.unchecked_transaction()?;
@@ -1005,12 +1042,12 @@ fn initialize_search(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-    fn fixture() -> Storage {
+    pub(crate) fn fixture() -> Storage {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("storage-tests")
             .join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         Storage::open_at(root).unwrap()
@@ -1072,6 +1109,27 @@ mod tests {
         initialize_search(&conn).unwrap();
         drop(conn);
         assert_eq!(store.query("all", "", "entry", 160).unwrap().1, 85);
+    }
+
+    #[test]
+    fn long_search_returns_bounded_context() {
+        let store = fixture();
+        let body = format!("{}Needle{}", "甲".repeat(3000), "乙".repeat(1994));
+        store.upsert_text(&body, "OnlySourceApp").unwrap();
+        let (id, _, _) = store.upsert_image(&[1,2,3,255], None, 1, 1, "OnlySourceApp").unwrap();
+        store.update_ocr_text(id, &format!("{}Needle{}", "前".repeat(800), "后".repeat(194))).unwrap();
+        let rows = store.query("all", "", "needle", 80).unwrap().0;
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(row.content.is_empty());
+            assert!(row.match_source.chars().count() <= 102);
+            let (before, hit, after) = crate::extract_match_snippet(&row.match_source, "", "needle").unwrap();
+            assert_eq!(hit, "Needle");
+            assert!(!before.is_empty() && !after.is_empty());
+        }
+        assert_eq!(match_range_icase("xİSTANBUL", "i̇stanbul"), Some((1, 10)));
+        assert!(store.query("all", "", "OnlySourceApp", 80).unwrap().0.iter().all(|r| r.match_source.is_empty()));
+        assert!(store.query("all", "", "", 80).unwrap().0.iter().all(|r| r.match_source.is_empty()));
     }
 
     #[test]
