@@ -105,6 +105,8 @@ static PANEL_NOACTIVATE: AtomicBool = AtomicBool::new(false);
 static PANEL_VISIBLE: AtomicBool = AtomicBool::new(false);
 const WM_APP_NAVIGATE: u32 = WM_APP + 6;
 const WM_APP_OUTSIDE: u32 = WM_APP + 7;
+const WM_APP_SYNC_MOUSE_HOOK: u32 = WM_APP + 8;
+static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static UI_HWND: AtomicIsize = AtomicIsize::new(0);
 static V_CONSUMED: AtomicBool = AtomicBool::new(false);
 
@@ -141,8 +143,32 @@ pub fn activate_window(hwnd: HWND) -> bool {
     }
 }
 
+fn request_mouse_hook_sync() {
+    let host = HIDDEN_HWND.load(Ordering::Relaxed);
+    if host != 0 {
+        unsafe { let _ = PostMessageW(HWND(host as *mut _), WM_APP_SYNC_MOUSE_HOOK, WPARAM(0), LPARAM(0)); }
+    }
+}
+
+unsafe fn clear_mouse_hook() {
+    let raw = MOUSE_HOOK.swap(0, Ordering::Relaxed);
+    if raw != 0 { let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _)); }
+}
+
+unsafe fn sync_mouse_hook() {
+    let should_hook = PANEL_VISIBLE.load(Ordering::Relaxed) && PANEL_NOACTIVATE.load(Ordering::Relaxed);
+    if !should_hook { clear_mouse_hook(); }
+    else if MOUSE_HOOK.load(Ordering::Relaxed) == 0 {
+        let module = GetModuleHandleW(None).unwrap_or_default();
+        if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), HINSTANCE(module.0), 0) {
+            MOUSE_HOOK.store(hook.0 as isize, Ordering::Relaxed);
+        }
+    }
+}
+
 pub fn set_panel_visible(visible: bool) {
     PANEL_VISIBLE.store(visible, Ordering::Relaxed);
+    request_mouse_hook_sync();
 }
 
 pub fn focus_search_window() {
@@ -152,6 +178,7 @@ pub fn focus_search_window() {
             SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE.0 as i32));
         }
         PANEL_NOACTIVATE.store(false, Ordering::Relaxed);
+        request_mouse_hook_sync();
         activate_window(hwnd);
     }
 }
@@ -453,6 +480,7 @@ pub fn set_ui_window_size(width: i32, height: i32) {
 /// 为 Slint 无边框浮窗应用 Win11 原生圆角、置顶、任务栏显示开关并激活前台焦点
 pub fn style_and_focus_ui_window(show_taskbar_icon: bool, activate: bool) {
     PANEL_NOACTIVATE.store(!activate, Ordering::Relaxed);
+    request_mouse_hook_sync();
     let Some(hwnd) = find_ui_hwnd() else {
         return;
     };
@@ -731,7 +759,7 @@ unsafe fn run_win32_loop() {
     let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0)
         .unwrap_or_default();
 
-    let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hinstance, 0).unwrap_or_default();
+    sync_mouse_hook();
 
     // 4. 安装前台窗口切换事件钩子（实现点击外部自动失焦隐藏，零轮询）
     let fg_hook: HWINEVENTHOOK = SetWinEventHook(
@@ -765,7 +793,7 @@ unsafe fn run_win32_loop() {
     if !fg_hook.0.is_null() {
         let _ = UnhookWinEvent(fg_hook);
     }
-    if !mouse_hook.0.is_null() { let _ = UnhookWindowsHookEx(mouse_hook); }
+    clear_mouse_hook();
     if !hook.0.is_null() {
         let _ = UnhookWindowsHookEx(hook);
     }
@@ -810,7 +838,7 @@ unsafe extern "system" fn foreground_event_proc(
     remember_external(hwnd);
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid != 0 && pid != GetCurrentProcessId() {
+    if pid != 0 && pid != GetCurrentProcessId() && !PANEL_NOACTIVATE.load(Ordering::Relaxed) {
         emit(WinEvent::FocusLost);
     }
 }
@@ -900,6 +928,7 @@ unsafe extern "system" fn wnd_proc(
         return LRESULT(0);
     }
     match msg {
+        WM_APP_SYNC_MOUSE_HOOK => { sync_mouse_hook(); LRESULT(0) }
         WM_APP_NAVIGATE => { emit(WinEvent::Navigate(wparam.0 as u32)); LRESULT(0) }
         WM_APP_OUTSIDE => { emit(WinEvent::FocusLost); LRESULT(0) }
         WM_CLIPBOARDUPDATE => {
@@ -1002,6 +1031,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            clear_mouse_hook();
             let _ = KillTimer(hwnd, CLIPBOARD_TIMER);
             V_CONSUMED.store(false, Ordering::Relaxed);
             PostQuitMessage(0);
@@ -1048,6 +1078,32 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "需要桌面会话，验证全局鼠标钩子生命周期"]
+    fn mouse_hook_only_exists_for_visible_nonactivating_panel() {
+        start_win_service(|_| {});
+        let wait_for = |condition: &dyn Fn() -> bool| {
+            for _ in 0..100 {
+                if condition() { return; }
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(condition());
+        };
+        wait_for(&|| HIDDEN_HWND.load(Ordering::Relaxed) != 0);
+        assert_eq!(MOUSE_HOOK.load(Ordering::Relaxed), 0);
+        PANEL_NOACTIVATE.store(true, Ordering::Relaxed);
+        set_panel_visible(true);
+        wait_for(&|| MOUSE_HOOK.load(Ordering::Relaxed) != 0);
+        style_and_focus_ui_window(false, true);
+        wait_for(&|| MOUSE_HOOK.load(Ordering::Relaxed) == 0);
+        style_and_focus_ui_window(false, false);
+        wait_for(&|| MOUSE_HOOK.load(Ordering::Relaxed) != 0);
+        set_panel_visible(false);
+        wait_for(&|| MOUSE_HOOK.load(Ordering::Relaxed) == 0);
+        shutdown_win_service();
+        wait_for(&|| HIDDEN_HWND.load(Ordering::Relaxed) == 0);
+    }
 
     #[test]
     fn win_v_repeats_and_paired_release() {
