@@ -5,7 +5,7 @@ use windows::core::HSTRING;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::BitmapDecoder;
 use windows::Media::Ocr::OcrEngine;
-use windows::Storage::{FileAccessMode, StorageFile};
+use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 /// 离线 OCR 任务
@@ -46,36 +46,6 @@ where
 
 /// 调用 Windows 原生离线 OCR 识别图片文字（零额外模型、用完即释放）
 pub fn recognize_image_file(path: &Path) -> Result<String, String> {
-    let abs = path
-        .canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf());
-    // 去掉 \\?\ 前缀，确保 WinRT StorageFile 可正常打开
-    let raw = abs.to_string_lossy();
-    let clean_path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    let hpath = HSTRING::from(clean_path);
-
-    let file = StorageFile::GetFileFromPathAsync(&hpath)
-        .map_err(|e| format!("StorageFile 失败: {e}"))?
-        .get()
-        .map_err(|e| format!("打开图片文件失败: {e}"))?;
-
-    let stream = file
-        .OpenAsync(FileAccessMode::Read)
-        .map_err(|e| format!("OpenAsync 失败: {e}"))?
-        .get()
-        .map_err(|e| format!("读取图片流失败: {e}"))?;
-
-    let decoder = BitmapDecoder::CreateAsync(&stream)
-        .map_err(|e| format!("BitmapDecoder 失败: {e}"))?
-        .get()
-        .map_err(|e| format!("解码图片失败: {e}"))?;
-
-    let bitmap = decoder
-        .GetSoftwareBitmapAsync()
-        .map_err(|e| format!("GetSoftwareBitmapAsync 失败: {e}"))?
-        .get()
-        .map_err(|e| format!("获取 SoftwareBitmap 失败: {e}"))?;
-
     // 优先使用用户系统语言（中文 Windows 下原生支持中英混排）
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()
         .or_else(|_| {
@@ -88,26 +58,75 @@ pub fn recognize_image_file(path: &Path) -> Result<String, String> {
         })
         .map_err(|e| format!("初始化 Windows OCR 引擎失败: {e}"))?;
 
-    let result = engine
-        .RecognizeAsync(&bitmap)
-        .map_err(|e| format!("RecognizeAsync 失败: {e}"))?
-        .get()
-        .map_err(|e| format!("OCR 识别失败: {e}"))?;
+    let max = OcrEngine::MaxImageDimension().unwrap_or(4096).max(1);
+    let mut image = image::open(path).map_err(|e| format!("读取 OCR 图片失败: {e}"))?;
+    if image.width() > max {
+        let height = ((image.height() as u64 * max as u64) / image.width() as u64).max(1) as u32;
+        image = image.resize_exact(max, height, image::imageops::FilterType::Lanczos3);
+    }
+    let mut output = Vec::new();
+    for (top, height) in chunk_ranges(image.height(), max.min(3600)) {
+        let chunk = image.crop_imm(0, top, image.width(), height);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        chunk.write_to(&mut bytes, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        let lines = recognize_chunk(&engine, &bytes.into_inner()).map_err(|e| format!("OCR 分块 {top} 失败: {e}"))?;
+        append_lines(&mut output, lines);
+    }
+    Ok(output.join("\n"))
+}
 
-    let lines = result
-        .Lines()
-        .map_err(|e| format!("读取 OCR 行失败: {e}"))?;
-    let mut output = String::new();
-    let count = lines.Size().unwrap_or(0);
-    for i in 0..count {
-        if let Ok(line) = lines.GetAt(i) {
-            if let Ok(t) = line.Text() {
-                if !output.is_empty() {
-                    output.push('\n');
-                }
-                output.push_str(&t.to_string_lossy());
-            }
-        }
+fn recognize_chunk(engine: &OcrEngine, png: &[u8]) -> windows::core::Result<Vec<String>> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream)?;
+    writer.WriteBytes(png)?;
+    writer.StoreAsync()?.get()?;
+    writer.DetachStream()?;
+    stream.Seek(0)?;
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.get()?;
+    let bitmap = decoder.GetSoftwareBitmapAsync()?.get()?;
+    let result = engine.RecognizeAsync(&bitmap)?.get()?;
+    let lines = result.Lines()?;
+    let mut output = Vec::new();
+    for i in 0..lines.Size()? {
+        let text = lines.GetAt(i)?.Text()?.to_string_lossy();
+        if !text.trim().is_empty() { output.push(text); }
     }
     Ok(output)
+}
+
+fn chunk_ranges(height: u32, limit: u32) -> Vec<(u32, u32)> {
+    let limit = limit.max(1);
+    let overlap = 64.min(limit - 1);
+    let mut ranges = Vec::new();
+    let mut top = 0;
+    while top < height {
+        let length = limit.min(height - top);
+        ranges.push((top, length));
+        if top + length == height { break; }
+        top += length - overlap;
+    }
+    ranges
+}
+
+fn append_lines(output: &mut Vec<String>, lines: Vec<String>) {
+    let overlap = (1..=output.len().min(lines.len())).rev()
+        .find(|&n| output[output.len()-n..] == lines[..n]).unwrap_or(0);
+    output.extend(lines.into_iter().skip(overlap));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn long_image_chunks_cover_tail_with_overlap() {
+        assert_eq!(chunk_ranges(8000, 3600), vec![(0,3600),(3536,3600),(7072,928)]);
+        assert_eq!(chunk_ranges(50, 3600), vec![(0,50)]);
+        assert_eq!(chunk_ranges(3, 1), vec![(0,1),(1,1),(2,1)]);
+    }
+    #[test]
+    fn only_adjacent_boundary_duplicates_are_removed() {
+        let mut lines = vec!["a".into(), "b".into(), "c".into()];
+        append_lines(&mut lines, vec!["b".into(), "c".into(), "d".into(), "a".into()]);
+        assert_eq!(lines, ["a","b","c","d","a"]);
+    }
 }
