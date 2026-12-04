@@ -2,6 +2,8 @@ import { ScrollView } from "std-widgets.slint";
 
 export struct ClipCardData {
     id: int,
+    card_y: float,
+    card_height: float,
     kind: string,          // "text" | "image" | "files"
     preview: string,
     ocr_text: string,
@@ -344,6 +346,7 @@ component ResizeGrip inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
+    forward-focus: key-handler;
     title: "LitePaste";
     no-frame: true;
     preferred-width: 440px;
@@ -380,6 +383,9 @@ export component AppWindow inherits Window {
     in property <string> data-dir-path: "";
     in property <[ClipCardData]> items: [];
     in property <int> total-count: 0;
+    in-out property <int> loaded-limit: 80;
+    in-out property <string> list-query-key: "";
+    callback load-more();
     in property <string> status-hint: "";
 
     // 全文 / 高清大图预览视图状态
@@ -393,6 +399,7 @@ export component AppWindow inherits Window {
     in-out property <image> preview-image;
 
     callback search-changed(string);
+    callback activate-search();
     callback filter-changed(string, string);
     callback paste-item(int);
     callback copy-only-item(int);
@@ -427,12 +434,18 @@ export component AppWindow inherits Window {
     callback resize-move();
     callback resize-end();
     callback hide-requested();
+    callback card-geometry(int, float, float);
     callback move-selection(int);
     callback paste-selected();
     callback paste-by-slot(int);
     callback preview-selected();
 
+    public function focus-root() {
+        key-handler.focus();
+    }
+
     public function focus-search() {
+        root.activate-search();
         search-input.focus();
     }
 
@@ -441,10 +454,15 @@ export component AppWindow inherits Window {
     }
 
     public function scroll-to-index(idx: int) {
-        if (idx <= 0) {
-            sv.content-y = 0px;
-        } else {
-            sv.content-y = min(0px, -(idx * 90px - 120px));
+        if (idx >= 0 && idx < root.items.length) {
+            let top = root.items[idx].card_y * 1px;
+            let bottom = top + root.items[idx].card_height * 1px;
+            let viewport-top = -sv.content-y;
+            if (top < viewport-top) {
+                sv.content-y = -max(0px, min(top, sv.content-height - sv.visible-height));
+            } else if (bottom > viewport-top + sv.visible-height) {
+                sv.content-y = -max(0px, min(bottom - sv.visible-height, sv.content-height - sv.visible-height));
+            }
         }
     }
 
@@ -458,18 +476,26 @@ export component AppWindow inherits Window {
         border-radius: 10px;
         clip: true;
 
-        forward-focus: key-handler;
         key-handler := FocusScope {
             width: 100%;
             height: 100%;
             key-pressed(event) => {
+                if (root.preview-open && event.text == " ") {
+                    root.preview-open = false;
+                    root.focus-root();
+                    return accept;
+                }
+                if (event.modifiers.alt && (event.text == "p" || event.text == "P")) {
+                    root.preview-selected();
+                    return accept;
+                }
                 if (event.text == Key.Escape) {
                     if (root.preview-open) {
                         root.preview-open = false;
-                        search-input.focus();
+                        root.focus-root();
                     } else if (root.settings-open) {
                         root.settings-open = false;
-                        search-input.focus();
+                        root.focus-root();
                     } else {
                         root.hide-requested();
                     }
@@ -496,6 +522,7 @@ export component AppWindow inherits Window {
                 }
                 if (event.modifiers.control) {
                     if (event.text == "f" || event.text == "F") {
+                        root.activate-search();
                         search-input.focus();
                         search-input.select-all();
                         return accept;
@@ -632,6 +659,7 @@ export component AppWindow inherits Window {
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
                                         single-line: true;
+                                        changed has-focus => { if (self.has-focus) { root.activate-search(); } }
                                         edited => { root.search-changed(self.text); }
                                         accepted => { root.paste-selected(); }
                                     }
@@ -642,6 +670,7 @@ export component AppWindow inherits Window {
                                         clicked => {
                                             root.search-text = "";
                                             root.search-changed("");
+                                            root.activate-search();
                                             search-input.focus();
                                         }
                                         Path {
@@ -1007,6 +1036,13 @@ export component AppWindow inherits Window {
                     // 轻描边独立卡片流（EcoPaste 卡片呼吸感 + 墨砚/素纸双主题）
                     sv := ScrollView {
                         vertical-stretch: 1;
+                        animate content-y { duration: 80ms; easing: ease-out; }
+                        changed content-y => {
+                            if (root.items.length < root.total-count && self.content-y < 0px &&
+                                -self.content-y + self.visible-height >= self.content-height - 160px) {
+                                root.load-more();
+                            }
+                        }
 
                         VerticalLayout {
                             width: sv.visible-width;
@@ -1041,6 +1077,8 @@ export component AppWindow inherits Window {
                             }
 
                             for item[idx] in root.items: Rectangle {
+                                changed y => { root.card-geometry(idx, self.y / 1px, self.height / 1px); }
+                                changed height => { root.card-geometry(idx, self.y / 1px, self.height / 1px); }
                                 border-radius: 8px;
                                 border-width: 1px;
                                 border-color: idx == root.selected-index ? Palette.accent : Palette.card-border;
@@ -1053,15 +1091,14 @@ export component AppWindow inherits Window {
                                     mouse-cursor: pointer;
                                     clicked => {
                                         root.selected-index = idx;
-                                        if (root.set-auto-paste == "single") {
+                                        if (root.set-auto-paste == "single" || root.set-auto-paste == "off") {
                                             root.paste-item(item.id);
                                         }
                                     }
                                     double-clicked => {
                                         if (root.set-auto-paste == "double") {
                                             root.paste-item(item.id);
-                                        } else if (root.set-auto-paste == "off") {
-                                            root.copy-only-item(item.id);
+
                                         }
                                     }
                                 }
@@ -1103,7 +1140,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // 非选中卡静默展示相对时间
-                                        if idx != root.selected-index: Text {
+                                        if idx != root.selected-index && !card-ta.has-hover: Text {
                                             text: item.time_text;
                                             color: Palette.text-muted;
                                             font-size: TypeScale.sm;
@@ -1111,7 +1148,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // 选中卡原地展示紧凑矢量图标动作栏（无宽大文字按钮挤压行宽）
-                                        if idx == root.selected-index: HorizontalLayout {
+                                        if idx == root.selected-index || card-ta.has-hover: HorizontalLayout {
                                             horizontal-stretch: 0;
                                             spacing: 2px;
 
@@ -1395,6 +1432,16 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                            if root.items.length < root.total-count: Rectangle {
+                                height: 40px;
+                                Text {
+                                    text: "加载更多";
+                                    color: Palette.accent-text;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea { clicked => { root.load-more(); } }
+                            }
                         }
                     }
 
@@ -1487,6 +1534,7 @@ export component AppWindow inherits Window {
                             label: "返回列表 (Esc)";
                             clicked => {
                                 root.settings-open = false;
+                                root.activate-search();
                                 search-input.focus();
                             }
                         }
@@ -1903,7 +1951,7 @@ export component AppWindow inherits Window {
                                     { k: "↑ / ↓", d: "上下移动选中条目并自动跟随滚动" },
                                     { k: "Enter", d: "立即粘贴当前选中的条目" },
                                     { k: "Ctrl + 1~9", d: "快速粘贴当前列表前 9 条记录" },
-                                    { k: "Ctrl + Space", d: "查看当前条目的完整正文或原图" },
+                                    { k: "Alt + P / Ctrl + Space", d: "预览正文或原图；详情页空格关闭" },
                                     { k: "Esc", d: "关闭详情、退出设置或收起面板" }
                                 ]: Rectangle {
                                     height: 44px;
@@ -2023,6 +2071,7 @@ export component AppWindow inherits Window {
                                 label: "返回 (Esc)";
                                 clicked => {
                                     root.preview-open = false;
+                                    root.activate-search();
                                     search-input.focus();
                                 }
                             }

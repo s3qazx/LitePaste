@@ -300,6 +300,8 @@ fn to_card_data(item: &ClipItem, storage: &Storage, keyword: &str) -> ClipCardDa
 
     ClipCardData {
         id: item.id as i32,
+        card_y: 0.0,
+        card_height: 0.0,
         kind: SharedString::from(item.kind.as_str()),
         preview: SharedString::from(item.preview.as_str()),
         ocr_text: SharedString::from(ocr_single),
@@ -344,8 +346,13 @@ fn refresh_ui_list(app: &AppWindow, storage: &Storage) {
     let range = app.get_active_range().to_string();
     let category = app.get_active_category().to_string();
     let keyword = app.get_search_text().to_string();
+    let query_key = serde_json::to_string(&[&range, &category, &keyword]).unwrap();
+    if app.get_list_query_key().as_str() != query_key {
+        app.set_list_query_key(query_key.into());
+        app.set_loaded_limit(80);
+    }
     let (rows, filtered_count) = storage
-        .query(&range, &category, &keyword, 80)
+        .query(&range, &category, &keyword, app.get_loaded_limit().max(80) as usize)
         .unwrap_or_default();
     let cards: Vec<ClipCardData> = rows
         .iter()
@@ -370,6 +377,9 @@ fn refresh_ui_list(app: &AppWindow, storage: &Storage) {
 /// 持久化记录当前窗口的位置与尺寸
 fn persist_window_geometry(storage: &Storage, settings: &Mutex<AppSettings>) {
     if let Some((x, y, w, h)) = win_hooks::get_ui_window_rect() {
+        let (_, scale) = win_hooks::monitor_work_area(x + w / 2, y + h / 2);
+        let w = (w as f32 / scale).round() as i32;
+        let h = (h as f32 / scale).round() as i32;
         if let Ok(mut s) = settings.lock() {
             let mut dirty = false;
             if s.last_x != x || s.last_y != y {
@@ -401,9 +411,55 @@ fn hide_and_trim(
     win.set_settings_open(false);
     win.set_preview_image(Image::default());
     is_visible.store(false, Ordering::SeqCst);
+    win_hooks::set_panel_visible(false);
     let _ = win.hide();
     clear_thumb_cache();
-    win_hooks::trim_working_set();
+}
+
+fn copied_feedback(win: &AppWindow, id: i32) {
+    win.set_copied_item_id(id);
+    win.set_status_hint("✓ 已复制到剪贴板".into());
+    let weak = win.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(1100), move || {
+        if let Some(win) = weak.upgrade() {
+            if win.get_copied_item_id() == id { win.set_copied_item_id(-1); }
+            if win.get_status_hint() == "✓ 已复制到剪贴板" { win.set_status_hint(DEFAULT_STATUS_HINT.into()); }
+        }
+    });
+}
+
+fn paste_to_external(
+    weak: slint::Weak<AppWindow>, storage: Storage, settings: Arc<Mutex<AppSettings>>,
+    visible: Arc<AtomicBool>, pinned: Arc<AtomicBool>,
+) {
+    let target = win_hooks::last_external_hwnd();
+    clipboard::restore_focus_and_paste(target, move |result| {
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = weak.upgrade() {
+                match result {
+                    Ok(()) => {
+                        if !pinned.load(Ordering::Relaxed) {
+                            hide_and_trim(&win, &storage, &settings, &visible);
+                        }
+                        if pinned.load(Ordering::Relaxed) {
+                            let show_taskbar = settings.lock().map(|s| s.show_taskbar_icon).unwrap_or(false);
+                            win_hooks::style_and_focus_ui_window(show_taskbar, false);
+                        }
+                        win.set_status_hint("✓ 已粘贴".into());
+                        let weak = win.as_weak();
+                        slint::Timer::single_shot(Duration::from_millis(1100), move || {
+                            if let Some(win) = weak.upgrade() {
+                                if win.get_status_hint() == "✓ 已粘贴" {
+                                    win.set_status_hint(DEFAULT_STATUS_HINT.into());
+                                }
+                            }
+                        });
+                    }
+                    Err(message) => win.set_status_hint(message.into()),
+                }
+            }
+        });
+    });
 }
 
 /// 按用户偏好位置（记住上次 / 跟随鼠标 / 居中）弹出窗口，应用 Win11 样式并按需聚焦搜索框
@@ -413,10 +469,10 @@ fn show_popup_window(
     settings: &Mutex<AppSettings>,
     is_visible: &AtomicBool,
     last_show_ms: &AtomicI64,
-    cursor_x: i32,
-    cursor_y: i32,
+    cursor: (i32, i32),
     open_settings_panel: bool,
 ) {
+    let (cursor_x, cursor_y) = cursor;
     let cfg = settings.lock().map(|g| g.clone()).unwrap_or_default();
     if cfg.auto_clear_search && !win.get_search_text().is_empty() {
         win.set_search_text(SharedString::from(""));
@@ -438,38 +494,34 @@ fn show_popup_window(
         win.set_settings_open(true);
     }
 
-    let sf = win.window().scale_factor().max(1.0);
-    let win_w = if cfg.win_width >= 320 {
-        cfg.win_width
-    } else {
-        (440.0 * sf) as i32
+    let (target_x, target_y) = if cfg.window_position == "remember" && cfg.last_x != i32::MIN && cfg.last_y != i32::MIN {
+        (cfg.last_x, cfg.last_y)
+    } else { (cursor_x, cursor_y) };
+    let (work, scale) = win_hooks::monitor_work_area(target_x, target_y);
+    let win_w = ((cfg.win_width.max(320) as f32 * scale).round() as i32).min((work.right - work.left - 24).max(1));
+    let win_h = ((cfg.win_height.max(400) as f32 * scale).round() as i32).min((work.bottom - work.top - 24).max(1));
+    win.window().set_size(slint::PhysicalSize::new(win_w as u32, win_h as u32));
+    let (x, y) = match cfg.window_position.as_str() {
+        "center" => (work.left + (work.right - work.left - win_w) / 2, work.top + (work.bottom - work.top - win_h) / 2),
+        "remember" if cfg.last_x != i32::MIN && cfg.last_y != i32::MIN => (cfg.last_x, cfg.last_y),
+        _ => (cursor_x - win_w / 2, cursor_y - 48),
     };
-    let win_h = if cfg.win_height >= 400 {
-        cfg.win_height
-    } else {
-        (660.0 * sf) as i32
-    };
-    win.window()
-        .set_size(slint::PhysicalSize::new(win_w as u32, win_h as u32));
-
-    let (pos_x, pos_y) = match cfg.window_position.as_str() {
-        "center" => win_hooks::center_popup_position(cursor_x, cursor_y, win_w, win_h),
-        "remember" if cfg.last_x != i32::MIN && cfg.last_y != i32::MIN => {
-            win_hooks::clamp_popup_position(cfg.last_x + win_w / 2, cfg.last_y + 48, win_w, win_h)
-        }
-        _ => win_hooks::clamp_popup_position(cursor_x, cursor_y, win_w, win_h),
-    };
+    let pos_x = x.clamp(work.left + 12, (work.right - win_w - 12).max(work.left + 12));
+    let pos_y = y.clamp(work.top + 12, (work.bottom - win_h - 12).max(work.top + 12));
     win.window().set_position(PhysicalPosition::new(pos_x, pos_y));
 
     last_show_ms.store(Local::now().timestamp_millis(), Ordering::SeqCst);
     is_visible.store(true, Ordering::SeqCst);
+    if !cfg.default_focus_search || open_settings_panel { win.invoke_focus_root(); }
     let _ = win.show();
+    win_hooks::set_panel_visible(true);
     let weak = win.as_weak();
     let show_tb = cfg.show_taskbar_icon;
     let focus_search = cfg.default_focus_search && !open_settings_panel;
+    let activate = cfg.default_focus_search || open_settings_panel;
     let _ = slint::invoke_from_event_loop(move || {
         win_hooks::set_ui_window_size(win_w, win_h);
-        win_hooks::style_and_focus_ui_window(show_tb);
+        win_hooks::style_and_focus_ui_window(show_tb, activate);
         if focus_search {
             if let Some(w) = weak.upgrade() {
                 w.invoke_focus_search();
@@ -491,12 +543,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
 
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let storage = Storage::open().map_err(|e| format!("初始化存储失败: {e}"))?;
-    let initial_settings = storage.load_settings();
-    let _ = storage.prune_history(initial_settings.max_history, initial_settings.retention_days);
+    let mut initial_settings = storage.load_settings();
+    let (cursor_x, cursor_y) = win_hooks::cursor_position();
+    storage.migrate_window_dip(&mut initial_settings, win_hooks::monitor_work_area(cursor_x, cursor_y).1)?;
     let settings = Arc::new(Mutex::new(initial_settings.clone()));
 
+    slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(|attributes| attributes.with_active(false))
+        .select()?;
     let app = AppWindow::new()?;
+    app.on_activate_search(win_hooks::focus_search_window);
+    let geometry_weak = app.as_weak();
+    app.on_card_geometry(move |index, y, height| {
+        if let Some(app) = geometry_weak.upgrade() {
+            let model = app.get_items();
+            if let Some(mut row) = model.row_data(index as usize) {
+                if row.card_y != y || row.card_height != height {
+                    row.card_y = y;
+                    row.card_height = height;
+                    model.set_row_data(index as usize, row);
+                }
+            }
+        }
+    });
     app.set_app_icon(build_slint_app_icon());
     app.set_data_dir_path(SharedString::from(
         storage.data_dir().to_string_lossy().to_string(),
@@ -525,35 +599,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // 3. 若启动时剪贴板已有内容，自动收录第一条
-    if let Some(snap) = clipboard::read_clipboard_snapshot() {
-        match snap {
-            clipboard::ClipboardSnapshot::Text { text, source_app } => {
-                let _ = storage.upsert_text(&text, &source_app);
-            }
-            clipboard::ClipboardSnapshot::Files { paths, source_app } => {
-                let _ = storage.upsert_files(&paths, &source_app);
-            }
-            clipboard::ClipboardSnapshot::Image {
-                rgba,
-                width,
-                height,
-                source_app,
-            } => {
-                if let Ok((id, img_path, need_ocr)) =
-                    storage.upsert_image(&rgba, None, width, height, &source_app)
-                {
-                    if need_ocr && initial_settings.enable_ocr {
-                        let _ = ocr_tx.send(ocr::OcrJob {
-                            clip_id: id,
-                            image_path: img_path,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
     refresh_ui_list(&app, &storage);
 
     // 4. 点击关闭按钮时隐藏至托盘并释放缓存
@@ -574,12 +619,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let st = storage.clone();
         let weak = app_weak.clone();
+        let timer = slint::Timer::default();
         app.on_search_changed(move |_| {
             if let Some(win) = weak.upgrade() {
+                win.set_loaded_limit(80);
                 win.set_selected_index(0);
                 win.invoke_scroll_to_index(0);
-                refresh_ui_list(&win, &st);
             }
+            let weak = weak.clone();
+            let st = st.clone();
+            timer.start(slint::TimerMode::SingleShot, Duration::from_millis(60), move || {
+                if let Some(win) = weak.upgrade() { refresh_ui_list(&win, &st); }
+            });
         });
     }
     {
@@ -587,9 +638,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = app_weak.clone();
         app.on_filter_changed(move |_, _| {
             if let Some(win) = weak.upgrade() {
+                win.set_loaded_limit(80);
                 win.set_selected_index(0);
                 win.invoke_scroll_to_index(0);
                 refresh_ui_list(&win, &st);
+            }
+        });
+    }
+
+    {
+        let st = storage.clone();
+        let weak = app_weak.clone();
+        app.on_load_more(move || {
+            if let Some(win) = weak.upgrade() {
+                if win.get_items().row_count() < win.get_total_count().max(0) as usize {
+                    win.set_loaded_limit(win.get_loaded_limit().saturating_add(80));
+                    refresh_ui_list(&win, &st);
+                }
             }
         });
     }
@@ -681,11 +746,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(win) = weak.upgrade() {
                 let next = !win.get_settings_open();
                 if next {
+                    win_hooks::focus_search_window();
                     if let Ok(s) = cfg.lock() {
                         sync_settings_to_ui(&win, &s);
                     }
                 }
                 win.set_settings_open(next);
+                win.invoke_focus_root();
             }
         });
     }
@@ -693,12 +760,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = app_weak.clone();
         let cfg = settings.clone();
         app.on_open_shortcuts(move || {
+            win_hooks::focus_search_window();
             if let Some(win) = weak.upgrade() {
                 if let Ok(s) = cfg.lock() {
                     sync_settings_to_ui(&win, &s);
                 }
                 win.set_preview_open(false);
                 win.set_settings_tab(SharedString::from("shortcut"));
+                win.invoke_focus_root();
                 win.set_settings_open(true);
             }
         });
@@ -774,7 +843,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(win) = weak.upgrade() {
                     win.set_set_show_taskbar(show_tb);
                 }
-                win_hooks::style_and_focus_ui_window(show_tb);
+                win_hooks::style_and_focus_ui_window(show_tb, true);
             }
         });
     }
@@ -895,14 +964,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cfg = settings.clone();
         let weak = app_weak.clone();
         app.on_change_max_history(move |max_n| {
-            let days = if let Ok(mut s) = cfg.lock() {
+            if let Ok(mut s) = cfg.lock() {
                 s.max_history = max_n;
                 let _ = st.save_settings(&s);
-                s.retention_days
-            } else {
-                0
-            };
-            let _ = st.prune_history(max_n, days);
+            }
+            win_hooks::request_prune_history();
             if let Some(win) = weak.upgrade() {
                 win.set_set_max_history(max_n);
                 refresh_ui_list(&win, &st);
@@ -914,14 +980,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cfg = settings.clone();
         let weak = app_weak.clone();
         app.on_change_retention_days(move |days| {
-            let max_n = if let Ok(mut s) = cfg.lock() {
+            if let Ok(mut s) = cfg.lock() {
                 s.retention_days = days;
                 let _ = st.save_settings(&s);
-                s.max_history
-            } else {
-                0
-            };
-            let _ = st.prune_history(max_n, days);
+            }
+            win_hooks::request_prune_history();
             if let Some(win) = weak.upgrade() {
                 win.set_set_retention_days(days);
                 refresh_ui_list(&win, &st);
@@ -950,7 +1013,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let st = storage.clone();
         let cfg = settings.clone();
         let weak = app_weak.clone();
-        let prev = prev_hwnd.clone();
+        let pinned = pin_window.clone();
         let vis = is_visible.clone();
         Rc::new(move |id: i64| {
             let Ok(Some(item)) = st.get_by_id(id) else {
@@ -961,11 +1024,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if auto_sort {
                     let _ = st.touch_item(id);
                 }
-                if let Some(win) = weak.upgrade() {
-                    hide_and_trim(&win, &st, &cfg, &vis);
+                let copy_only = cfg.lock().map(|s| s.auto_paste == "off").unwrap_or(false);
+                if copy_only {
+                    if let Some(win) = weak.upgrade() { copied_feedback(&win, id as i32); }
+                } else {
+                    paste_to_external(weak.clone(), st.clone(), cfg.clone(), vis.clone(), pinned.clone());
                 }
-                let target = prev.load(Ordering::SeqCst);
-                clipboard::restore_focus_and_paste(target);
             }
         })
     };
@@ -1002,9 +1066,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let st = storage.clone();
         let weak = app_weak.clone();
+        let cfg = settings.clone();
         app.on_copy_only_item(move |id| {
             if let Ok(Some(item)) = st.get_by_id(id as i64) {
                 if write_item_to_clip(&item) {
+                    if cfg.lock().map(|s| s.auto_sort_on_paste).unwrap_or(false) { let _ = st.touch_item(id as i64); }
                     if let Some(win) = weak.upgrade() {
                         win.set_copied_item_id(id);
                         win.set_status_hint(SharedString::from("✓ 已复制到剪贴板"));
@@ -1030,18 +1096,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let st = storage.clone();
         let cfg = settings.clone();
         let weak = app_weak.clone();
-        let prev = prev_hwnd.clone();
+        let pinned = pin_window.clone();
         let vis = is_visible.clone();
         app.on_copy_ocr_text(move |id| {
             if let Ok(Some(item)) = st.get_by_id(id as i64) {
                 if !item.ocr_text.trim().is_empty()
                     && clipboard::write_text_to_clipboard(&item.ocr_text).is_ok()
                 {
-                    if let Some(win) = weak.upgrade() {
-                        hide_and_trim(&win, &st, &cfg, &vis);
+                    if cfg.lock().map(|s| s.auto_sort_on_paste).unwrap_or(false) { let _ = st.touch_item(id as i64); }
+                    if cfg.lock().map(|s| s.auto_paste == "off").unwrap_or(false) {
+                        if let Some(win) = weak.upgrade() { copied_feedback(&win, id); }
+                    } else {
+                        paste_to_external(weak.clone(), st.clone(), cfg.clone(), vis.clone(), pinned.clone());
                     }
-                    let target = prev.load(Ordering::SeqCst);
-                    clipboard::restore_focus_and_paste(target);
                 }
             }
         });
@@ -1078,6 +1145,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     win.set_preview_image(Image::default());
                 }
                 win.set_preview_open(true);
+                win_hooks::focus_search_window();
+                win.invoke_focus_root();
             }
         })
     };
@@ -1100,9 +1169,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 13. 异步导入原 EcoPaste 历史与收藏
     let trigger_import = {
+        let importing = Arc::new(AtomicBool::new(false));
         let st = storage.clone();
         let weak = app_weak.clone();
         Arc::new(move || {
+            if importing.swap(true, Ordering::AcqRel) { return; }
+            let importing = importing.clone();
             let st_bg = st.clone();
             let weak_bg = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -1113,6 +1185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let weak_done = weak.clone();
             std::thread::spawn(move || {
                 let res = st_bg.import_from_ecopaste();
+                importing.store(false, Ordering::Release);
                 let st_ui = st_bg.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(win) = weak_done.upgrade() {
@@ -1187,6 +1260,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let import_fn = trigger_import.clone();
 
         win_hooks::start_win_service(move |ev| match ev {
+            WinEvent::Navigate(key) => {
+                let weak_ui = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_ui.upgrade() {
+                        match key {
+                            0x26 => win.invoke_move_selection(-1),
+                            0x28 => win.invoke_move_selection(1),
+                            0x0D => win.invoke_paste_selected(),
+                            0x1B => win.invoke_hide_requested(),
+                            0x46 => win.invoke_focus_search(),
+                            0x50 => win.invoke_toggle_pin_window(),
+                            0x20 | 0x100 => win.invoke_preview_selected(),
+                            0x31..=0x39 => win.invoke_paste_by_slot((key - 0x31) as i32),
+                            _ => {}
+                        }
+                    }
+                });
+            }
+            WinEvent::AutostartChanged(enabled) => {
+                let weak_ui = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_ui.upgrade() {
+                        win.set_set_autostart(enabled);
+                    }
+                });
+            }
+            WinEvent::PruneHistory => {
+                let (max_h, days) = cfg.lock()
+                    .map(|s| (s.max_history, s.retention_days)).unwrap_or((0, 0));
+                let _ = st.prune_history(max_h, days);
+                let st_ui = st.clone();
+                let weak_ui = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_ui.upgrade() {
+                        refresh_ui_list(&win, &st_ui);
+                    }
+                });
+            }
             WinEvent::ClipboardChanged => {
                 if let Some(snap) = clipboard::read_clipboard_snapshot() {
                     let (enable_ocr, max_h, days) = cfg
@@ -1202,10 +1313,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         clipboard::ClipboardSnapshot::Image {
                             rgba,
+                            raw_png,
                             width,
                             height,
                             source_app,
-                        } => match st.upsert_image(&rgba, None, width, height, &source_app) {
+                        } => match st.upsert_image(&rgba, raw_png.as_deref(), width, height, &source_app) {
                             Ok((id, img_path, need_ocr)) => {
                                 if need_ocr && enable_ocr {
                                     let _ = ocr_sender.send(ocr::OcrJob {
@@ -1257,8 +1369,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &cfg_ui,
                                 &vis_ui,
                                 &last_show_ui,
-                                cursor_x,
-                                cursor_y,
+                                (cursor_x, cursor_y),
                                 false,
                             );
                         }
@@ -1285,8 +1396,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &cfg_ui,
                             &vis_ui,
                             &last_show_ui,
-                            cursor_x,
-                            cursor_y,
+                            (cursor_x, cursor_y),
                             false,
                         );
                     }
@@ -1306,15 +1416,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &cfg_ui,
                             &vis_ui,
                             &last_show_ui,
-                            cursor_x,
-                            cursor_y,
+                            (cursor_x, cursor_y),
                             true,
                         );
                     }
                 });
             }
             WinEvent::FocusLost => {
-                let blur_hide = cfg.lock().map(|s| s.blur_auto_hide).unwrap_or(true);
+                let blur_hide = cfg.try_lock().map(|s| s.blur_auto_hide).unwrap_or(true);
                 let elapsed = Local::now().timestamp_millis() - last_show.load(Ordering::Relaxed);
                 if blur_hide
                     && vis.load(Ordering::Relaxed)
@@ -1372,9 +1481,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.iter().any(|a| a == "--light") {
         app.set_set_theme_mode(SharedString::from("light"));
         app.invoke_apply_theme(false);
+        if let Ok(mut s) = settings.lock() { s.theme_mode = "light".into(); }
     } else if args.iter().any(|a| a == "--dark") {
         app.set_set_theme_mode(SharedString::from("dark"));
         app.invoke_apply_theme(true);
+        if let Ok(mut s) = settings.lock() { s.theme_mode = "dark".into(); }
     }
     let mut need_cli_refresh = false;
     if let Some(pos) = args.iter().position(|a| a == "--range") {
@@ -1404,33 +1515,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         win_hooks::trim_working_set();
         let _ = slint::run_event_loop_until_quit();
     } else {
-        if start_settings {
-            app.set_settings_open(true);
+        if let Some((width, height)) = cli_size {
+            if let Ok(mut s) = settings.lock() { s.win_width = width; s.win_height = height; }
         }
-        let init_w = cli_size.map(|p| p.0).unwrap_or(initial_settings.win_width);
-        let init_h = cli_size.map(|p| p.1).unwrap_or(initial_settings.win_height);
-        if init_w >= 320 && init_h >= 400 {
-            app.window()
-                .set_size(slint::PhysicalSize::new(init_w as u32, init_h as u32));
-        }
-        app.show()?;
-        let weak_init = app.as_weak();
-        let show_tb = initial_settings.show_taskbar_icon;
-        let focus_search = initial_settings.default_focus_search && !start_settings;
-        let _ = slint::invoke_from_event_loop(move || {
-            if init_w >= 320 && init_h >= 400 {
-                win_hooks::set_ui_window_size(init_w, init_h);
-            }
-            win_hooks::style_and_focus_ui_window(show_tb);
-            if focus_search {
-                if let Some(w) = weak_init.upgrade() {
-                    w.invoke_focus_search();
-                }
-            }
-        });
+        let (x, y) = win_hooks::cursor_position();
+        show_popup_window(&app, &storage, &settings, &is_visible, &last_show_ms, (x, y), start_settings);
         let _ = slint::run_event_loop_until_quit();
     }
 
     win_hooks::shutdown_win_service();
     Ok(())
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "需要桌面会话，生成加载更多布局截图"]
+    fn render_load_more() {
+        use slint::winit_030::winit::platform::windows::EventLoopBuilderExtWindows;
+        let mut builder = slint::winit_030::winit::event_loop::EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
+        builder.with_any_thread(true);
+        slint::BackendSelector::new().with_winit_event_loop_builder(builder).select().unwrap();
+        let app = AppWindow::new().unwrap();
+        app.set_items(Rc::new(VecModel::from((0..3).map(|id| ClipCardData {
+            id, kind: "text".into(), preview: format!("测试记录 {}：100% user_id ＡＢＣ 😀", id + 1).into(),
+            meta: "文本 · 测试".into(), ..Default::default()
+        }).collect::<Vec<_>>())).into());
+        app.set_total_count(160);
+        app.window().set_size(slint::PhysicalSize::new(440, 660));
+        let weak = app.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(500), move || {
+            let app = weak.upgrade().unwrap();
+            let snapshot = app.window().take_snapshot().unwrap();
+            image::save_buffer("target/load-more-preview.png", snapshot.as_bytes(),
+                snapshot.width(), snapshot.height(), image::ColorType::Rgba8).unwrap();
+            slint::quit_event_loop().unwrap();
+        });
+        app.run().unwrap();
+    }
 }

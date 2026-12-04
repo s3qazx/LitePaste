@@ -1,8 +1,8 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, OnceLock};
 use std::thread;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -24,7 +24,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetCurrentProcessId};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, CreateMutexW, GetCurrentProcess, GetCurrentProcessId};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT,
@@ -36,15 +36,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
-    FindWindowW, GetCursorPos, GetMessageW, GetWindowLongW, GetWindowRect,
+    IsWindow, GetClassNameW, GetForegroundWindow, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsWindowVisible, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetWindowLongW, SetWindowPos, SetWindowsHookExW,
+    RegisterClassW, RegisterWindowMessageW, SetTimer, KillTimer, SetForegroundWindow, SetWindowLongW, SetWindowPos, SetWindowsHookExW,
     TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
-    HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDI_APPLICATION, KBDLLHOOKSTRUCT, MF_CHECKED,
+    LLKHF_INJECTED, HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDI_APPLICATION, KBDLLHOOKSTRUCT, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_KEYBOARD_LL,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_MOUSE_LL, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WS_EX_NOACTIVATE, WH_KEYBOARD_LL,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND,
-    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_TIMER, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_RBUTTONUP, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
@@ -54,6 +54,12 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_APP_TOGGLE: u32 = WM_APP + 2;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 3;
 const WM_APP_WAKE: u32 = WM_APP + 4;
+const WM_APP_SUPPRESS_START: u32 = WM_APP + 5;
+const CLIPBOARD_TIMER: usize = 1;
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+static INGEST_PENDING: AtomicU32 = AtomicU32::new(0);
+static INGEST_WAKE: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
 
 const HOTKEY_ALT_X: i32 = 1002;
 const MENU_OPEN: usize = 2001;
@@ -69,6 +75,8 @@ const RUN_VALUE_NAME: PCWSTR = w!("LitePaste");
 /// 系统事件回调（由后台 Win32 线程推送给主 UI 线程）
 pub enum WinEvent {
     ClipboardChanged,
+    PruneHistory,
+    AutostartChanged(bool),
     TogglePopup {
         prev_hwnd: isize,
         cursor_x: i32,
@@ -80,6 +88,7 @@ pub enum WinEvent {
         cursor_y: i32,
     },
     FocusLost,
+    Navigate(u32),
     OpenSettings {
         cursor_x: i32,
         cursor_y: i32,
@@ -91,8 +100,77 @@ pub enum WinEvent {
 
 static EVENT_CB: OnceLock<Box<dyn Fn(WinEvent) + Send + Sync>> = OnceLock::new();
 static HIDDEN_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
+static PANEL_NOACTIVATE: AtomicBool = AtomicBool::new(false);
+static PANEL_VISIBLE: AtomicBool = AtomicBool::new(false);
+const WM_APP_NAVIGATE: u32 = WM_APP + 6;
+const WM_APP_OUTSIDE: u32 = WM_APP + 7;
 static UI_HWND: AtomicIsize = AtomicIsize::new(0);
-static WIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static V_CONSUMED: AtomicBool = AtomicBool::new(false);
+
+fn remember_external(hwnd: HWND) {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() { return; }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() { return; }
+        let mut class = [0u16; 256];
+        let len = GetClassNameW(hwnd, &mut class);
+        let name = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+        if ["Shell_TrayWnd", "NotifyIconOverflowWindow", "Progman", "WorkerW"].contains(&name.as_str()) { return; }
+        LAST_EXTERNAL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    }
+}
+
+pub fn last_external_hwnd() -> isize {
+    remember_external(unsafe { GetForegroundWindow() });
+    let raw = LAST_EXTERNAL_HWND.load(Ordering::Relaxed);
+    if unsafe { IsWindow(HWND(raw as *mut _)) }.as_bool() { raw } else { 0 }
+}
+
+pub fn activate_window(hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() { return false; }
+        let current = GetCurrentThreadId();
+        let foreground = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let attached = foreground != 0 && foreground != current
+            && AttachThreadInput(current, foreground, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        if attached { let _ = AttachThreadInput(current, foreground, false); }
+        GetForegroundWindow() == hwnd
+    }
+}
+
+pub fn set_panel_visible(visible: bool) {
+    PANEL_VISIBLE.store(visible, Ordering::Relaxed);
+}
+
+pub fn focus_search_window() {
+    if let Some(hwnd) = find_ui_hwnd() {
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE.0 as i32));
+        }
+        PANEL_NOACTIVATE.store(false, Ordering::Relaxed);
+        activate_window(hwnd);
+    }
+}
+
+unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && PANEL_VISIBLE.load(Ordering::Relaxed)
+        && matches!(wparam.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        let hwnd = HWND(UI_HWND.load(Ordering::Relaxed) as *mut _);
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let pt = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
+            if pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom {
+                let host = HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _);
+                let _ = PostMessageW(host, WM_APP_OUTSIDE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
 
 /// 单实例互斥锁守卫：Drop 时自动释放内核句柄
 pub struct SingleInstanceGuard(HANDLE);
@@ -118,7 +196,7 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
             let _ = CloseHandle(handle);
             if let Ok(existing_hwnd) = FindWindowW(w!("LitePasteHiddenHostClass"), None) {
                 if !existing_hwnd.0.is_null() {
-                    let prev_hwnd = clipboard::current_foreground_hwnd();
+                    let prev_hwnd = last_external_hwnd();
                     let _ = PostMessageW(
                         existing_hwnd,
                         WM_APP_WAKE,
@@ -133,7 +211,24 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     }
 }
 
+pub fn request_prune_history() {
+    emit(WinEvent::PruneHistory);
+}
+
 fn emit(ev: WinEvent) {
+    let bit = match ev {
+        WinEvent::ClipboardChanged => 1,
+        WinEvent::ClearUnpinned => 2,
+        WinEvent::PruneHistory => 4,
+        _ => 0,
+    };
+    if bit != 0 {
+        INGEST_PENDING.fetch_or(bit, Ordering::Release);
+        if let Some(tx) = INGEST_WAKE.get() {
+            let _ = tx.try_send(());
+        }
+        return;
+    }
     if let Some(cb) = EVENT_CB.get() {
         cb(ev);
     }
@@ -204,6 +299,7 @@ pub fn generate_app_icon_rgba() -> Vec<u8> {
     rgba
 }
 
+
 /// 从 32x32 RGBA 像素构造带透明通道的 Win32 HICON（失败时回退系统默认图标）
 unsafe fn create_custom_tray_icon() -> (HICON, bool) {
     let rgba = generate_app_icon_rgba();
@@ -263,7 +359,31 @@ pub fn start_win_service<F>(on_event: F)
 where
     F: Fn(WinEvent) + Send + Sync + 'static,
 {
+    remember_external(unsafe { GetForegroundWindow() });
     let _ = EVENT_CB.set(Box::new(on_event));
+    let (tx, rx) = mpsc::sync_channel(1);
+    let _ = INGEST_WAKE.set(tx);
+    thread::Builder::new()
+        .name("litepaste-ingest".into())
+        .spawn(move || {
+            while rx.recv().is_ok() {
+                let pending = INGEST_PENDING.swap(0, Ordering::AcqRel);
+                if let Some(cb) = EVENT_CB.get() {
+                    if pending & 2 != 0 {
+                        cb(WinEvent::ClearUnpinned);
+                    }
+                    if pending & 4 != 0 {
+                        cb(WinEvent::PruneHistory);
+                    }
+                    if pending & 1 != 0 && !clipboard::take_ignore_next_update() {
+                        cb(WinEvent::ClipboardChanged);
+                    }
+                }
+            }
+        })
+        .expect("启动剪贴板采集线程失败");
+    request_prune_history();
+    emit(WinEvent::ClipboardChanged);
 
     thread::Builder::new()
         .name("litepaste-win32".into())
@@ -290,41 +410,32 @@ pub fn trim_working_set() {
     }
 }
 
-/// 按鼠标所在显示器的工作区边界（扣除任务栏）精准计算弹窗位置，防止溢出屏幕
-pub fn clamp_popup_position(cursor_x: i32, cursor_y: i32, win_w: i32, win_h: i32) -> (i32, i32) {
-    unsafe {
-        let pt = POINT {
-            x: cursor_x,
-            y: cursor_y,
-        };
-        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            let work = mi.rcWork;
-            let margin = 12;
-            let min_x = work.left + margin;
-            let max_x = (work.right - win_w - margin).max(min_x);
-            let min_y = work.top + margin;
-            let max_y = (work.bottom - win_h - margin).max(min_y);
+pub fn cursor_position() -> (i32, i32) {
+    let mut point = POINT::default();
+    unsafe { let _ = GetCursorPos(&mut point); }
+    (point.x, point.y)
+}
 
-            let desired_x = cursor_x - win_w / 2;
-            let desired_y = cursor_y - 48;
-            return (
-                desired_x.clamp(min_x, max_x),
-                desired_y.clamp(min_y, max_y),
-            );
+pub fn monitor_work_area(x: i32, y: i32) -> (RECT, f32) {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut dpi_x = 96;
+        let mut dpi_y = 96;
+        let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(monitor,
+            windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            (info.rcWork, dpi_x.max(96) as f32 / 96.0)
+        } else {
+            (RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, 1.0)
         }
     }
-    ((cursor_x - win_w / 2).max(20), (cursor_y - 48).max(20))
 }
 
 /// 查找并缓存当前进程创建的 Slint 可见 UI 窗口句柄
 pub fn find_ui_hwnd() -> Option<HWND> {
     let cached = UI_HWND.load(Ordering::Relaxed);
-    if cached != 0 {
+    if cached != 0 && unsafe { IsWindow(HWND(cached as *mut _)) }.as_bool() {
         return Some(HWND(cached as *mut _));
     }
 
@@ -369,28 +480,6 @@ pub fn find_ui_hwnd() -> Option<HWND> {
     None
 }
 
-/// 按鼠标所在显示器的工作区边界（扣除任务栏）计算居中弹窗位置
-pub fn center_popup_position(cursor_x: i32, cursor_y: i32, win_w: i32, win_h: i32) -> (i32, i32) {
-    unsafe {
-        let pt = POINT {
-            x: cursor_x,
-            y: cursor_y,
-        };
-        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            let work = mi.rcWork;
-            let cx = work.left + ((work.right - work.left - win_w) / 2).max(12);
-            let cy = work.top + ((work.bottom - work.top - win_h) / 2).max(12);
-            return (cx, cy);
-        }
-    }
-    (200, 120)
-}
-
 /// 读取当前 UI 窗口屏幕位置与物理宽高 (left, top, width, height)
 pub fn get_ui_window_rect() -> Option<(i32, i32, i32, i32)> {
     let hwnd = find_ui_hwnd()?;
@@ -426,7 +515,8 @@ pub fn set_ui_window_size(width: i32, height: i32) {
 }
 
 /// 为 Slint 无边框浮窗应用 Win11 原生圆角、置顶、任务栏显示开关并激活前台焦点
-pub fn style_and_focus_ui_window(show_taskbar_icon: bool) {
+pub fn style_and_focus_ui_window(show_taskbar_icon: bool, activate: bool) {
+    PANEL_NOACTIVATE.store(!activate, Ordering::Relaxed);
     let Some(hwnd) = find_ui_hwnd() else {
         return;
     };
@@ -442,11 +532,13 @@ pub fn style_and_focus_ui_window(show_taskbar_icon: bool) {
 
         // 2. 控制任务栏图标显示/隐藏（对齐 EcoPaste showTaskbarIcon）
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        let new_style = if show_taskbar_icon {
+        let mut new_style = if show_taskbar_icon {
             (ex_style | WS_EX_APPWINDOW.0 as i32) & !(WS_EX_TOOLWINDOW.0 as i32)
         } else {
             (ex_style | WS_EX_TOOLWINDOW.0 as i32) & !(WS_EX_APPWINDOW.0 as i32)
         };
+        if activate { new_style &= !(WS_EX_NOACTIVATE.0 as i32); }
+        else { new_style |= WS_EX_NOACTIVATE.0 as i32; }
         if new_style != ex_style {
             SetWindowLongW(hwnd, GWL_EXSTYLE, new_style);
         }
@@ -459,9 +551,9 @@ pub fn style_and_focus_ui_window(show_taskbar_icon: bool) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOACTIVATE,
         );
-        let _ = SetForegroundWindow(hwnd);
+        if activate { activate_window(hwnd); }
     }
 }
 
@@ -630,23 +722,26 @@ pub fn toggle_autostart() -> Result<bool, String> {
             .ok()
             .map_err(|e| format!("打开注册表启动项失败: {e}"))?;
 
-        let result = if currently_enabled {
-            let _ = RegDeleteValueW(hkey, RUN_VALUE_NAME);
-            Ok(false)
-        } else {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("获取当前程序路径失败: {e}"))?;
-            let cmd = format!("\"{}\" --hidden", exe.display());
-            let wide: Vec<u16> = OsStr::new(&cmd)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-            RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes))
-                .ok()
-                .map_err(|e| format!("写入开机自启失败: {e}"))?;
-            Ok(true)
-        };
+        let result = (|| {
+            if currently_enabled {
+                RegDeleteValueW(hkey, RUN_VALUE_NAME).ok()
+                    .map_err(|e| format!("删除开机自启失败: {e}"))?;
+                Ok(false)
+            } else {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+                let cmd = format!("\"{}\" --hidden", exe.display());
+                let wide: Vec<u16> = OsStr::new(&cmd)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes))
+                    .ok()
+                    .map_err(|e| format!("写入开机自启失败: {e}"))?;
+                Ok(true)
+            }
+        })();
 
         let _ = RegCloseKey(hkey);
         result
@@ -683,6 +778,7 @@ unsafe fn run_win32_loop() {
     .expect("创建隐藏 Win32 宿主窗口失败");
 
     HIDDEN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
     // 1. 注册系统剪贴板监听
     let _ = AddClipboardFormatListener(hwnd);
@@ -699,6 +795,8 @@ unsafe fn run_win32_loop() {
     let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0)
         .unwrap_or_default();
 
+    let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hinstance, 0).unwrap_or_default();
+
     // 4. 安装前台窗口切换事件钩子（实现点击外部自动失焦隐藏，零轮询）
     let fg_hook: HWINEVENTHOOK = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND,
@@ -712,7 +810,8 @@ unsafe fn run_win32_loop() {
 
     // 5. 添加自定义图标的系统托盘
     let (tray_icon, own_icon) = create_custom_tray_icon();
-    let mut nid = build_tray_data(hwnd, tray_icon);
+    TRAY_ICON.store(tray_icon.0 as isize, Ordering::Relaxed);
+    let nid = build_tray_data(hwnd, tray_icon);
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
     // 6. 运行标准 Win32 消息泵
@@ -723,19 +822,21 @@ unsafe fn run_win32_loop() {
     }
 
     // 7. 退出前彻底清理所有内核/系统资源，避免残留幽灵图标或钩子
-    let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     if own_icon && !tray_icon.0.is_null() {
         let _ = DestroyIcon(tray_icon);
     }
     if !fg_hook.0.is_null() {
         let _ = UnhookWinEvent(fg_hook);
     }
+    if !mouse_hook.0.is_null() { let _ = UnhookWindowsHookEx(mouse_hook); }
     if !hook.0.is_null() {
         let _ = UnhookWindowsHookEx(hook);
     }
     let _ = UnregisterHotKey(hwnd, HOTKEY_ALT_X);
     let _ = RemoveClipboardFormatListener(hwnd);
     HIDDEN_HWND.store(0, Ordering::SeqCst);
+    TRAY_ICON.store(0, Ordering::Relaxed);
 }
 
 unsafe fn build_tray_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
@@ -770,11 +871,35 @@ unsafe extern "system" fn foreground_event_proc(
     if hwnd.0.is_null() {
         return;
     }
+    remember_external(hwnd);
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid != 0 && pid != GetCurrentProcessId() {
         emit(WinEvent::FocusLost);
     }
+}
+
+/// 返回 0 放行、1 吞键、2 首次触发；不调用 I/O 或消息回调。
+fn consume_v_event(consumed: &AtomicBool, msg: u32, win: bool, modified: bool) -> u8 {
+    if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
+        return u8::from(consumed.swap(false, Ordering::Relaxed));
+    }
+    if !matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        return 0;
+    }
+    if !win {
+        // 锁屏可能丢失 keyup；普通 V 按下时清除旧状态。
+        consumed.store(false, Ordering::Relaxed);
+        return 0;
+    }
+    if consumed.load(Ordering::Relaxed) {
+        return 1;
+    }
+    if !modified {
+        consumed.store(true, Ordering::Relaxed);
+        return 2;
+    }
+    0
 }
 
 /// 低级键盘钩子：拦截 Win + V 并防止松开 Win 时触发开始菜单
@@ -785,36 +910,40 @@ unsafe extern "system" fn low_level_keyboard_proc(
 ) -> LRESULT {
     if code >= 0 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        if kb.flags.contains(LLKHF_INJECTED) {
+            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+        }
         let msg = wparam.0 as u32;
-        let vk = kb.vkCode;
-
-        if vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 {
-            match msg {
-                WM_KEYDOWN | WM_SYSKEYDOWN => WIN_KEY_DOWN.store(true, Ordering::Relaxed),
-                WM_KEYUP | WM_SYSKEYUP => WIN_KEY_DOWN.store(false, Ordering::Relaxed),
-                _ => {}
-            }
-        } else if vk == b'V' as u32 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
-            let win_pressed = WIN_KEY_DOWN.load(Ordering::Relaxed)
-                || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
-                || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
-            let ctrl_pressed = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-            let alt_pressed = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-            let shift_pressed = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-
-            if win_pressed && !ctrl_pressed && !alt_pressed && !shift_pressed {
-                clipboard::suppress_start_menu();
-                let prev_hwnd = clipboard::current_foreground_hwnd();
-                let host = HIDDEN_HWND.load(Ordering::Relaxed);
-                if host != 0 {
-                    let _ = PostMessageW(
-                        HWND(host as *mut _),
-                        WM_APP_TOGGLE,
-                        WPARAM(prev_hwnd as usize),
-                        LPARAM(0),
-                    );
+        if PANEL_VISIBLE.load(Ordering::Relaxed) && PANEL_NOACTIVATE.load(Ordering::Relaxed) {
+            let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+            let alt_preview = GetAsyncKeyState(VK_MENU.0 as i32) < 0 && kb.vkCode == 0x50;
+            let nav = alt_preview || matches!(kb.vkCode, 0x26 | 0x28 | 0x0D | 0x1B) || (ctrl && matches!(kb.vkCode, 0x46 | 0x50 | 0x20 | 0x31..=0x39));
+            if nav {
+                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                    let host = HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _);
+                    let _ = PostMessageW(host, WM_APP_NAVIGATE, WPARAM(if alt_preview { 0x100 } else { kb.vkCode as usize }), LPARAM(0));
                 }
                 return LRESULT(1);
+            }
+        }
+        if kb.vkCode == b'V' as u32 {
+            let down = |vk: u16| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+            let win = down(VK_LWIN.0) || down(VK_RWIN.0);
+            let modified = down(VK_CONTROL.0) || down(VK_MENU.0) || down(VK_SHIFT.0);
+            match consume_v_event(&V_CONSUMED, msg, win, modified) {
+                1 => return LRESULT(1),
+                2 => {
+                    let host = HIDDEN_HWND.load(Ordering::Relaxed);
+                    if host != 0 {
+                        let prev = last_external_hwnd();
+                        if PostMessageW(HWND(host as *mut _), WM_APP_SUPPRESS_START,
+                            WPARAM(prev as usize), LPARAM(0)).is_ok() {
+                            return LRESULT(1);
+                        }
+                    }
+                    V_CONSUMED.store(false, Ordering::Relaxed);
+                }
+                _ => {}
             }
         }
     }
@@ -828,11 +957,27 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        let icon = HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut _);
+        let _ = Shell_NotifyIconW(NIM_ADD, &build_tray_data(hwnd, icon));
+        return LRESULT(0);
+    }
     match msg {
+        WM_APP_NAVIGATE => { emit(WinEvent::Navigate(wparam.0 as u32)); LRESULT(0) }
+        WM_APP_OUTSIDE => { emit(WinEvent::FocusLost); LRESULT(0) }
         WM_CLIPBOARDUPDATE => {
-            if !clipboard::take_ignore_next_update() {
-                emit(WinEvent::ClipboardChanged);
-            }
+            SetTimer(hwnd, CLIPBOARD_TIMER, 45, None);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == CLIPBOARD_TIMER => {
+            let _ = KillTimer(hwnd, CLIPBOARD_TIMER);
+            emit(WinEvent::ClipboardChanged);
+            LRESULT(0)
+        }
+        WM_APP_SUPPRESS_START => {
+            clipboard::suppress_start_menu();
+            let _ = PostMessageW(hwnd, WM_APP_TOGGLE, wparam, LPARAM(0));
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -871,7 +1016,7 @@ unsafe extern "system" fn wnd_proc(
         WM_TRAY_ICON => {
             let mouse_msg = lparam.0 as u32;
             if mouse_msg == WM_LBUTTONUP {
-                let prev_hwnd = clipboard::current_foreground_hwnd();
+                let prev_hwnd = last_external_hwnd();
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 emit(WinEvent::TogglePopup {
@@ -887,7 +1032,7 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             match wparam.0 & 0xFFFF {
                 MENU_OPEN => {
-                    let prev_hwnd = clipboard::current_foreground_hwnd();
+                    let prev_hwnd = last_external_hwnd();
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     emit(WinEvent::WakeShow {
@@ -906,7 +1051,9 @@ unsafe extern "system" fn wnd_proc(
                 }
                 MENU_IMPORT => emit(WinEvent::ImportEcoPaste),
                 MENU_AUTOSTART => {
-                    let _ = toggle_autostart();
+                    if let Ok(enabled) = toggle_autostart() {
+                        emit(WinEvent::AutostartChanged(enabled));
+                    }
                 }
                 MENU_CLEAR => emit(WinEvent::ClearUnpinned),
                 MENU_EXIT => emit(WinEvent::ExitRequested),
@@ -919,6 +1066,8 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, CLIPBOARD_TIMER);
+            V_CONSUMED.store(false, Ordering::Relaxed);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -958,4 +1107,27 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         None,
     );
     let _ = DestroyMenu(menu);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_v_repeats_and_paired_release() {
+        let state = AtomicBool::new(false);
+        assert_eq!(consume_v_event(&state, WM_KEYDOWN, true, false), 2);
+        assert_eq!(consume_v_event(&state, WM_KEYDOWN, true, false), 1);
+        assert_eq!(consume_v_event(&state, WM_SYSKEYUP, false, false), 1);
+        assert_eq!(consume_v_event(&state, WM_KEYUP, false, false), 0);
+    }
+
+    #[test]
+    fn missed_release_does_not_disable_plain_v() {
+        let state = AtomicBool::new(true);
+        assert_eq!(consume_v_event(&state, WM_KEYDOWN, false, false), 0);
+        assert_eq!(consume_v_event(&state, WM_KEYUP, false, false), 0);
+        assert_eq!(consume_v_event(&state, WM_KEYDOWN, true, true), 0);
+        assert_eq!(consume_v_event(&state, WM_SYSKEYDOWN, true, false), 2);
+    }
 }

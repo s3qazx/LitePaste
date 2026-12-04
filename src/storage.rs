@@ -144,6 +144,21 @@ impl Storage {
         })
     }
 
+    pub fn migrate_window_dip(&self, settings: &mut AppSettings, scale: f32) -> Result<(), String> {
+        let migrated = self.conn.lock().map_err(|e| e.to_string())?
+            .query_row("SELECT value FROM settings WHERE key = 'window_size_dip'", [], |r| r.get::<_, String>(0)).is_ok();
+        if !migrated {
+            if settings.win_width > 1000 { settings.win_width = (settings.win_width as f32 / scale).round() as i32; }
+            if settings.win_height > 1000 { settings.win_height = (settings.win_height as f32 / scale).round() as i32; }
+            if settings.win_width <= 0 { settings.win_width = 440; }
+            if settings.win_height <= 0 { settings.win_height = 660; }
+            self.save_settings(settings)?;
+            self.conn.lock().map_err(|e| e.to_string())?.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES('window_size_dip', '1')", []).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// 返回本地数据根目录路径
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
