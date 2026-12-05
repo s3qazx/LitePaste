@@ -45,10 +45,10 @@ impl WritebackGuard {
 }
 struct ClipboardOpenGuard;
 impl Drop for ClipboardOpenGuard { fn drop(&mut self) { unsafe { let _ = CloseClipboard(); } } }
-struct GlobalMemGuard(HGLOBAL);
+pub(crate) struct GlobalMemGuard(HGLOBAL);
 impl GlobalMemGuard {
-    fn into_raw(self) -> HGLOBAL { let h = self.0; std::mem::forget(self); h }
-    fn new(bytes: &[u8]) -> Result<Self, String> { unsafe {
+    pub(crate) fn into_raw(self) -> HGLOBAL { let h = self.0; std::mem::forget(self); h }
+    pub(crate) fn new(bytes: &[u8]) -> Result<Self, String> { unsafe {
         let mem = Self(GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| e.to_string())?);
         let p = GlobalLock(mem.0) as *mut u8;
         if p.is_null() { return Err("GlobalLock 失败".into()); }
@@ -58,6 +58,7 @@ impl GlobalMemGuard {
     } }
 }
 impl Drop for GlobalMemGuard { fn drop(&mut self) { unsafe { let _ = GlobalFree(self.0); } } }
+pub const RICH_LIMIT: usize = 4 * 1024 * 1024;
 const IMAGE_LIMIT: usize = 100 * 1024 * 1024;
 
 /// 常见密码管理器黑名单（命中时跳过记录，保护隐私）
@@ -75,6 +76,8 @@ const BLOCKED_APPS: &[&str] = &[
 pub enum ClipboardSnapshot {
     Text {
         text: String,
+        html: Option<Vec<u8>>,
+        rtf: Option<Vec<u8>>,
         source_app: String,
         source_exe: String,
     },
@@ -240,26 +243,31 @@ fn image_snapshot(bytes: &[u8], source_app: String, source_exe: String) -> Optio
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     Some(ClipboardSnapshot::Image { rgba: img.into_raw(), width: w, height: h, raw_png, source_app, source_exe })
 }
-pub fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
+pub fn read_clipboard_snapshot(excluded_apps: &str) -> Option<ClipboardSnapshot> {
     let (fg, fg_exe) = get_window_process_info(unsafe { GetForegroundWindow() });
     let owner = unsafe { GetClipboardOwner() }.unwrap_or_default();
     let (owner_name, owner_exe) = get_window_process_info(owner);
-    if [fg.as_str(), owner_name.as_str()].iter().any(|n| BLOCKED_APPS.iter().any(|b| n.eq_ignore_ascii_case(b))) { return None; }
+    if [fg.as_str(), owner_name.as_str()].iter().any(|n| BLOCKED_APPS.iter().any(|b| n.eq_ignore_ascii_case(b)) || excluded_apps.split([',',';']).any(|b| !b.trim().is_empty() && n.eq_ignore_ascii_case(b.trim()))) { return None; }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)); }
     let (source_app, source_exe) = if !owner_name.is_empty() && pid != std::process::id() { (owner_name, owner_exe) } else { (fg, fg_exe) };
-    let (files, text, png, dib) = unsafe {
+    let (files, text, png, dib, html, rtf) = unsafe {
         let _guard = open_clipboard_with_retry(HWND::default())?;
         if has_privacy_exclusion() { return None; }
         (copy_format(CF_HDROP.0 as u32, 8*1024*1024),
          copy_format(CF_UNICODETEXT.0 as u32, 8*1024*1024),
          copy_format(RegisterClipboardFormatW(w!("PNG")), IMAGE_LIMIT),
-         copy_format(CF_DIB.0 as u32, IMAGE_LIMIT))
+         copy_format(CF_DIB.0 as u32, IMAGE_LIMIT),
+         copy_format(RegisterClipboardFormatW(w!("HTML Format")), RICH_LIMIT),
+         copy_format(RegisterClipboardFormatW(w!("Rich Text Format")), RICH_LIMIT))
     };
+    let trim_rich = |bytes: Option<Vec<u8>>| bytes.and_then(|mut b| { while b.last()==Some(&0) { b.pop(); } (!b.is_empty()).then_some(b) });
+    let html=trim_rich(html); let rtf=trim_rich(rtf);
+    let plain=text.as_deref().and_then(read_unicode_text).or_else(||html.as_deref().and_then(|b|meaningful_text(strip_html_to_text(b))));
     if let Some(paths) = files.as_deref().and_then(read_hdrop_files) {
         if paths.len() == 1 && is_image_file_path(&paths[0]) && is_ephemeral_clipboard_image(&paths[0]) {
-            if let Some(text) = text.as_deref().and_then(read_unicode_text) {
-                return Some(ClipboardSnapshot::Text { text, source_app, source_exe });
+            if let Some(text) = plain {
+                return Some(ClipboardSnapshot::Text { text, html, rtf, source_app, source_exe });
             }
             if let Ok(bytes) = read_image_bytes(Path::new(&paths[0])) {
                 if let Some(img) = image_snapshot(&bytes, source_app.clone(), source_exe.clone()) { return Some(img); }
@@ -267,7 +275,7 @@ pub fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
         }
         return Some(ClipboardSnapshot::Files { paths, source_app, source_exe });
     }
-    if let Some(text) = text.as_deref().and_then(read_unicode_text) { return Some(ClipboardSnapshot::Text { text, source_app, source_exe }); }
+    if let Some(text) = plain { return Some(ClipboardSnapshot::Text { text, html, rtf, source_app, source_exe }); }
     if let Some(png) = png.filter(|p| png_dimensions(p).is_some()) {
         if let Some(img) = image_snapshot(&png, source_app.clone(), source_exe.clone()) { return Some(img); }
     }
@@ -357,11 +365,34 @@ fn write_formats(formats: Vec<(u32, Vec<u8>)>) -> Result<(), String> {
     drop(guard);
     result
 }
+pub fn strip_html_to_text(raw: &[u8]) -> String { crate::content::format_html_readable(raw) }
+
+pub fn ensure_cf_html_payload(raw: &[u8]) -> Vec<u8> {
+    if raw.starts_with(b"Version:") && raw.windows(10).any(|w|w==b"StartHTML:") { return raw.to_vec(); }
+    let prefix=b"<html><body><!--StartFragment-->";
+    let suffix=b"<!--EndFragment--></body></html>";
+    let header=|start, end, fragment, finish|format!("Version:0.9\r\nStartHTML:{start:010}\r\nEndHTML:{end:010}\r\nStartFragment:{fragment:010}\r\nEndFragment:{finish:010}\r\n");
+    let start=header(0,0,0,0).len();
+    let fragment=start+prefix.len(); let finish=fragment+raw.len();
+    let mut result=header(start,finish+suffix.len(),fragment,finish).into_bytes();
+    result.extend(prefix); result.extend(raw); result.extend(suffix); result
+}
+pub fn rich_text_formats(plain: &str, html: Option<&[u8]>, rtf: Option<&[u8]>) -> Vec<(u32,Vec<u8>)> {
+    let mut formats=vec![(CF_UNICODETEXT.0 as u32,plain.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect())];
+    for (format,bytes) in [(unsafe {RegisterClipboardFormatW(w!("HTML Format"))},html.map(ensure_cf_html_payload)),
+        (unsafe {RegisterClipboardFormatW(w!("Rich Text Format"))},rtf.map(<[u8]>::to_vec))] {
+        if let Some(mut b)=bytes.filter(|b|!b.is_empty()) { if b.last()!=Some(&0) { b.push(0); } formats.push((format,b)); }
+    }
+    formats
+}
+pub fn write_rich_text_to_clipboard(plain: &str, html: Option<&[u8]>, rtf: Option<&[u8]>) -> Result<(),String> {
+    write_formats(rich_text_formats(plain,html,rtf))
+}
 pub fn write_text_to_clipboard(text: &str) -> Result<(), String> {
     let bytes = text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
     write_formats(vec![(CF_UNICODETEXT.0 as u32, bytes)])
 }
-pub fn write_image_file_to_clipboard(path: &Path) -> Result<(), String> {
+pub fn image_formats(path: &Path) -> Result<Vec<(u32,Vec<u8>)>, String> {
     let bytes = read_image_bytes(path).map_err(|e| e.to_string())?;
     let ClipboardSnapshot::Image { rgba, width:w, height:h, raw_png, .. } = image_snapshot(&bytes, String::new(), String::new()).ok_or("无效或过大的图片")? else { unreachable!() };
     let mut dib = vec![0u8;40+rgba.len()];
@@ -373,15 +404,17 @@ pub fn write_image_file_to_clipboard(path: &Path) -> Result<(), String> {
     } }
     let mut formats=vec![(CF_DIB.0 as u32,dib)];
     if let Some(png)=raw_png { let f=unsafe { RegisterClipboardFormatW(w!("PNG")) }; if f == 0 { return Err("注册 PNG 格式失败".into()); } formats.push((f,png)); }
-    write_formats(formats)
+    Ok(formats)
 }
-pub fn write_files_to_clipboard(paths: &[String]) -> Result<(), String> {
+pub fn write_image_file_to_clipboard(path: &Path) -> Result<(),String> { write_formats(image_formats(path)?) }
+pub fn write_files_to_clipboard(paths: &[String]) -> Result<(),String> { write_formats(vec![(CF_HDROP.0 as u32,hdrop_bytes(paths))]) }
+pub fn hdrop_bytes(paths: &[String]) -> Vec<u8> {
     let mut bytes=vec![0;std::mem::size_of::<DROPFILES>()];
     let header=DROPFILES { pFiles:bytes.len() as u32, fWide:true.into(), ..Default::default() };
     unsafe { ptr::write_unaligned(bytes.as_mut_ptr() as *mut DROPFILES,header); }
     for path in paths { bytes.extend(path.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes)); }
     bytes.extend([0,0]);
-    write_formats(vec![(CF_HDROP.0 as u32,bytes)])
+    bytes
 }
 
 fn process_elevated(pid: u32) -> windows::core::Result<bool> {
@@ -628,6 +661,21 @@ fn copy_image_as_png(src: &Path, dest: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cf_html_offsets_and_readable_text() {
+        let raw="<p>你好 &amp; &#x1F600;</p><table><tr><td>A</td><td>B</td></tr></table><script>bad()</script>";
+        let payload=ensure_cf_html_payload(raw.as_bytes());
+        let text=String::from_utf8(payload.clone()).unwrap();
+        let offset=|key:&str| text.lines().find_map(|l|l.strip_prefix(key)).unwrap().parse::<usize>().unwrap();
+        assert_eq!(&payload[offset("StartFragment:")..offset("EndFragment:")],raw.as_bytes());
+        assert_eq!(offset("EndHTML:"),payload.len());
+        assert_eq!(&payload[offset("StartHTML:")..offset("StartHTML:")+6],b"<html>");
+        assert_eq!(ensure_cf_html_payload(&payload),payload);
+        assert_eq!(strip_html_to_text(&payload),"你好 & 😀\nA\tB");
+        assert_eq!(strip_html_to_text(b"<head>hidden</head><body><ul><li>A&nbsp;&lt;</li><li>&quot;B&#39;</li></ul><style>x</style></body>"),"• A <\n• \"B'");
+        let formats=rich_text_formats("plain",Some(raw.as_bytes()),Some(b"{\\rtf1 plain}"));assert_eq!(formats.len(),3);
+    }
+
     #[test]
     fn image_export_preserves_png_and_converts_jpeg() {
         let dir=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/image-export-tests").join(std::process::id().to_string());

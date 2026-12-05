@@ -90,6 +90,7 @@ const RUN_VALUE_NAME: PCWSTR = w!("LitePaste");
 
 /// 系统事件回调（由后台 Win32 线程推送给主 UI 线程）
 pub enum WinEvent {
+    SystemThemeChanged(bool),
     ClipboardChanged,
     PruneHistory,
     AutostartChanged(bool),
@@ -906,7 +907,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
 ) -> LRESULT {
     if code >= 0 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        if kb.flags.contains(LLKHF_INJECTED) {
+        if kb.flags.contains(LLKHF_INJECTED) || crate::drag_out::DRAG_OUT_ACTIVE.load(Ordering::Acquire) {
             return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
         }
         let msg = wparam.0 as u32;
@@ -963,6 +964,7 @@ unsafe extern "system" fn wnd_proc(
     }
     match msg {
         WM_APP_SYNC_MOUSE_HOOK => { sync_mouse_hook(); LRESULT(0) }
+        windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE => { emit(WinEvent::SystemThemeChanged(is_system_dark_mode())); LRESULT(0) }
         WM_APP_NAVIGATE => { emit(WinEvent::Navigate(wparam.0 as u32)); LRESULT(0) }
         WM_APP_OUTSIDE => { emit(WinEvent::FocusLost); LRESULT(0) }
         WM_CLIPBOARDUPDATE => {
@@ -1109,6 +1111,17 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         None,
     );
     let _ = DestroyMenu(menu);
+}
+
+pub fn is_system_dark_mode() -> bool {
+    unsafe {
+        let mut key=HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER,w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),0,KEY_READ,&mut key).is_err() { return true; }
+        let mut value=1u32; let mut len=4u32; let mut kind=windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+        let status=RegQueryValueExW(key,w!("AppsUseLightTheme"),None,Some(&mut kind),Some(&mut value as *mut u32 as *mut u8),Some(&mut len));
+        let _=RegCloseKey(key);
+        status.is_err() || kind!=windows::Win32::System::Registry::REG_DWORD || len!=4 || value==0
+    }
 }
 
 #[cfg(test)]

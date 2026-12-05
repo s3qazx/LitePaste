@@ -1,6 +1,6 @@
 [package]
 name = "litepaste"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "极简轻量、零 WebView2 的 Rust + Slint 现代剪贴板管理工具"
 
@@ -11,12 +11,17 @@ rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif", "webp"] }
 sha2 = "0.10"
 serde_json = "1"
+# windows::core::implement 宏直接引用；复用已锁定的传递依赖。
+windows-core = "0.58"
 chrono = "0.4"
 directories = "5"
 
 [dependencies.windows]
 version = "0.58"
 features = [
+    "implement",
+    "Win32_System_SystemServices",
+    "Win32_System_Com_StructuredStorage",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_Graphics_Gdi",

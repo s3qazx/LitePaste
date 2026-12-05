@@ -89,3 +89,53 @@ pub fn detect_text_sub_kind(text: &str) -> &'static str {
     if !s.starts_with(r"\\") && !s.starts_with("//") && std::path::Path::new(s).is_absolute() && std::path::Path::new(s).exists() { return "path"; }
     ""
 }
+/// 仅生成可读文本，不执行 HTML，也不加载外部资源。
+pub fn format_html_readable(raw: &[u8]) -> String {
+    let text=String::from_utf8_lossy(raw);
+    let lower=text.to_ascii_lowercase();
+    let start=lower.find("<!--startfragment-->").map(|p|p+20)
+        .or_else(||lower.find("<body").and_then(|p|lower[p..].find('>').map(|n|p+n+1))).unwrap_or(0);
+    let end=lower[start..].find("<!--endfragment-->").or_else(||lower[start..].find("</body>"))
+        .map(|p|start+p).unwrap_or(text.len());
+    let text=&text[start..end];
+    let mut out=String::new();
+    let mut i=0;
+    let mut hidden=String::new();
+    while i<text.len() {
+        let tail=&text[i..];
+        if tail.starts_with('<') {
+            if let Some(end)=tail.find('>') {
+                let tag=tail[1..end].trim().to_ascii_lowercase();
+                let name=tag.split_whitespace().next().unwrap_or("").trim_end_matches('/');
+                if ["script","style","head"].contains(&name) { hidden=name.into(); }
+                else if !hidden.is_empty() { if name.strip_prefix('/')==Some(hidden.as_str()) { hidden.clear(); } }
+                else if ["/p","/div","/tr","/h1","/h2","/h3","/h4","/h5","/h6","br","/li"].contains(&name) { out.push('\n'); }
+                else if name=="li" { out.push_str("• "); }
+                else if name=="/td" || name=="/th" { out.push('\t'); }
+                i+=end+1; continue;
+            }
+        }
+        let c=tail.chars().next().unwrap();
+        if hidden.is_empty() {
+            if c=='&' {
+                if let Some(end)=tail.as_bytes().iter().take(13).position(|&b|b==b';') {
+                    let entity=&tail[1..end];
+                    let decoded=match entity { "nbsp"=>Some(' '),"lt"=>Some('<'),"gt"=>Some('>'),"amp"=>Some('&'),"quot"=>Some('"'),"apos"=>Some('\''),_=>entity.strip_prefix("#x").or_else(||entity.strip_prefix("#X")).and_then(|n|u32::from_str_radix(n,16).ok()).or_else(||entity.strip_prefix('#').and_then(|n|n.parse().ok())).and_then(char::from_u32) };
+                    if let Some(c)=decoded { out.push(c); i+=end+1; continue; }
+                }
+            }
+            out.push(c);
+        }
+        i+=c.len_utf8();
+    }
+    let mut result=String::new();
+    let mut blank=false;
+    for line in out.lines() {
+        let line=line.trim();
+        if line.is_empty() && blank { continue; }
+        blank=line.is_empty();
+        if !result.is_empty() { result.push('\n'); }
+        result.push_str(line);
+    }
+    result.trim().to_string()
+}
