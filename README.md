@@ -15,9 +15,12 @@
 
 **下载来源说明：** Releases 中的正式 ZIP 由 GitHub Actions 的 Windows runner 从版本标签源码编译并发布。每次推送的试用构建位于对应 [Actions 运行](https://github.com/s3qazx/LitePaste/actions/workflows/windows.yml)的 Artifacts 中，需要登录 GitHub 下载。两者都不同于开发者本机 `target/release` 下的编译产物。
 
-每个发布包包含 `BUILD-INFO.json`，记录源码提交、工具链、构建任务链接和 EXE 的 SHA-256；Release 同时提供 `SHA256SUMS.txt`。在 PowerShell 中用 `Get-FileHash .\LitePaste-v0.4.0-windows-x64.zip -Algorithm SHA256` 核对下载文件。
+每个发布包包含 `BUILD-INFO.json`，记录源码提交、工具链、构建任务链接和 EXE 的 SHA-256；Release 同时提供 `SHA256SUMS.txt`。在 PowerShell 中用 `Get-FileHash .\LitePaste-v0.5.0-windows-x64.zip -Algorithm SHA256` 核对下载文件。
 
 ## 功能
+
+- v0.5.0：流式 ZIP / 加密备份、合并导入、覆盖恢复和在线更改数据目录。
+- 可录制全局唤醒/设置快捷键；复制提示音、管理员重启与更新检查均为可选功能。
 
 - HTML / RTF 原始载荷独立冷表保存（每种格式最多 4 MiB），普通复制/粘贴保留格式，Ctrl+Enter 仅粘贴纯文本。详情支持可读排版与源码切换，不执行 HTML。
 - 卡片左键拖动超过 8 DIP 后通过原生 OLE 拖出文本、富文本、图片与文件；Esc 取消，成功拖出累计使用次数。
@@ -104,3 +107,13 @@ OLE 接口单测核验格式枚举与内存所有权；具体应用是否接受�
 Hosted runner 的测试不能代替真实用户环境中的 Office / 微信粘贴、锁屏恢复、多显示器 DPI、管理员权限或长时间使用测试。历史上的本机测试结果也不等于 GitHub Actions 成功。
 
 发布操作见 [发布说明](docs/RELEASING.md)，版本变化见 [CHANGELOG](CHANGELOG.md)。遇到问题请提交 [Issue](https://github.com/s3qazx/LitePaste/issues)，注明版本、系统、复现步骤；避免上传包含私人剪贴板内容的数据库。
+
+## 备份与运行设置（v0.5.0）
+
+设置 → 历史可导出备份：密码留空生成普通 ZIP，填写密码生成 `.lpbackup`。加密格式采用 Argon2id（19 MiB、2 轮、单通道）与 XChaCha20-Poly1305，64 KiB 分帧并认证终止帧。密码无法找回；处理时暂停采集，完成后恢复原监听状态。
+
+合并导入按内容 hash 去重并合并收藏、置顶、备注、分组和富文本。覆盖恢复先在临时目录完整校验，再切换数据库，失败回滚。更改目录需选择空目录，在线复制并热切换，旧目录保留供核对；默认配置目录中的 `data_root.txt` 保存新位置。普通备份包含明文历史，包括被遮罩的敏感内容。
+
+设置 → 快捷键可录制唤醒键（默认 Win+V）与设置键（默认 Alt+X，可禁用）。冲突时恢复原绑定。提示音默认关闭；管理员重启只有 UAC 成功后才退出旧进程。自动检查更新默认关闭，不主动联网；手动检查或启用自动检查才访问本仓库 GitHub API，只提供下载页链接，不自动安装。
+
+验证范围：自动测试覆盖备份往返、错误密码、篡改、截断、丢帧/换序、热切换、快捷键解析、WAV 和更新响应；桌面测试覆盖双缩放设置页与既有交互。实际 UAC 确认、真实网络代理、跨屏与其他应用全局热键冲突仍需对应环境实机验证，不将功能清单视为全场景覆盖证明。
