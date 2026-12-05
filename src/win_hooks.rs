@@ -72,6 +72,18 @@ const MENU_IMPORT: usize = 2003;
 const MENU_AUTOSTART: usize = 2004;
 const MENU_CLEAR: usize = 2005;
 const MENU_EXIT: usize = 2006;
+const MENU_PAUSE_CAPTURE: usize = 2007;
+static CAPTURE_PAUSED: AtomicBool = AtomicBool::new(false);
+pub fn is_capture_paused() -> bool { CAPTURE_PAUSED.load(Ordering::Relaxed) }
+pub fn set_capture_paused(paused: bool) {
+    CAPTURE_PAUSED.store(paused, Ordering::Relaxed);
+    unsafe {
+        let hwnd=HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _);
+        let data=build_tray_data(hwnd,HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut _));
+        let _=Shell_NotifyIconW(windows::Win32::UI::Shell::NIM_MODIFY,&data);
+    }
+    emit(WinEvent::CapturePausedChanged(paused));
+}
 
 const RUN_REG_PATH: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("LitePaste");
@@ -81,6 +93,7 @@ pub enum WinEvent {
     ClipboardChanged,
     PruneHistory,
     AutostartChanged(bool),
+    CapturePausedChanged(bool),
     TogglePopup {
         prev_hwnd: isize,
         cursor_x: i32,
@@ -824,7 +837,7 @@ unsafe fn run_win32_loop() {
 
 unsafe fn build_tray_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
     let mut tip = [0u16; 128];
-    let text = "LitePaste 轻量剪贴板 (Win+V)";
+    let text = if is_capture_paused() { "LitePaste · 已暂停监听 (Win+V)" } else { "LitePaste 轻量剪贴板 (Win+V)" };
     for (i, ch) in text.encode_utf16().take(127).enumerate() {
         tip[i] = ch;
     }
@@ -899,12 +912,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let msg = wparam.0 as u32;
         if PANEL_VISIBLE.load(Ordering::Relaxed) && PANEL_NOACTIVATE.load(Ordering::Relaxed) {
             let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
-            let alt_preview = GetAsyncKeyState(VK_MENU.0 as i32) < 0 && kb.vkCode == 0x50;
-            let nav = alt_preview || matches!(kb.vkCode, 0x26 | 0x28 | 0x0D | 0x1B | 0x2E) || (ctrl && matches!(kb.vkCode, 0x46 | 0x50 | 0x20 | 0x5A | 0x4D | 0x31..=0x39));
+            let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+            let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+            let win = GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
+            let nav = !win && ((alt && kb.vkCode == 0x50) || (!alt && (matches!(kb.vkCode, 0x25..=0x28 | 0x0D | 0x1B | 0x2E | 0x20 | 0x09) || (ctrl && matches!(kb.vkCode, 0x08 | 0x43 | 0x44 | 0x46 | 0x4B | 0x4D | 0x4E | 0x4F | 0x50 | 0x51 | 0x54 | 0x5A | 0xBC | 0x30..=0x39)))));
             if nav {
                 if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
                     let host = HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _);
-                    let _ = PostMessageW(host, WM_APP_NAVIGATE, WPARAM(if alt_preview { 0x100 } else { kb.vkCode as usize }), LPARAM(0));
+                    let _ = PostMessageW(host, WM_APP_NAVIGATE, WPARAM(kb.vkCode as usize | ((ctrl as usize)<<8) | ((shift as usize)<<9) | ((alt as usize)<<10)), LPARAM(0));
                 }
                 return LRESULT(1);
             }
@@ -1033,6 +1048,7 @@ unsafe extern "system" fn wnd_proc(
                         cursor_y: pt.y,
                     });
                 }
+                MENU_PAUSE_CAPTURE => set_capture_paused(!is_capture_paused()),
                 MENU_IMPORT => emit(WinEvent::ImportEcoPaste),
                 MENU_AUTOSTART => {
                     if let Ok(enabled) = toggle_autostart() {
@@ -1071,6 +1087,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     };
 
     let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("打开 LitePaste (Win+V)"));
+    let _ = AppendMenuW(menu, if is_capture_paused() { MF_STRING | MF_CHECKED } else { MF_STRING }, MENU_PAUSE_CAPTURE, if is_capture_paused() { w!("暂停剪贴板监听（点击恢复）") } else { w!("暂停剪贴板监听") });
     let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("偏好设置 (Alt+X)"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_IMPORT, w!("导入 EcoPaste 历史记录"));
     let _ = AppendMenuW(menu, auto_flags, MENU_AUTOSTART, w!("开机静默自启 (--hidden)"));
@@ -1110,6 +1127,8 @@ mod tests {
             assert!(condition());
         };
         wait_for(&|| HIDDEN_HWND.load(Ordering::Relaxed) != 0);
+        set_capture_paused(true); assert!(is_capture_paused());
+        set_capture_paused(false); assert!(!is_capture_paused());
         assert_eq!(MOUSE_HOOK.load(Ordering::Relaxed), 0);
         PANEL_NOACTIVATE.store(true, Ordering::Relaxed);
         set_panel_visible(true);

@@ -15,11 +15,13 @@
 
 **下载来源说明：** Releases 中的正式 ZIP 由 GitHub Actions 的 Windows runner 从版本标签源码编译并发布。每次推送的试用构建位于对应 [Actions 运行](https://github.com/s3qazx/LitePaste/actions/workflows/windows.yml)的 Artifacts 中，需要登录 GitHub 下载。两者都不同于开发者本机 `target/release` 下的编译产物。
 
-每个发布包包含 `BUILD-INFO.json`，记录源码提交、工具链、构建任务链接和 EXE 的 SHA-256；Release 同时提供 `SHA256SUMS.txt`。在 PowerShell 中用 `Get-FileHash .\LitePaste-v0.2.2-windows-x64.zip -Algorithm SHA256` 核对下载文件。
+每个发布包包含 `BUILD-INFO.json`，记录源码提交、工具链、构建任务链接和 EXE 的 SHA-256；Release 同时提供 `SHA256SUMS.txt`。在 PowerShell 中用 `Get-FileHash .\LitePaste-v0.3.0-windows-x64.zip -Algorithm SHA256` 核对下载文件。
 
 ## 功能
 
-- 文本、图片和文件历史，收藏、搜索、预览、分页加载。
+- 文本、图片和文件历史，收藏、列表置顶、自定义分组、搜索、预览、分页加载。
+- 最近更新 / 创建时间 / 使用次数排序；面板与托盘暂停、恢复监听。
+- 链接与邮件打开、文件定位、图片另存为、纯文本及文件路径粘贴。
 - 有效文本优先采集；普通图片文件仍以文件列表保留。PNG 支持原字节保存。
 - Unicode 字面搜索，长文本及 OCR 搜索命中上下文高亮。
 - 无焦点面板、仅复制模式、钉住后连续粘贴；向提权程序粘贴时提示手动操作。
@@ -29,24 +31,32 @@
 - 备注参与搜索，列表中带备注记录默认遮住正文，悬停显示。
 - 删除确认、5 分钟多步撤销；收藏和带备注记录删除前始终确认。
 
-![列表与悬停操作示例（测试数据）](docs/images/list-hover.png)
+![列表与分组示例（测试数据）](docs/images/list-hover.png)
 
 ## 快捷键
 
 | 快捷键 | 行为 |
 | --- | --- |
 | Win+V | 显示 / 隐藏面板 |
-| Alt+X | 打开设置 |
-| Ctrl+F | 聚焦搜索 |
-| Ctrl+P | 钉住 / 取消钉住 |
+| Enter | 使用当前记录，遵循“仅复制”设置 |
+| Ctrl+Enter | 纯文本粘贴；文件为路径，图片为 OCR 或原图路径 |
+| Ctrl+1～9 / Ctrl+0 | 使用前九条 / 第十条记录 |
+| Space / Alt+P / Ctrl+Space | 打开详情，详情空格返回；输入框保留空格 |
+| Ctrl+C / Ctrl+O | 仅复制 / 执行外延动作 |
+| Ctrl+D / Ctrl+T | 收藏 / 列表置顶 |
+| Ctrl+M | 编辑备注 |
+| Delete / Ctrl+Backspace | 删除记录；输入框保留删字 |
+| Ctrl+Z | 撤销最近一批删除；输入框保留文本撤销 |
+| Ctrl+Q | 全部 / 收藏范围 |
+| ← / → | 循环切换类型；有搜索词时保留光标移动 |
+| Tab / Shift+Tab | 正向 / 反向切换分组 |
+| Ctrl+N | 新建分组 |
+| Ctrl+F | 搜索并全选 |
+| Ctrl+P | 钉住 / 取消钉住面板 |
+| Ctrl+K | 快捷键速查 |
+| Ctrl+, / Alt+X | 打开或关闭设置 |
 | ↑ / ↓ | 选择记录 |
-| Enter / Ctrl+1～9 | 使用选中记录 / 前九条记录，遵循“仅复制”设置 |
-| Alt+P / Ctrl+Space | 打开预览 |
-| Ctrl+M | 编辑选中记录的备注 |
-| Delete | 删除选中记录，按保护设置确认 |
-| Ctrl+Z | 撤销最近一次删除 / 清空（备注输入框保留文本撤销） |
-| Esc | 取消删除确认、关闭子页面或隐藏面板 |
-| 预览页空格 | 关闭预览 |
+| Esc | 关闭确认/分组条、子页面或隐藏面板 |
 
 支持 `--hidden`、`--settings`、`--query 关键词`、`--light`、`--dark`、`--size 宽x高` 启动参数。
 
@@ -56,9 +66,9 @@
 
 优先读取新版 `%LOCALAPPDATA%\com.ayangweb.eco-paste\prod\storage.json`（也支持 `dev`）中的 `dataDir`，导入该目录下 `db\clipboard.db`。未找到新版库时，回退旧版 `%APPDATA%\com.ayangweb.EcoPaste\.store.json` 的 `globalStore.env.saveDataDir` / 顶层 `saveDataDir` 及默认目录中的 `EcoPaste.db`。源数据库只读打开。
 
-新版文件列表按换行分隔，旧版按 JSON 数组解析；HTML / RTF 使用可用纯文本。重复导入仍会合并收藏、补齐备注并恢复软删除记录。空内容、不支持类型或原图已丢失的记录可能被略过。导入图片引用 EcoPaste 原图路径，请保留原目录。
+新版文件列表按换行分隔，旧版按 JSON 数组解析；HTML / RTF 使用可用纯文本。重复导入仍会合并收藏、置顶、使用次数和分组、补齐备注并恢复软删除记录；已有本地分组归属优先保留。空内容、不支持类型或原图已丢失的记录可能被略过。导入图片引用 EcoPaste 原图路径，请保留原目录。
 
-升级自动迁移至 schema v2 并重建一次搜索索引。备注会遮住列表正文，但不是加密保护。清空未收藏项始终确认；回收站保留 5 分钟，通常最多 200 条。为保证批量撤销完整，最新一次超过 200 条的清空批次会整体保留至过期，旧批次整批清理。已过期删除不可撤销，原图 / 缩略图在清理时回收（不删除外部 EcoPaste 原图）。
+升级按缺列检查补齐置顶、分组、使用次数；已有 schema v2 搜索索引不会重复重建。备注会遮住列表正文，但不是加密保护。清空未收藏项始终确认，收藏或置顶记录不受批量清理与自动淘汰影响；回收站保留 5 分钟，通常最多 200 条。为保证批量撤销完整，最新一次超过 200 条的清空批次会整体保留至过期，旧批次整批清理。已过期删除不可撤销，原图 / 缩略图在清理时回收（不删除外部 EcoPaste 原图）。
 
 ## 构建与验证
 
@@ -83,7 +93,7 @@ Remove-Item Env:SLINT_SCALE_FACTOR
 
 ### 云端验证边界
 
-工作流分别运行 Clippy、常规测试、桌面回归、Release 构建和 20 轮剪贴板 / 单实例唤醒冒烟测试，并上传日志、截图与运行指标。**工作流文件存在不代表通过，请查看对应提交或标签的实际运行结果。**
+工作流分别运行 Clippy、常规测试、桌面回归、Release 构建和 20 轮剪贴板 / 单实例唤醒冒烟测试，并上传日志、截图与运行指标。内存硬门禁为静息 PrivateBytes < 35 MiB、进程生命周期峰值 WorkingSet < 75 MiB；超限会失败。**工作流文件存在不代表通过，请查看对应提交或标签的实际运行结果。**
 
 Hosted runner 的测试不能代替真实用户环境中的 Office / 微信粘贴、锁屏恢复、多显示器 DPI、管理员权限或长时间使用测试。历史上的本机测试结果也不等于 GitHub Actions 成功。
 

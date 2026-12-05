@@ -37,6 +37,7 @@ pub struct AppSettings {
     pub auto_paste: String,         // "double" | "single" | "off"
     pub enable_ocr: bool,
     pub auto_sort_on_paste: bool,
+    pub sort_mode: String,
     pub max_history: i32,           // 0 表示不限
     pub retention_days: i32,        // 0 表示永久
 }
@@ -60,6 +61,7 @@ impl Default for AppSettings {
             auto_paste: "double".to_string(),
             enable_ocr: true,
             auto_sort_on_paste: false,
+            sort_mode: "updated".into(),
             max_history: 0,
             retention_days: 0,
         }
@@ -85,6 +87,10 @@ pub struct ClipItem {
     pub char_count: i32,
     pub source_app: String,
     pub pinned: bool,
+    pub top_pinned: bool,
+    pub group_id: i64,
+    pub group_name: String,
+    pub use_count: i64,
     pub updated_at: i64,
 }
 
@@ -95,6 +101,32 @@ pub struct Storage {
     data_dir: PathBuf,
     images_dir: PathBuf,
     app_icons_dir: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct ClipGroup { pub id: i64, pub name: String, pub item_count: usize }
+
+fn group_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 24 { return Err("分组名称须为 1 到 24 个字符".into()); }
+    Ok(name)
+}
+
+fn migrate_v03_schema(conn: &Connection) -> Result<(), String> {
+    let columns = conn.prepare("PRAGMA table_info(clips)").map_err(|e| e.to_string())?
+        .query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    for column in ["top_pinned", "group_id", "use_count"] {
+        if !columns.iter().any(|c| c == column) {
+            conn.execute_batch(&format!("ALTER TABLE clips ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS groups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, eco_id TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_clips_top_updated ON clips(deleted_at, top_pinned DESC, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_clips_group ON clips(group_id);").map_err(|e| e.to_string())
 }
 
 impl Storage {
@@ -152,6 +184,7 @@ impl Storage {
         .map_err(|e| format!("初始化数据表失败: {e}"))?;
 
         initialize_search(&conn).map_err(|e| format!("初始化搜索索引失败: {e}"))?;
+        migrate_v03_schema(&conn)?;
 
         let storage = Self { conn: Arc::new(Mutex::new(conn)), data_dir, images_dir, app_icons_dir };
         storage.purge_expired_deleted(300_000, 200)?;
@@ -205,6 +238,7 @@ impl Storage {
                     "show_all_on_show" => s.show_all_on_show = v == "1",
                     "auto_paste" => s.auto_paste = v,
                     "enable_ocr" => s.enable_ocr = v == "1",
+                    "sort_mode" => s.sort_mode = v,
                     "auto_sort_on_paste" => s.auto_sort_on_paste = v == "1",
                     "max_history" => s.max_history = v.parse().unwrap_or(0),
                     "retention_days" => s.retention_days = v.parse().unwrap_or(0),
@@ -234,6 +268,7 @@ impl Storage {
             ("show_all_on_show", if s.show_all_on_show { "1" } else { "0" }.to_string()),
             ("auto_paste", s.auto_paste.clone()),
             ("enable_ocr", if s.enable_ocr { "1" } else { "0" }.to_string()),
+            ("sort_mode", s.sort_mode.clone()),
             ("auto_sort_on_paste", if s.auto_sort_on_paste { "1" } else { "0" }.to_string()),
             ("max_history", s.max_history.to_string()),
             ("retention_days", s.retention_days.to_string()),
@@ -251,14 +286,55 @@ impl Storage {
     }
 
     /// 将指定记录置顶到最新时间（对应 auto_sort_on_paste）
-    pub fn touch_item(&self, id: i64) -> Result<(), String> {
-        let now = Local::now().timestamp_millis();
+    pub fn record_item_use(&self, id: i64, touch_updated: bool) -> Result<(), String> {
+        self.conn.lock().map_err(|e| e.to_string())?.execute(
+            "UPDATE clips SET use_count = use_count + 1, updated_at = CASE WHEN ?2 THEN ?3 ELSE updated_at END WHERE id = ?1 AND deleted_at = 0",
+            params![id,touch_updated,Local::now().timestamp_millis()]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn toggle_top_pin(&self, id: i64) -> Result<bool, String> {
+        self.conn.lock().map_err(|e| e.to_string())?.query_row(
+            "UPDATE clips SET top_pinned = NOT top_pinned WHERE id = ?1 AND deleted_at = 0 RETURNING top_pinned", [id], |r| r.get(0)).map_err(|e| e.to_string())
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<ClipGroup>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE clips SET updated_at = ?1 WHERE id = ?2",
-            params![now, id],
-        )
-        .map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare("SELECT g.id,g.name,COUNT(c.id) FROM groups g LEFT JOIN clips c ON c.group_id=g.id AND c.deleted_at=0 GROUP BY g.id ORDER BY g.sort_order,g.id").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok(ClipGroup { id:r.get(0)?,name:r.get(1)?,item_count:r.get(2)? })).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
+    }
+
+    pub fn create_group(&self, name: &str) -> Result<i64, String> {
+        let name = group_name(name)?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO groups(name,created_at) VALUES(?1,?2)",params![name,Local::now().timestamp_millis()])
+            .map_err(|e| if e.sqlite_error_code()==Some(rusqlite::ErrorCode::ConstraintViolation) { "分组名称已存在".into() } else { e.to_string() })?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn rename_group(&self, id: i64, name: &str) -> Result<(), String> {
+        let name = group_name(name)?;
+        let changed = self.conn.lock().map_err(|e| e.to_string())?.execute("UPDATE groups SET name=?2 WHERE id=?1",params![id,name])
+            .map_err(|e| if e.sqlite_error_code()==Some(rusqlite::ErrorCode::ConstraintViolation) { "分组名称已存在".into() } else { e.to_string() })?;
+        if changed==0 { return Err("分组不存在".into()); }
+        Ok(())
+    }
+
+    pub fn delete_group(&self, id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute("UPDATE clips SET group_id=0 WHERE group_id=?1",[id]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM groups WHERE id=?1",[id]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn set_item_group(&self, clip_id: i64, group_id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if group_id != 0 && !conn.query_row("SELECT EXISTS(SELECT 1 FROM groups WHERE id=?1)",[group_id],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
+            return Err("分组不存在".into());
+        }
+        conn.execute("UPDATE clips SET group_id=?2 WHERE id=?1 AND deleted_at=0",params![clip_id,group_id]).map_err(|e|e.to_string())?;
         Ok(())
     }
 
@@ -274,7 +350,7 @@ impl Storage {
                 let mut stmt = tx
                     .prepare(
                         "SELECT id, image_path, thumb_path FROM clips
-                         WHERE pinned = 0 AND deleted_at = 0 AND updated_at < ?1",
+                         WHERE pinned = 0 AND top_pinned = 0 AND deleted_at = 0 AND updated_at < ?1",
                     )
                     .map_err(|e| e.to_string())?;
                 let rows: Vec<(i64, String, String)> = stmt
@@ -292,7 +368,7 @@ impl Storage {
                 let mut stmt = tx
                     .prepare(
                         "SELECT id, image_path, thumb_path FROM clips
-                         WHERE pinned = 0 AND deleted_at = 0
+                         WHERE pinned = 0 AND top_pinned = 0 AND deleted_at = 0
                          ORDER BY updated_at DESC
                          LIMIT -1 OFFSET ?1",
                     )
@@ -538,6 +614,7 @@ impl Storage {
     }
 
     /// 按范围（全部/收藏）、类型（不限/文本/图片/文件）与关键词叠加查询，同时返回当前筛选结果总数
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn query(
         &self,
         range: &str,
@@ -545,6 +622,10 @@ impl Storage {
         keyword: &str,
         limit: usize,
     ) -> Result<(Vec<ClipItem>, usize), String> {
+        self.query_filtered(range, category, 0, "updated", keyword, limit)
+    }
+
+    pub fn query_filtered(&self, range: &str, category: &str, group_id: i64, sort_mode: &str, keyword: &str, limit: usize) -> Result<(Vec<ClipItem>, usize), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let kw = keyword.to_lowercase();
         let mut conditions = vec!["deleted_at = 0".to_string()];
@@ -556,6 +637,15 @@ impl Storage {
             values.push(category.to_string().into());
             conditions.push(format!("kind = ?{}", values.len()));
         }
+        if group_id > 0 {
+            values.push(group_id.into());
+            conditions.push(format!("group_id = ?{}", values.len()));
+        }
+        let order = match sort_mode {
+            "created" => "top_pinned DESC, clips.created_at DESC, clips.id DESC",
+            "use_count" => "top_pinned DESC, use_count DESC, updated_at DESC, clips.id DESC",
+            _ => "top_pinned DESC, updated_at DESC, clips.id DESC",
+        };
         let mut match_column = "''".to_string();
         if !kw.is_empty() {
             values.push(kw.clone().into());
@@ -565,7 +655,7 @@ impl Storage {
             if keyword.chars().count() >= 3 && !kw.contains('\0') {
                 // 双引号转义为 FTS 短语，所有符号都按字面值处理。
                 values.push(format!("\"{}\"", keyword.replace('"', "\"\"")).into());
-                conditions.push(format!("id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?{})", values.len()));
+                conditions.push(format!("clips.id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?{})", values.len()));
             }
         }
         let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
@@ -574,11 +664,11 @@ impl Storage {
         ).map_err(|e| e.to_string())?;
         values.push((limit as i64).into());
         let sql = format!(
-            "SELECT id, kind,
-             CASE WHEN kind = 'files' THEN substr(content, 1, 32768)
+            "SELECT clips.id, kind,
+             CASE WHEN kind = 'files' OR sub_kind = 'path' THEN substr(content, 1, 32768)
                   WHEN kind = 'text' AND char_count <= 64 THEN substr(content, 1, 64) ELSE '' END,
-             preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, {match_column}, sub_kind, note, source_exe
-             FROM clips{filter} ORDER BY updated_at DESC, id DESC LIMIT ?{}", values.len());
+             preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, {match_column}, sub_kind, note, source_exe, top_pinned, group_id, COALESCE(g.name,''), use_count
+             FROM clips LEFT JOIN groups g ON g.id=clips.group_id{filter} ORDER BY {order} LIMIT ?{}", values.len());
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
         let rows = stmt
@@ -586,6 +676,7 @@ impl Storage {
                 rusqlite::params_from_iter(values.iter()),
                 |r| {
                     Ok(ClipItem {
+                        top_pinned: r.get(17)?, group_id: r.get(18)?, group_name: r.get(19)?, use_count: r.get(20)?,
                         match_source: r.get(13)?,
                         sub_kind: r.get(14)?, note: r.get(15)?, source_exe: r.get(16)?,
                         id: r.get(0)?,
@@ -618,7 +709,7 @@ impl Storage {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, kind, content, preview, ocr_text, image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, sub_kind, note, source_exe
+                "SELECT id, kind, content, preview, ocr_text, image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, sub_kind, note, source_exe, top_pinned, group_id, COALESCE((SELECT name FROM groups WHERE groups.id = clips.group_id),''), use_count
                  FROM clips WHERE id = ?1 AND deleted_at = 0",
             )
             .map_err(|e| e.to_string())?;
@@ -626,6 +717,7 @@ impl Storage {
         let mut rows = stmt
             .query_map(params![id], |r| {
                 Ok(ClipItem {
+                    top_pinned: r.get(16)?, group_id: r.get(17)?, group_name: r.get(18)?, use_count: r.get(19)?,
                     match_source: String::new(),
                     sub_kind: r.get(13)?, note: r.get(14)?, source_exe: r.get(15)?,
                     id: r.get(0)?,
@@ -759,14 +851,14 @@ impl Storage {
         let paths: Vec<(String, String)> = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn
-                .prepare("SELECT image_path, thumb_path FROM clips WHERE pinned = 0 AND (image_path != '' OR thumb_path != '')")
+                .prepare("SELECT image_path, thumb_path FROM clips WHERE pinned = 0 AND top_pinned = 0 AND (image_path != '' OR thumb_path != '')")
                 .map_err(|e| e.to_string())?;
             let list: Vec<(String, String)> = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(|e| e.to_string())?
                 .flatten()
                 .collect();
-            conn.execute("DELETE FROM clips WHERE pinned = 0", [])
+            conn.execute("DELETE FROM clips WHERE pinned = 0 AND top_pinned = 0", [])
                 .map_err(|e| e.to_string())?;
             list
         };
@@ -798,11 +890,11 @@ impl Storage {
     }
 
     pub fn soft_clear_unpinned(&self) -> Result<usize, String> {
-        self.conn.lock().map_err(|e| e.to_string())?.execute("UPDATE clips SET deleted_at = ?1 WHERE pinned = 0 AND deleted_at = 0", params![next_delete_batch_token()]).map_err(|e| e.to_string())
+        self.conn.lock().map_err(|e| e.to_string())?.execute("UPDATE clips SET deleted_at = ?1 WHERE pinned = 0 AND top_pinned = 0 AND deleted_at = 0", params![next_delete_batch_token()]).map_err(|e| e.to_string())
     }
 
     pub fn count_unpinned_active(&self) -> usize {
-        self.conn.lock().ok().and_then(|c| c.query_row("SELECT COUNT(*) FROM clips WHERE pinned = 0 AND deleted_at = 0", [], |r| r.get(0)).ok()).unwrap_or(0)
+        self.conn.lock().ok().and_then(|c| c.query_row("SELECT COUNT(*) FROM clips WHERE pinned = 0 AND top_pinned = 0 AND deleted_at = 0", [], |r| r.get(0)).ok()).unwrap_or(0)
     }
 
     pub fn can_undo_delete(&self) -> bool {
@@ -858,23 +950,39 @@ impl Storage {
         let db = root.join(if modern { "db/clipboard.db" } else { "EcoPaste.db" });
         let src = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
         src.busy_timeout(std::time::Duration::from_millis(3000)).map_err(|e| e.to_string())?;
+        let cols = if modern { src.prepare("PRAGMA table_info(clipboard_items)").map_err(|e|e.to_string())?.query_map([],|r|r.get::<_,String>(1)).map_err(|e|e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())? } else { Vec::new() };
+        let extra = ["is_pinned", "use_count", "group_id"].map(|c| if cols.iter().any(|v|v==c) { if c=="group_id" { "CAST(COALESCE(i.group_id,'') AS TEXT)".into() } else { format!("COALESCE(i.{c}, 0)") } } else if c=="group_id" { "''".into() } else { "0".into() }).join(",");
         let sql = if modern {
-            "SELECT i.kind,COALESCE(i.sub_kind,''),i.content,COALESCE(i.search_text,''),COALESCE(i.summary,''),COALESCE(i.width,0),COALESCE(i.height,0),i.is_favorite,COALESCE(i.note,''),i.created_at,i.updated_at,COALESCE(a.name,''),COALESCE(i.source_app_id,''),COALESCE(a.icon_file,'') FROM clipboard_items i LEFT JOIN clipboard_apps a ON a.id = i.source_app_id ORDER BY i.created_at,i.rowid".to_string()
+            format!("SELECT i.kind,COALESCE(i.sub_kind,''),i.content,COALESCE(i.search_text,''),COALESCE(i.summary,''),COALESCE(i.width,0),COALESCE(i.height,0),i.is_favorite,COALESCE(i.note,''),i.created_at,i.updated_at,COALESCE(a.name,''),COALESCE(i.source_app_id,''),COALESCE(a.icon_file,''),{extra} FROM clipboard_items i LEFT JOIN clipboard_apps a ON a.id = i.source_app_id ORDER BY i.created_at,i.rowid")
         } else {
             let columns = src.prepare("PRAGMA table_info(history)").map_err(|e| e.to_string())?.query_map([], |r| r.get::<_,String>(1)).map_err(|e| e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
             let note = if columns.iter().any(|c| c == "note") { "COALESCE(note,'')" } else { "''" };
             let sub = if columns.iter().any(|c| c == "subtype") { "COALESCE(subtype,'')" } else { "''" };
-            format!("SELECT type,{sub},COALESCE(value,''),COALESCE(search,''),'',COALESCE(width,0),COALESCE(height,0),COALESCE(favorite,0),{note},CAST(createTime AS TEXT),CAST(createTime AS TEXT),'EcoPaste导入','','' FROM history ORDER BY createTime,rowid")
+            format!("SELECT type,{sub},COALESCE(value,''),COALESCE(search,''),'',COALESCE(width,0),COALESCE(height,0),COALESCE(favorite,0),{note},CAST(createTime AS TEXT),CAST(createTime AS TEXT),'EcoPaste导入','','',0,0,'' FROM history ORDER BY createTime,rowid")
         };
         let mut statement = src.prepare(&sql).map_err(|e| format!("读取 EcoPaste 表失败: {e}"))?;
         let mut rows = statement.query([]).map_err(|e| e.to_string())?;
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut group_map = std::collections::HashMap::new();
+        if modern && src.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='clipboard_groups')",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
+            let mut groups = src.prepare("SELECT CAST(id AS TEXT),name,sort_order FROM clipboard_groups ORDER BY sort_order,rowid").map_err(|e|e.to_string())?;
+            let rows = groups.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).map_err(|e|e.to_string())?;
+            for row in rows {
+                let (eco_id,name,order)=row.map_err(|e|e.to_string())?;
+                let name=group_name(&name)?;
+                tx.execute("INSERT INTO groups(eco_id,name,sort_order,created_at) VALUES(?1,?2,?3,?4) ON CONFLICT(name) DO NOTHING",params![eco_id,name,order,Local::now().timestamp_millis()]).map_err(|e|e.to_string())?;
+                let id=tx.query_row("SELECT id FROM groups WHERE name=?1",[name],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?;
+                group_map.insert(eco_id,id);
+            }
+        }
         let mut report = ImportReport { imported: 0, skipped: 0, total_scanned: 0 };
         {
-            let mut insert = tx.prepare("INSERT INTO clips(kind,sub_kind,content,preview,ocr_text,note,hash,image_path,thumb_path,width,height,char_count,source_app,source_exe,pinned,deleted_at,created_at,updated_at)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,?10,?11,?12,?13,?14,0,?15,?16)
+            let mut insert = tx.prepare("INSERT INTO clips(kind,sub_kind,content,preview,ocr_text,note,hash,image_path,thumb_path,width,height,char_count,source_app,source_exe,pinned,deleted_at,created_at,updated_at,top_pinned,use_count,group_id)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,?10,?11,?12,?13,?14,0,?15,?16,?17,?18,?19)
                 ON CONFLICT(hash) DO UPDATE SET deleted_at=0,pinned=MAX(clips.pinned,excluded.pinned),
+                top_pinned=MAX(clips.top_pinned,excluded.top_pinned),use_count=MAX(clips.use_count,excluded.use_count),
+                group_id=CASE WHEN clips.group_id=0 THEN excluded.group_id ELSE clips.group_id END,
                 note=CASE WHEN excluded.note!='' THEN excluded.note ELSE clips.note END,
                 sub_kind=CASE WHEN excluded.sub_kind!='' THEN excluded.sub_kind ELSE clips.sub_kind END,
                 ocr_text=CASE WHEN clips.ocr_text='' THEN excluded.ocr_text ELSE clips.ocr_text END,
@@ -903,6 +1011,9 @@ impl Storage {
                     Path::new(&source_exe).file_name().and_then(|s| s.to_str())
                         .filter(|s| !s.is_empty()).unwrap_or("EcoPaste导入").to_string()
                 };
+                let top_pinned: i64 = row.get(14).map_err(|e|e.to_string())?;
+                let use_count: i64 = row.get(15).map_err(|e|e.to_string())?;
+                let group_id = group_map.get(&string(16)?).copied().unwrap_or(0);
                 let icon = string(13)?;
                 if modern && !icon.is_empty() {
                     let icon_path = root.join("resources/app-icons").join(Path::new(&icon).file_name().unwrap_or_default());
@@ -935,7 +1046,7 @@ impl Storage {
                     _ => { report.skipped += 1; continue; }
                 };
                 let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE hash=?1)", [&hash], |r| r.get::<_,bool>(0)).map_err(|e| e.to_string())?;
-                insert.execute(params![kind,sub,content,preview,ocr,note.trim(),hash,image_path,width,height,chars,source,source_exe,pinned,created,updated]).map_err(|e| e.to_string())?;
+                insert.execute(params![kind,sub,content,preview,ocr,note.trim(),hash,image_path,width,height,chars,source,source_exe,pinned,created,updated,top_pinned,use_count.max(0),group_id]).map_err(|e| e.to_string())?;
                 if exists { report.skipped += 1; } else { report.imported += 1; }
             }
         }
@@ -1109,8 +1220,56 @@ pub(crate) mod tests {
 
     pub(crate) fn fixture() -> Storage {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("storage-tests")
-            .join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            .join(format!("{}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(), NEXT.fetch_add(1, Ordering::Relaxed)));
         Storage::open_at(root).unwrap()
+    }
+
+    #[test]
+    fn top_pin_groups_and_use_count_sort() {
+        let store=fixture();
+        let a=store.upsert_text("alpha","test").unwrap();
+        let b=store.upsert_text("beta","test").unwrap();
+        let group=store.create_group(" 工作 😀 ").unwrap();
+        assert!(store.create_group("工作 😀").is_err());
+        assert!(store.create_group(" ").is_err());
+        assert!(store.create_group(&"字".repeat(25)).is_err());
+        store.rename_group(group,"新组").unwrap();
+        store.set_item_group(a,group).unwrap();
+        assert!(store.set_item_group(a,9999).is_err());
+        assert_eq!(store.list_groups().unwrap()[0].item_count,1);
+        store.record_item_use(b,false).unwrap(); store.record_item_use(b,false).unwrap();
+        assert_eq!(store.query_filtered("all","",0,"use_count","",80).unwrap().0[0].id,b);
+        assert!(store.toggle_top_pin(a).unwrap());
+        for sort in ["updated","created","use_count"] { assert_eq!(store.query_filtered("all","",0,sort,"",80).unwrap().0[0].id,a); }
+        let filtered=store.query_filtered("all","text",group,"updated","alp",80).unwrap();
+        assert_eq!(filtered.1,1); assert_eq!(filtered.0[0].group_name,"新组");
+        assert_eq!(store.get_by_id(b).unwrap().unwrap().use_count,2);
+        store.prune_history(1,0).unwrap();
+        assert!(store.get_by_id(a).unwrap().is_some());
+        store.soft_clear_unpinned().unwrap(); assert!(store.get_by_id(a).unwrap().is_some());
+        store.clear_unpinned().unwrap(); assert!(store.get_by_id(a).unwrap().is_some());
+        store.delete_group(group).unwrap(); assert_eq!(store.get_by_id(a).unwrap().unwrap().group_id,0);
+        let reopened=Storage::open_at(store.data_dir.clone()).unwrap();
+        assert!(reopened.get_by_id(a).unwrap().unwrap().top_pinned);
+    }
+
+    #[test]
+    fn ecopaste_import_groups_and_pinned_merge() {
+        let store=fixture(); let root=store.data_dir.join("eco"); fs::create_dir_all(root.join("db")).unwrap();
+        let src=Connection::open(root.join("db/clipboard.db")).unwrap();
+        src.execute_batch("CREATE TABLE clipboard_apps(id TEXT,name TEXT,icon_file TEXT);
+            CREATE TABLE clipboard_groups(id TEXT,name TEXT,sort_order INTEGER);
+            INSERT INTO clipboard_groups VALUES('g1','测试组',1);
+            CREATE TABLE clipboard_items(kind TEXT,sub_kind TEXT,content TEXT,search_text TEXT,summary TEXT,width INTEGER,height INTEGER,is_favorite INTEGER,note TEXT,created_at TEXT,updated_at TEXT,source_app_id TEXT,is_pinned INTEGER,use_count INTEGER,group_id TEXT);
+            INSERT INTO clipboard_items VALUES('text','','导入内容','','',0,0,0,'','2025-01-01','2025-01-01','',1,7,'g1');").unwrap();
+        store.import_ecopaste_at(&root,true).unwrap(); store.import_ecopaste_at(&root,true).unwrap();
+        let rows=store.query("all","","",80).unwrap().0; assert_eq!(rows.len(),1);
+        assert!(rows[0].top_pinned); assert_eq!(rows[0].use_count,7); assert_eq!(rows[0].group_name,"测试组");
+        assert_eq!(store.list_groups().unwrap().len(),1);
+        let own=store.create_group("本地组").unwrap();store.set_item_group(rows[0].id,own).unwrap();
+        store.record_item_use(rows[0].id,false).unwrap();store.import_ecopaste_at(&root,true).unwrap();
+        let item=store.get_by_id(rows[0].id).unwrap().unwrap();assert_eq!(item.group_id,own);assert_eq!(item.use_count,8);
+        assert_eq!(src.query_row("SELECT use_count FROM clipboard_items",[],|r|r.get::<_,i64>(0)).unwrap(),7);
     }
 
     #[test]
@@ -1241,7 +1400,8 @@ pub(crate) mod tests {
         conn.execute_batch("CREATE TABLE clips(id INTEGER PRIMARY KEY,kind TEXT,content TEXT,ocr_text TEXT,source_app TEXT,updated_at INTEGER,pinned INTEGER);
             INSERT INTO clips VALUES(1,'text','https://example.org','','test',0,0);
             CREATE INDEX idx_clips_page ON clips(updated_at); PRAGMA user_version=1;").unwrap();
-        initialize_search(&conn).unwrap(); initialize_search(&conn).unwrap();
+        initialize_search(&conn).unwrap();
+        migrate_v03_schema(&conn).unwrap(); initialize_search(&conn).unwrap();
         assert_eq!(conn.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),2);
         assert_eq!(conn.query_row("SELECT sub_kind FROM clips WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"url");
         assert!(conn.query_row("SELECT sql FROM sqlite_master WHERE name='idx_clips_page'",[],|r|r.get::<_,String>(0)).unwrap().contains("deleted_at"));
@@ -1300,7 +1460,9 @@ pub(crate) mod tests {
             DROP TABLE clips_fts; DROP INDEX idx_clips_page; DROP INDEX idx_clips_kind_page;
             DROP INDEX idx_clips_pinned_page; PRAGMA user_version = 0;").unwrap();
         initialize_search(&conn).unwrap();
+        migrate_v03_schema(&conn).unwrap();
         initialize_search(&conn).unwrap();
+        migrate_v03_schema(&conn).unwrap();
         drop(conn);
         assert_eq!(store.query("all", "", "entry", 160).unwrap().1, 85);
     }

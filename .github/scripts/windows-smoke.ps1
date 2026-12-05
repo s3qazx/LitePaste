@@ -22,6 +22,9 @@ function Read-Sample([string]$Stage) {
         Stage = $Stage
         WorkingSet_MB = [math]::Round($process.WorkingSet64 / 1MB, 2)
         PrivateBytes_MB = [math]::Round($process.PrivateMemorySize64 / 1MB, 2)
+        PrivateBytes = $process.PrivateMemorySize64
+        WorkingSetBytes = $process.WorkingSet64
+        PeakWorkingSetBytes = $process.PeakWorkingSet64
         Handles = $process.HandleCount
         GDI_Objects = [SmokeNative]::GetGuiResources($process.Handle, 0)
         USER_Objects = [SmokeNative]::GetGuiResources($process.Handle, 1)
@@ -63,6 +66,12 @@ try {
     if (-not $clean -or $process.ExitCode -ne 0) { throw '进程未在 1.5 秒内正常退出' }
     $warm = $samples[1]
     $last = $samples[$samples.Count - 1]
+    if ($last.PrivateBytes -ge 35MB) {
+        throw "静息 PrivateBytes 超限：$($last.PrivateBytes) bytes，要求 < 35MB"
+    }
+    if ($last.PeakWorkingSetBytes -ge 75MB) {
+        throw "峰值 WorkingSet 超限：$($last.PeakWorkingSetBytes) bytes，要求 < 75MB"
+    }
     if ($last.GDI_Objects -gt $warm.GDI_Objects + 2 -or $last.USER_Objects -gt $warm.USER_Objects + 2) {
         throw '预热后 GDI / USER 对象持续增加，请检查 runtime-metrics.json'
     }

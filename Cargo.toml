@@ -1,6 +1,6 @@
 [package]
 name = "litepaste"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 description = "极简轻量、零 WebView2 的 Rust + Slint 现代剪贴板管理工具"
 
@@ -34,6 +34,8 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Dwm",
     "Graphics_Imaging",

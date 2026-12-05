@@ -1,5 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 
+export struct GroupTabData { id: int, name: string, count: int }
+
 export struct ClipCardData {
     id: int,
     card_x: float,
@@ -25,6 +27,10 @@ export struct ClipCardData {
     meta: string,
     time_text: string,
     pinned: bool,
+    top_pinned: bool,
+    group_id: int,
+    group_name: string,
+    ext_action: string,
 }
 
 // Apple HIG 语义化双色板：石墨暗色 (Graphite Dark) 与 素纸浅色 (Crisp Paper Light)
@@ -413,6 +419,86 @@ export component AppWindow inherits Window {
     default-font-family: "Microsoft YaHei UI";
     icon: root.app-icon;
 
+    in property <[GroupTabData]> groups: [];
+    in-out property <int> active-group-id: 0;
+    in-out property <bool> group-bar-open: false;
+    in-out property <string> group-bar-mode: "";
+    in-out property <string> group-input-text: "";
+    in-out property <int> group-target-clip-id: -1;
+    in-out property <string> set-sort-mode: "updated";
+    in-out property <bool> capture-paused: false;
+    callback toggle-capture-paused();
+    callback select-group(int);
+    callback prepare-group-bar();
+    callback submit-group-bar();
+    callback delete-active-group();
+    callback assign-clip-group(int, int);
+    callback open-assign-group(int);
+    callback toggle-top-pin(int);
+    callback trigger-ext-action(int);
+    callback paste-plain-item(int);
+    callback change-sort-mode(string);
+
+    public function open-group-bar(mode: string) {
+        root.group-bar-mode = mode;
+        root.group-bar-open = true;
+        root.group-input-text = "";
+        root.prepare-group-bar();
+        root.activate-search();
+        if (mode == "assign") { root.focus-root(); } else { group-input.focus(); }
+    }
+
+    public function dispatch-key(key: int, ctrl: bool, shift: bool, alt: bool) -> bool {
+        if (key == 27) {
+            if (root.confirm-kind != "") { root.confirm-cancel(); }
+            else if (root.group-bar-open) { root.group-bar-open = false; root.focus-root(); root.restore-panel-focus-mode(); }
+            else if (root.preview-open || root.settings-open) { root.close-subview(); }
+            else { root.hide-requested(); }
+            return true;
+        }
+        if (root.confirm-kind != "" && key == 13) { root.confirm-proceed(); return true; }
+        if (ctrl && key == 80) { root.toggle-pin-window(); return true; }
+        if (ctrl && key == 75) { root.open-shortcuts(); return true; }
+        if ((ctrl && key == 188) || (alt && key == 88)) {
+            if (root.settings-open) { root.close-subview(); } else { root.open-settings(); }
+            return true;
+        }
+        if (root.group-bar-open || root.note-editing || root.settings-open) { return false; }
+        let editing = search-input.has-focus;
+        let id = root.preview-open ? root.preview-id : (root.items.length > root.selected-index ? root.items[root.selected-index].id : -1);
+        if (ctrl && key == 79) { if (id >= 0) { root.trigger-ext-action(id); } return true; }
+        if (ctrl && key == 68) { if (id >= 0) { root.toggle-pin(id); } return true; }
+        if (ctrl && key == 84) { if (id >= 0) { root.toggle-top-pin(id); } return true; }
+        if (ctrl && key == 77) { root.edit-note-selected(); return true; }
+        if (key == 32 && !editing) {
+            if (root.preview-open) { root.close-subview(); } else { root.preview-selected(); }
+            return true;
+        }
+        if (alt && key == 80) { root.preview-selected(); return true; }
+        if (root.preview-open) { return false; }
+        if (ctrl && key == 13) { if (id >= 0) { root.paste-plain-item(id); } return true; }
+        if (key == 13) { root.paste-selected(); return true; }
+        if (ctrl && key >= 48 && key <= 57) { root.paste-by-slot(key == 48 ? 9 : key - 49); return true; }
+        if (ctrl && key == 70) { root.focus-search(); search-input.select-all(); return true; }
+        if (ctrl && key == 78) { root.open-group-bar("create"); return true; }
+        if (ctrl && key == 81) { root.active-range = root.active-range == "all" ? "favorite" : "all"; root.filter-changed(root.active-range,root.active-category); return true; }
+        if (ctrl && key == 67 && (!editing || root.search-text == "")) { if (id >= 0) { root.copy-only-item(id); } return true; }
+        if (ctrl && key == 90 && !editing) { root.undo-delete(); return true; }
+        if ((key == 46 || (ctrl && key == 8)) && !editing) { root.delete-selected(); return true; }
+        if (key == 38 || key == 40) { root.move-selection(key == 38 ? -1 : 1); return true; }
+        if ((key == 37 || key == 39) && (!editing || root.search-text == "")) {
+            let idx = root.active-category == "text" ? 1 : root.active-category == "image" ? 2 : root.active-category == "files" ? 3 : 0;
+            let next = mod(idx + (key == 39 ? 1 : 3),4);
+            root.active-category = next == 1 ? "text" : next == 2 ? "image" : next == 3 ? "files" : "";
+            root.filter-changed(root.active-range,root.active-category); return true;
+        }
+        if (key == 9) {
+            root.cycle-group(shift ? -1 : 1); return true;
+        }
+        return false;
+    }
+    callback cycle-group(int);
+
     in property <image> app-icon;
     in-out property <string> confirm-kind: "";
     in-out property <int> confirm-target-id: -1;
@@ -514,6 +600,7 @@ export component AppWindow inherits Window {
 
     public function close-subview() {
         root.preview-open = false;
+        root.group-bar-open = false;
         root.note-editing = false;
         root.settings-open = false;
         root.restore-panel-focus-mode();
@@ -558,68 +645,11 @@ export component AppWindow inherits Window {
         key-handler := FocusScope {
             width: 100%;
             height: 100%;
-            key-pressed(event) => {
-                if (root.confirm-kind != "") {
-                    if (event.text == Key.Return) { root.confirm-proceed(); return accept; }
-                    if (event.text == Key.Escape) { root.confirm-cancel(); return accept; }
-                }
-                if (event.modifiers.control && (event.text == "z" || event.text == "Z") && !root.note-editing && !search-input.has-focus) { root.undo-delete(); return accept; }
-                if (event.modifiers.control && (event.text == "m" || event.text == "M")) { root.edit-note-selected(); return accept; }
-                if (event.text == Key.Delete && !root.preview-open && !root.settings-open && !search-input.has-focus) { root.delete-selected(); return accept; }
-
-                if (root.preview-open && !root.note-editing && event.text == " ") {
-                    root.close-subview();
-                    return accept;
-                }
-                if (event.modifiers.alt && (event.text == "p" || event.text == "P")) {
-                    root.preview-selected();
-                    return accept;
-                }
-                if (event.text == Key.Escape) {
-                    if (root.preview-open || root.settings-open) { root.close-subview(); }
-                    else { root.hide-requested(); }
-                    return accept;
-                }
-                if (event.modifiers.control && (event.text == "p" || event.text == "P")) {
-                    root.toggle-pin-window();
-                    return accept;
-                }
-                if (root.preview-open || root.settings-open) {
-                    return reject;
-                }
-                if (event.text == Key.DownArrow) {
-                    root.move-selection(1);
-                    return accept;
-                }
-                if (event.text == Key.UpArrow) {
-                    root.move-selection(-1);
-                    return accept;
-                }
-                if (event.text == Key.Return) {
-                    root.paste-selected();
-                    return accept;
-                }
-                if (event.modifiers.control) {
-                    if (event.text == "f" || event.text == "F") {
-                        root.activate-search();
-                        search-input.focus();
-                        search-input.select-all();
-                        return accept;
-                    }
-                    if (event.text == " ") {
-                        root.preview-selected();
-                        return accept;
-                    }
-                    if (event.text == "1") { root.paste-by-slot(0); return accept; }
-                    if (event.text == "2") { root.paste-by-slot(1); return accept; }
-                    if (event.text == "3") { root.paste-by-slot(2); return accept; }
-                    if (event.text == "4") { root.paste-by-slot(3); return accept; }
-                    if (event.text == "5") { root.paste-by-slot(4); return accept; }
-                    if (event.text == "6") { root.paste-by-slot(5); return accept; }
-                    if (event.text == "7") { root.paste-by-slot(6); return accept; }
-                    if (event.text == "8") { root.paste-by-slot(7); return accept; }
-                    if (event.text == "9") { root.paste-by-slot(8); return accept; }
-                }
+            capture-key-pressed(event) => {
+                let key = event.text == Key.Return ? 13 : event.text == Key.Escape ? 27 : event.text == Key.Delete ? 46 : event.text == Key.Backspace ? 8 : event.text == Key.Tab ? 9 : event.text == Key.LeftArrow ? 37 : event.text == Key.RightArrow ? 39 : event.text == Key.UpArrow ? 38 : event.text == Key.DownArrow ? 40 : event.text == " " ? 32 : event.text == "," ? 188 :
+                    (event.text == "c" || event.text == "C") ? 67 : (event.text == "d" || event.text == "D") ? 68 : (event.text == "f" || event.text == "F") ? 70 : (event.text == "k" || event.text == "K") ? 75 : (event.text == "m" || event.text == "M") ? 77 : (event.text == "n" || event.text == "N") ? 78 : (event.text == "o" || event.text == "O") ? 79 : (event.text == "p" || event.text == "P") ? 80 : (event.text == "q" || event.text == "Q") ? 81 : (event.text == "t" || event.text == "T") ? 84 : (event.text == "x" || event.text == "X") ? 88 : (event.text == "z" || event.text == "Z") ? 90 :
+                    event.text == "0" ? 48 : event.text == "1" ? 49 : event.text == "2" ? 50 : event.text == "3" ? 51 : event.text == "4" ? 52 : event.text == "5" ? 53 : event.text == "6" ? 54 : event.text == "7" ? 55 : event.text == "8" ? 56 : event.text == "9" ? 57 : 0;
+                if (root.dispatch-key(key,event.modifiers.control,event.modifiers.shift,event.modifiers.alt)) { return accept; }
                 return reject;
             }
 
@@ -728,7 +758,7 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                                 changed has-focus => { if (self.has-focus) { root.activate-search(); } }
                                 edited => { root.search-changed(self.text); }
-                                accepted => { if (root.confirm-kind != "") { root.confirm-proceed(); } else { root.paste-selected(); } }
+                                accepted => { root.dispatch-key(13,false,false,false); }
                             }
 
                             // 一键清空搜索词按钮
@@ -757,6 +787,12 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        pause-btn := IconBtn {
+                            a11y-label: root.capture-paused ? "恢复剪贴板监听" : "暂停剪贴板监听";
+                            active: root.capture-paused;
+                            clicked => { root.toggle-capture-paused(); }
+                            Text { text: root.capture-paused ? "Ⅱ" : "●"; color: root.capture-paused ? Palette.star : Palette.text-muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+                        }
                         // 窗口置顶图钉（28×28 桌面标准触控区）
                         pin-btn := IconBtn {
                             btn-size: 28px;
@@ -808,6 +844,31 @@ export component AppWindow inherits Window {
                 }
 
                 // 非模态破坏性确认横幅（HIG › Alerts & Writing：左取消、右明确动作动词红钮）
+                Rectangle {
+                    height: root.group-bar-open ? 36px : 0px;
+                    visible: root.group-bar-open;
+                    background: Palette.bg-surface;
+                    HorizontalLayout {
+                        padding-left: 10px; padding-right: 10px; spacing: 6px;
+                        Text { visible: root.group-bar-mode != "assign"; text: root.group-bar-mode == "assign" ? "" : root.group-bar-mode == "rename" ? "重命名" : "新建分组"; horizontal-stretch: 0; color: Palette.text-secondary; font-size: 13px; vertical-alignment: center; }
+                        group-input := TextInput {
+                            visible: root.group-bar-mode != "assign";
+                            text <=> root.group-input-text; color: Palette.text-primary; font-size: 13px;
+                            single-line: true; width: root.group-bar-mode == "assign" ? 0px : 140px; horizontal-stretch: root.group-bar-mode == "assign" ? 0 : 1; vertical-alignment: center;
+                            accepted => { root.submit-group-bar(); }
+                        }
+                        if root.group-bar-mode == "assign": ScrollView {
+                            horizontal-stretch: 1; height: 34px;
+                            HorizontalLayout {
+                                width: self.preferred-width; height: 28px; spacing: 4px;
+                                QuietAction { label: "移出分组"; clicked => { root.assign-clip-group(root.group-target-clip-id,0); } }
+                                for g in root.groups: QuietAction { label: g.name; clicked => { root.assign-clip-group(root.group-target-clip-id,g.id); } }
+                            }
+                        }
+                        if root.group-bar-mode != "assign": QuietAction { label: "保存"; clicked => { root.submit-group-bar(); } }
+                        QuietAction { label: "取消"; clicked => { root.group-bar-open = false; root.focus-root(); root.restore-panel-focus-mode(); } }
+                    }
+                }
                 if root.confirm-kind != "": Rectangle {
                     height: 36px;
                     background: Palette.danger-bg;
@@ -1008,15 +1069,28 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                Rectangle { horizontal-stretch: 1; }
+                                Rectangle { width: 1px; height: 14px; y: 8px; background: Palette.divider; }
+                                ScrollView {
+                                    height: 30px; horizontal-stretch: 1;
+                                    HorizontalLayout {
+                                        width: self.preferred-width; height: 26px; spacing: 2px;
+                                        if root.active-group-id != 0: QuietAction { label: "全部组"; clicked => { root.select-group(0); } }
+                                        for g in root.groups: QuietAction { label: g.name + " " + g.count; active: root.active-group-id == g.id; clicked => { root.select-group(g.id); } }
+                                    }
+                                }
+                                IconBtn { btn-size: 24px; a11y-label: "新建分组 (Ctrl+N)"; Text { text: "+"; color: Palette.text-secondary; horizontal-alignment: center; vertical-alignment: center; } clicked => { root.open-group-bar("create"); } }
+                                if root.active-group-id > 0: IconBtn { btn-size: 24px; a11y-label: "重命名分组"; Text { text: "改"; color: Palette.text-secondary; horizontal-alignment: center; vertical-alignment: center; } clicked => { root.open-group-bar("rename"); } }
+                                if root.active-group-id > 0: IconBtn { btn-size: 24px; a11y-label: "删除分组（保留记录）"; Text { text: "−"; color: Palette.danger; horizontal-alignment: center; vertical-alignment: center; } clicked => { root.delete-active-group(); } }
 
-                                if root.active-range != "all" || root.active-category != "": QuietAction {
+
+                                if root.active-range != "all" || root.active-category != "" || root.active-group-id != 0: QuietAction {
                                     y: 2px;
                                     label: "重置";
                                     a11y-label: "重置筛选条件";
                                     clicked => {
                                         root.active-range = "all";
                                         root.active-category = "";
+                                        root.select-group(0);
                                         root.filter-changed("all", "");
                                     }
                                 }
@@ -1077,7 +1151,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         Text {
-                                            text: (root.search-text != "" || root.active-range != "all" || root.active-category != "")
+                                            text: (root.search-text != "" || root.active-range != "all" || root.active-category != "" || root.active-group-id != 0)
                                                 ? "未找到匹配的剪贴板记录"
                                                 : "剪贴板工作台暂无记录";
                                             color: Palette.text-primary;
@@ -1087,7 +1161,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         Text {
-                                            text: (root.search-text != "" || root.active-range != "all" || root.active-category != "")
+                                            text: (root.search-text != "" || root.active-range != "all" || root.active-category != "" || root.active-group-id != 0)
                                                 ? "尝试更换搜索词，或清除当前筛选条件查看全部历史"
                                                 : "复制任意文本、颜色、截图或文件后将自动归档至此";
                                             color: Palette.text-muted;
@@ -1096,7 +1170,7 @@ export component AppWindow inherits Window {
                                             wrap: word-wrap;
                                         }
 
-                                        if root.search-text != "" || root.active-range != "all" || root.active-category != "": HorizontalLayout {
+                                        if root.search-text != "" || root.active-range != "all" || root.active-category != "" || root.active-group-id != 0: HorizontalLayout {
                                             alignment: center;
                                             QuietAction {
                                                 label: "清除筛选条件";
@@ -1105,6 +1179,7 @@ export component AppWindow inherits Window {
                                                     root.search-text = "";
                                                     root.active-range = "all";
                                                     root.active-category = "";
+                                        root.select-group(0);
                                                     root.search-changed("");
                                                     root.filter-changed("all", "");
                                                 }
@@ -1116,7 +1191,7 @@ export component AppWindow inherits Window {
                                 // 单张索引卡片
                                 for item[idx] in root.items: card := Rectangle {
                                     property <bool> row-hovered: card-ta.has-hover || paste-btn.hovered || preview-btn.hovered
-                                        || (item.has_ocr && ocr-btn.hovered) || copy-btn.hovered || star-btn.hovered || del-btn.hovered;
+                                        || (item.has_ocr && ocr-btn.hovered) || copy-btn.hovered || star-btn.hovered || del-btn.hovered || top-pin-btn.hovered || (item.ext_action != "" && ext-btn.hovered) || (root.groups.length > 0 && assign-btn.hovered);
                                     property <bool> reveal-content: item.note == "" || card.row-hovered;
                                     changed width => { root.card-geometry(idx, self.x / 1px, self.y / 1px, self.width / 1px, self.height / 1px); }
                                     changed y => { root.card-geometry(idx, self.x / 1px, self.y / 1px, self.width / 1px, self.height / 1px); }
@@ -1181,8 +1256,9 @@ export component AppWindow inherits Window {
                                                 vertical-alignment: center;
                                             }
 
+                                            if item.top_pinned: Text { text: "↑"; color: Palette.accent-text; font-size: TypeScale.sm; vertical-alignment: center; }
                                             Text {
-                                                text: item.meta;
+                                                text: item.meta + (item.group_name != "" ? " · " + item.group_name : "");
                                                 color: Palette.text-muted;
                                                 font-size: TypeScale.sm;
                                                 vertical-alignment: center;
@@ -1202,7 +1278,7 @@ export component AppWindow inherits Window {
                                                     spacing: 5px;
                                                     visible: idx != root.selected-index && !card.row-hovered;
 
-                                                    if idx < 9: Rectangle {
+                                                    if idx < 10: Rectangle {
                                                         y: 1px;
                                                         height: 18px;
                                                         border-radius: 4px;
@@ -1211,7 +1287,7 @@ export component AppWindow inherits Window {
                                                             padding-left: 5px;
                                                             padding-right: 5px;
                                                             Text {
-                                                                text: "Ctrl+" + (idx + 1);
+                                                                text: "Ctrl+" + (idx == 9 ? 0 : idx + 1);
                                                                 color: Palette.text-secondary;
                                                                 font-family: "Consolas";
                                                                 font-size: TypeScale.sm;
@@ -1238,6 +1314,25 @@ export component AppWindow inherits Window {
                                                     spacing: 0px;
 
                                                     // 直接粘贴（回车箭头）
+                                                    ext-btn := IconBtn {
+                                                        visible: item.ext_action != ""; width: item.ext_action != "" ? 20px : 0px;
+                                                        btn-size: 20px; a11y-label: item.ext_action == "save_image" ? "另存图片 (Ctrl+O)" : item.ext_action == "send_email" ? "发送邮件 (Ctrl+O)" : item.ext_action == "reveal_file" ? "定位文件 (Ctrl+O)" : "打开链接 (Ctrl+O)";
+                                                        Path { x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16; fill: transparent; stroke: Palette.accent-text; stroke-width: 1.4px;
+                                                            commands: item.ext_action == "save_image" ? "M 8 2 L 8 10 M 5 7 L 8 10 L 11 7 M 3 10 L 3 14 L 13 14 L 13 10" : item.ext_action == "send_email" ? "M 2 4 L 14 4 L 14 12 L 2 12 Z M 2 4 L 8 9 L 14 4" : item.ext_action == "reveal_file" ? "M 2 5 L 2 13 L 14 13 L 14 5 L 8 5 L 6 3 L 2 3 Z" : "M 9 2 L 14 2 L 14 7 M 14 2 L 7 9 M 6 3 L 2 3 L 2 14 L 13 14 L 13 10";
+                                                        }
+                                                        clicked => { root.trigger-ext-action(item.id); }
+                                                    }
+                                                    top-pin-btn := IconBtn {
+                                                        btn-size: 20px; active: item.top_pinned; a11y-label: "切换列表置顶 (Ctrl+T)";
+                                                        Path { x: 3px; y: 3px; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16; fill: transparent; stroke: item.top_pinned ? Palette.accent-text : Palette.text-secondary; stroke-width: 1.4px; commands: "M 4 2 L 12 2 M 8 5 L 8 14 M 4 9 L 8 5 L 12 9"; }
+                                                        clicked => { root.toggle-top-pin(item.id); }
+                                                    }
+                                                    assign-btn := IconBtn {
+                                                        visible: root.groups.length > 0; width: root.groups.length > 0 ? 20px : 0px;
+                                                        btn-size: 20px; a11y-label: "归入分组";
+                                                        Text { text: "≡"; color: Palette.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
+                                                        clicked => { root.open-assign-group(item.id); }
+                                                    }
                                                     paste-btn := IconBtn {
                                                         btn-size: 20px;
                                                         a11y-label: "粘贴此记录";
@@ -1598,7 +1693,7 @@ export component AppWindow inherits Window {
                                 spacing: 8px;
 
                                 Text {
-                                    text: root.status-hint != "" ? root.status-hint : ("共 " + root.total-count + " 条");
+                                    text: root.capture-paused ? "⏸ 已暂停剪贴板监听" : root.status-hint != "" ? root.status-hint : ("共 " + root.total-count + " 条");
                                     color: root.status-hint != "" ? Palette.accent-text : Palette.text-muted;
                                     font-size: TypeScale.sm;
                                     vertical-alignment: center;
@@ -1742,6 +1837,18 @@ export component AppWindow inherits Window {
                                     if root.settings-tab == "clipboard": VerticalLayout {
                                         spacing: 14px;
 
+                                        SettingGroup {
+                                            VerticalLayout { padding: 12px; spacing: 6px;
+                                                Text { text: "列表默认排序方式"; color: Palette.text-primary; font-size: 14px; }
+                                                Rectangle { height: 34px; border-radius: 8px; background: Palette.bg-track;
+                                                HorizontalLayout { padding: 3px; spacing: 3px;
+                                                    SegmentOption { label: "最近更新"; active: root.set-sort-mode == "updated"; clicked => { root.change-sort-mode("updated"); } }
+                                                    SegmentOption { label: "创建时间"; active: root.set-sort-mode == "created"; clicked => { root.change-sort-mode("created"); } }
+                                                    SegmentOption { label: "使用次数"; active: root.set-sort-mode == "use_count"; clicked => { root.change-sort-mode("use_count"); } }
+                                                }
+                                                }
+                                            }
+                                        }
                                         SettingGroup {
                                             VerticalLayout {
                                                 padding: 12px;
@@ -2124,20 +2231,30 @@ export component AppWindow inherits Window {
                                     // === Tab 4: 快捷键 ===
                                     if root.settings-tab == "shortcut": SettingGroup {
                                         for sc[sidx] in [
-                                            { k: "Win + V", d: "呼出或收起剪贴板主面板" },
-                                            { k: "Ctrl + 1~9", d: "快速粘贴当前列表前 9 条记录" },
-                                            { k: "↑ / ↓ / Enter", d: "上下移动选中条目并立即粘贴" },
-                                            { k: "Ctrl + F", d: "聚焦并全选搜索输入框" },
-                                            { k: "Alt + P / Ctrl+Space", d: "打开全文或原图详情；空格关闭" },
-                                            { k: "Ctrl + M", d: "为当前选中记录添加或修改备注" },
-                                            { k: "Delete / Ctrl + Z", d: "删除选中记录 / 按批次撤销删除" },
-                                            { k: "Ctrl + P", d: "钉住或取消钉住主窗口" },
-                                            { k: "Alt + X", d: "直接打开偏好设置" },
-                                            { k: "Esc", d: "关闭详情、退出设置或收起面板" }
+                                            { k: "Win + V", d: "呼出或收起面板" },
+                                            { k: "Enter / Ctrl+Enter", d: "粘贴 / 纯文本或路径粘贴" },
+                                            { k: "Ctrl + 1~9 / 0", d: "粘贴第 1~9 / 第 10 条" },
+                                            { k: "Space / Alt+P", d: "打开详情；详情空格返回" },
+                                            { k: "Ctrl + Space", d: "打开详情（兼容快捷键）" },
+                                            { k: "Ctrl + C", d: "仅复制当前记录" },
+                                            { k: "Ctrl + O", d: "打开链接、邮件、定位或另存图片" },
+                                            { k: "Ctrl + D / T", d: "收藏 / 列表置顶" },
+                                            { k: "Ctrl + M", d: "编辑备注" },
+                                            { k: "Delete / Ctrl+Backspace", d: "删除当前记录" },
+                                            { k: "Ctrl + Z", d: "撤销最近一批删除" },
+                                            { k: "Ctrl + Q", d: "全部 / 收藏范围" },
+                                            { k: "← / →", d: "切换文本、图片、文件类型" },
+                                            { k: "Tab / Shift+Tab", d: "向后 / 向前切换分组" },
+                                            { k: "Ctrl + N", d: "新建自定义分组" },
+                                            { k: "Ctrl + F", d: "搜索并全选" },
+                                            { k: "Ctrl + P", d: "钉住面板窗口" },
+                                            { k: "Ctrl + K", d: "打开快捷键速查" },
+                                            { k: "Ctrl + , / Alt+X", d: "打开或关闭设置" },
+                                            { k: "Esc", d: "关闭弹条、详情、设置或面板" }
                                         ]: Rectangle {
                                             height: 44px;
 
-                                            if sidx < 9: Rectangle {
+                                            if sidx < 19: Rectangle {
                                                 x: 14px;
                                                 y: parent.height - 1px;
                                                 width: parent.width - 14px;

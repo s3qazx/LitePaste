@@ -132,7 +132,7 @@ fn format_relative_time_at(ts_ms: i64, now: chrono::DateTime<Local>) -> String {
 
 /// 构造卡片元信息字符串
 fn format_item_meta(item: &ClipItem) -> String {
-    match item.kind.as_str() {
+    let detail = match item.kind.as_str() {
         "image" => {
             if item.source_app.is_empty() {
                 format!("{} × {}", item.width, item.height)
@@ -154,7 +154,8 @@ fn format_item_meta(item: &ClipItem) -> String {
                 format!("{} · {} 字符", item.source_app, item.char_count)
             }
         }
-    }
+    };
+    format!("{detail} · 已使用 {} 次",item.use_count)
 }
 
 /// 从全文或 OCR 文本中提取搜索词的精准上下文片段（Unicode 字符安全，不区分大小写）
@@ -217,6 +218,57 @@ fn check_files_missing(content: &str) -> bool {
         }
     }
     has_any
+}
+
+fn compute_ext_action(item: &ClipItem) -> &'static str {
+    let text = if item.content.is_empty() { &item.preview } else { &item.content };
+    match (item.kind.as_str(), item.sub_kind.as_str()) {
+        ("image", _) => "save_image",
+        ("files", _) | (_, "path") if clipboard::first_local_path(text).is_some() => "reveal_file",
+        (_, "url") if clipboard::external_url(text, false).is_ok() => "open_url",
+        (_, "email") if clipboard::external_url(text, true).is_ok() => "send_email",
+        _ => "",
+    }
+}
+
+fn bind_group_callbacks(app: &AppWindow, storage: &Storage, settings: &Arc<Mutex<AppSettings>>) {
+    let weak=app.as_weak();
+    app.on_prepare_group_bar(move || { if let Some(win)=weak.upgrade() { if win.get_group_bar_mode()=="rename" {
+        let groups=win.get_groups();
+        for i in 0..groups.row_count() { if let Some(g)=groups.row_data(i) { if g.id==win.get_active_group_id() { win.set_group_input_text(g.name); break; } } }
+    } } });
+    let st=storage.clone(); let weak=app.as_weak();
+    app.on_select_group(move |id| { if let Some(win)=weak.upgrade() { win.set_active_group_id(id); win.set_selected_index(0); refresh_ui_list(&win,&st); } });
+    let weak=app.as_weak();
+    app.on_cycle_group(move |direction| { if let Some(win)=weak.upgrade() {
+        let groups=win.get_groups(); let ids:Vec<i32>=std::iter::once(0).chain((0..groups.row_count()).filter_map(|i|groups.row_data(i).map(|g|g.id))).collect();
+        let current=ids.iter().position(|&id|id==win.get_active_group_id()).unwrap_or(0) as i32;
+        win.invoke_select_group(ids[(current+direction).rem_euclid(ids.len() as i32) as usize]);
+    } });
+    let st=storage.clone(); let weak=app.as_weak();
+    app.on_submit_group_bar(move || { if let Some(win)=weak.upgrade() {
+        let result=if win.get_group_bar_mode()=="rename" { st.rename_group(win.get_active_group_id() as i64,&win.get_group_input_text()).map(|()|win.get_active_group_id() as i64) } else { st.create_group(&win.get_group_input_text()) };
+        match result { Ok(id)=>{ win.set_group_bar_open(false); win.invoke_focus_root(); win.invoke_restore_panel_focus_mode(); win.invoke_select_group(id as i32); }, Err(e)=>win.set_status_hint(e.into()) }
+    } });
+    let st=storage.clone(); let weak=app.as_weak();
+    app.on_delete_active_group(move || { if let Some(win)=weak.upgrade() {
+        match st.delete_group(win.get_active_group_id() as i64) { Ok(())=>{ win.invoke_select_group(0); win.set_status_hint("✓ 已删除分组，记录已保留".into()); },Err(e)=>win.set_status_hint(e.into()) }
+    } });
+    let weak=app.as_weak();
+    app.on_open_assign_group(move |id| { if let Some(win)=weak.upgrade() { win.set_group_target_clip_id(id); win.invoke_open_group_bar("assign".into()); } });
+    let st=storage.clone(); let weak=app.as_weak();
+    app.on_assign_clip_group(move |id,group| { if let Some(win)=weak.upgrade() {
+        match st.set_item_group(id as i64,group as i64) { Ok(())=>{ win.set_group_bar_open(false); win.invoke_focus_root(); win.invoke_restore_panel_focus_mode(); refresh_ui_list(&win,&st); },Err(e)=>win.set_status_hint(e.into()) }
+    } });
+    let st=storage.clone(); let weak=app.as_weak();
+    app.on_toggle_top_pin(move |id| { if let Some(win)=weak.upgrade() { match st.toggle_top_pin(id as i64) { Ok(_)=>refresh_ui_list(&win,&st),Err(e)=>win.set_status_hint(e.into()) } } });
+    let st=storage.clone(); let cfg=settings.clone(); let weak=app.as_weak();
+    app.on_change_sort_mode(move |mode| { if let Some(win)=weak.upgrade() {
+        if let Ok(mut settings)=cfg.lock() { settings.sort_mode=mode.to_string(); if let Err(e)=st.save_settings(&settings) { win.set_status_hint(e.into()); return; } }
+        win.set_set_sort_mode(mode); refresh_ui_list(&win,&st);
+    } });
+    let weak=app.as_weak();
+    app.on_toggle_capture_paused(move || { let paused=!win_hooks::is_capture_paused(); win_hooks::set_capture_paused(paused); if let Some(win)=weak.upgrade() { win.set_capture_paused(paused); } });
 }
 
 /// 将存储层 ClipItem 映射为 Slint UI 卡片模型（带缩略图内存缓存、搜索词高亮、色块与失效检测）
@@ -308,6 +360,7 @@ fn to_card_data(item: &ClipItem, keyword: &str) -> ClipCardData {
         meta: SharedString::from(meta),
         time_text: SharedString::from(format_relative_time(item.updated_at)),
         pinned: item.pinned,
+        top_pinned:item.top_pinned, group_id:item.group_id as i32, group_name:item.group_name.clone().into(), ext_action:compute_ext_action(item).into(),
     }
 }
 
@@ -328,6 +381,7 @@ fn sync_settings_to_ui(win: &AppWindow, s: &AppSettings) {
     win.set_set_auto_paste(SharedString::from(s.auto_paste.as_str()));
     win.set_set_enable_ocr(s.enable_ocr);
     win.set_set_auto_sort(s.auto_sort_on_paste);
+    win.set_set_sort_mode(s.sort_mode.clone().into());
     win.set_set_max_history(s.max_history);
     win.set_set_retention_days(s.retention_days);
 }
@@ -337,13 +391,15 @@ fn refresh_ui_list(app: &AppWindow, storage: &Storage) {
     let range = app.get_active_range().to_string();
     let category = app.get_active_category().to_string();
     let keyword = app.get_search_text().to_string();
-    let query_key = serde_json::to_string(&[&range, &category, &keyword]).unwrap();
+    let group=app.get_active_group_id();
+    let sort=app.get_set_sort_mode();
+    let query_key = serde_json::to_string(&(&range, &category, &keyword,group,sort.as_str())).unwrap();
     if app.get_list_query_key().as_str() != query_key {
         app.set_list_query_key(query_key.into());
         app.set_loaded_limit(80);
     }
     let (rows, filtered_count) = storage
-        .query(&range, &category, &keyword, app.get_loaded_limit().max(80) as usize)
+        .query_filtered(&range, &category, group as i64, &sort, &keyword, app.get_loaded_limit().max(80) as usize)
         .unwrap_or_default();
     let cards: Vec<ClipCardData> = rows
         .iter()
@@ -355,6 +411,7 @@ fn refresh_ui_list(app: &AppWindow, storage: &Storage) {
     app.set_items(ModelRc::from(model));
     app.set_total_count(filtered_count as i32);
     app.set_can_undo_delete(storage.can_undo_delete());
+    if let Ok(groups)=storage.list_groups() { app.set_groups(Rc::new(VecModel::from(groups.into_iter().map(|g| GroupTabData { id:g.id as i32,name:g.name.into(),count:g.item_count as i32 }).collect::<Vec<_>>())).into()); }
 
     let sel = app.get_selected_index();
     if len == 0 {
@@ -400,6 +457,8 @@ fn hide_and_trim(
 ) {
     persist_window_geometry(storage, settings);
     win.set_preview_open(false);
+    win.set_group_bar_open(false);
+    win.set_note_editing(false);
     win.set_settings_open(false);
     win.set_preview_image(Image::default());
     is_visible.store(false, Ordering::SeqCst);
@@ -472,10 +531,11 @@ fn show_popup_window(
         win.set_search_text(SharedString::from(""));
     }
     if cfg.show_all_on_show
-        && (win.get_active_range() != "all" || !win.get_active_category().is_empty())
+        && (win.get_active_range() != "all" || !win.get_active_category().is_empty() || win.get_active_group_id()!=0)
     {
         win.set_active_range(SharedString::from("all"));
         win.set_active_category(SharedString::from(""));
+        win.set_active_group_id(0);
     }
     refresh_ui_list(win, storage);
     if cfg.back_top_on_show {
@@ -553,9 +613,9 @@ fn bind_delete_callbacks(app: &AppWindow, storage: &Storage, settings: &Arc<Mute
     let weak = app.as_weak(); let st = storage.clone(); let cfg = settings.clone();
     app.on_delete_item(move |id| {
         if let (Some(win), Ok(Some(item))) = (weak.upgrade(), st.get_by_id(id as i64)) {
-            if item.pinned || !item.note.trim().is_empty() || cfg.lock().map(|s| s.confirm_delete).unwrap_or(true) {
+            if item.pinned || item.top_pinned || !item.note.trim().is_empty() || cfg.lock().map(|s| s.confirm_delete).unwrap_or(true) {
                 win.set_confirm_kind("delete-one".into()); win.set_confirm_target_id(id);
-                win.set_confirm_message(if item.pinned { "该记录已收藏，确认删除？" } else if !item.note.is_empty() { "该记录含备注，确认删除？" } else { "确认删除这条记录？" }.into());
+                win.set_confirm_message(if item.pinned || item.top_pinned { "该记录已收藏或置顶，确认删除？" } else if !item.note.is_empty() { "该记录含备注，确认删除？" } else { "确认删除这条记录？" }.into());
             } else { execute_soft_delete_one(&win,&st,id as i64); }
         }
     });
@@ -1054,6 +1114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = st.save_settings(&s);
                 if let Some(win) = weak.upgrade() {
                     win.set_set_auto_sort(s.auto_sort_on_paste);
+    win.set_set_sort_mode(s.sort_mode.clone().into());
                 }
             }
         });
@@ -1091,6 +1152,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    bind_group_callbacks(&app,&storage,&settings);
+    {
+        let st=storage.clone(); let cfg=settings.clone(); let weak=app_weak.clone(); let vis=is_visible.clone(); let pinned=pin_window.clone();
+        app.on_paste_plain_item(move |id| {
+            if let Ok(Some(item))=st.get_by_id(id as i64) {
+                let text=if item.kind=="image" { if item.ocr_text.trim().is_empty() { &item.image_path } else { &item.ocr_text } } else { &item.content };
+                match clipboard::write_text_to_clipboard(text) {
+                    Ok(())=>{
+                        let _=st.record_item_use(id as i64,cfg.lock().map(|s|s.auto_sort_on_paste).unwrap_or(false));
+                        if let Some(win)=weak.upgrade() { refresh_ui_list(&win,&st); }
+                        paste_to_external(weak.clone(),st.clone(),cfg.clone(),vis.clone(),pinned.clone());
+                    },Err(e)=>if let Some(win)=weak.upgrade() { win.set_status_hint(e.into()); }
+                }
+            }
+        });
+    }
+    {
+        let st=storage.clone(); let weak=app_weak.clone(); let cfg=settings.clone(); let vis=is_visible.clone(); let last_show=last_show_ms.clone();
+        app.on_trigger_ext_action(move |id| {
+            let Ok(Some(item))=st.get_by_id(id as i64) else { return; };
+            let Some(win)=weak.upgrade() else { return; };
+            let result=match compute_ext_action(&item) {
+                "open_url"=>clipboard::open_url_or_mailto(&item.content,false).map(|()|Some("✓ 已打开链接".to_string())),
+                "send_email"=>clipboard::open_url_or_mailto(&item.content,true).map(|()|Some("✓ 已打开邮件程序".to_string())),
+                "reveal_file"=>clipboard::reveal_in_explorer(&item.content).map(|()|Some("✓ 已定位文件".to_string())),
+                "save_image"=>{
+                    if let Some(src)=Storage::resolve_image_source_path(&item) {
+                        // 对话框不受置顶面板遮挡；返回后恢复可见状态。
+                        vis.store(false,Ordering::Relaxed); win_hooks::set_panel_visible(false); let _=win.hide();
+                        let result=clipboard::save_image_as(&src,id as i64).map(|p|p.map(|p|format!("✓ 图片已另存为 {}",p.display())));
+                        last_show.store(Local::now().timestamp_millis(),Ordering::Relaxed);
+                        let _=win.show(); vis.store(true,Ordering::Relaxed); win_hooks::set_panel_visible(true);
+                        win_hooks::style_and_focus_ui_window(cfg.lock().map(|s|s.show_taskbar_icon).unwrap_or(false),true);
+                        result
+                    } else { Err("图片文件不存在".into()) }
+                },_=>Err("此记录没有可用外延动作".into())
+            };
+            match result { Ok(Some(message))|Err(message)=>win.set_status_hint(message.into()),Ok(None)=>{} }
+        });
+    }
+
     // 9. 回填剪贴板辅助闭包（支持“仅复制”和“回填 + 自动粘贴”）
     let write_item_to_clip = |item: &ClipItem| -> bool {
         match item.kind.as_str() {
@@ -1120,9 +1222,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             if write_item_to_clip(&item) {
                 let auto_sort = cfg.lock().map(|s| s.auto_sort_on_paste).unwrap_or(false);
-                if auto_sort {
-                    let _ = st.touch_item(id);
-                }
+                let _ = st.record_item_use(id,auto_sort);
+                if let Some(win)=weak.upgrade() { refresh_ui_list(&win,&st); }
                 let copy_only = cfg.lock().map(|s| s.auto_paste == "off").unwrap_or(false);
                 if copy_only {
                     if let Some(win) = weak.upgrade() { copied_feedback(&win, id as i32); }
@@ -1169,7 +1270,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.on_copy_only_item(move |id| {
             if let Ok(Some(item)) = st.get_by_id(id as i64) {
                 if write_item_to_clip(&item) {
-                    if cfg.lock().map(|s| s.auto_sort_on_paste).unwrap_or(false) { let _ = st.touch_item(id as i64); }
+                    let _ = st.record_item_use(id as i64,cfg.lock().map(|s| s.auto_sort_on_paste).unwrap_or(false));
+                    if let Some(win)=weak.upgrade() { refresh_ui_list(&win,&st); }
                     if let Some(win) = weak.upgrade() {
                         win.set_copied_item_id(id);
                         win.set_status_hint(SharedString::from("✓ 已复制到剪贴板"));
@@ -1202,7 +1304,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !item.ocr_text.trim().is_empty()
                     && clipboard::write_text_to_clipboard(&item.ocr_text).is_ok()
                 {
-                    if cfg.lock().map(|s| s.auto_sort_on_paste).unwrap_or(false) { let _ = st.touch_item(id as i64); }
+                    let _ = st.record_item_use(id as i64,cfg.lock().map(|s| s.auto_sort_on_paste).unwrap_or(false));
+                    if let Some(win)=weak.upgrade() { refresh_ui_list(&win,&st); }
                     if cfg.lock().map(|s| s.auto_paste == "off").unwrap_or(false) {
                         if let Some(win) = weak.upgrade() { copied_feedback(&win, id); }
                     } else {
@@ -1356,26 +1459,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let weak_ui = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(win) = weak_ui.upgrade() {
-                        match key {
-                            0x26 => win.invoke_move_selection(-1),
-                            0x28 => win.invoke_move_selection(1),
-                            0x0D => { if !win.get_confirm_kind().is_empty() { win.invoke_confirm_proceed(); } else { win.invoke_paste_selected(); } },
-                            0x2E => win.invoke_delete_selected(),
-                            0x5A => win.invoke_undo_delete(),
-                            0x4D => win.invoke_edit_note_selected(),
-                            0x1B => {
-                                if !win.get_confirm_kind().is_empty() { win.invoke_confirm_cancel(); }
-                                else if win.get_preview_open() || win.get_settings_open() { win.invoke_close_subview(); }
-                                else { win.invoke_hide_requested(); }
-                            }
-                            0x46 => win.invoke_focus_search(),
-                            0x50 => win.invoke_toggle_pin_window(),
-                            0x20 | 0x100 => win.invoke_preview_selected(),
-                            0x31..=0x39 => win.invoke_paste_by_slot((key - 0x31) as i32),
-                            _ => {}
-                        }
+                        win.invoke_dispatch_key((key & 255) as i32,key & 256 != 0,key & 512 != 0,key & 1024 != 0);
                     }
                 });
+            }
+            WinEvent::CapturePausedChanged(paused) => {
+                let weak_ui=weak.clone();
+                let _=slint::invoke_from_event_loop(move || { if let Some(win)=weak_ui.upgrade() { win.set_capture_paused(paused); } });
             }
             WinEvent::AutostartChanged(enabled) => {
                 let weak_ui = weak.clone();
@@ -1399,6 +1489,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
             WinEvent::ClipboardChanged => {
+                if win_hooks::is_capture_paused() { let _=clipboard::take_ignore_next_update(); return; }
                 if let Some(snap) = clipboard::read_clipboard_snapshot() {
                     let (enable_ocr, max_h, days) = cfg
                         .lock()
@@ -1511,6 +1602,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let last_show_ui = last_show.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(win) = weak_ui.upgrade() {
+                        if win.get_settings_open() && vis_ui.load(Ordering::Relaxed) { win.invoke_close_subview(); return; }
                         show_popup_window(
                             &win,
                             &st_ui,
@@ -1646,6 +1738,19 @@ mod ui_tests {
     use super::*;
 
     #[test]
+    fn external_action_url_whitelist() {
+        let store=storage::tests::fixture();
+        for (text,expected) in [("https://example.com","open_url"),("www.example.com","open_url"),("user@domain.com","send_email")] {
+            let id=store.upsert_text(text,"test").unwrap(); let item=store.get_by_id(id).unwrap().unwrap();assert_eq!(compute_ext_action(&item),expected);
+        }
+        let id=store.upsert_text("plain","test").unwrap();let mut item=store.get_by_id(id).unwrap().unwrap();item.sub_kind="url".into();
+        for bad in ["javascript:alert(1)","file:///C:/run.exe","cmd:test","https://example.com\ncmd:test"] { item.content=bad.into();assert_eq!(compute_ext_action(&item),"");assert!(clipboard::external_url(bad,false).is_err()); }
+        let path=store.data_dir().join("file.txt");std::fs::write(&path,"test").unwrap();item.kind="files".into();item.content=path.to_string_lossy().into_owned();assert_eq!(compute_ext_action(&item),"reveal_file");
+        item.kind="image".into();assert_eq!(compute_ext_action(&item),"save_image");
+        assert!(clipboard::external_url("user@domain.com?subject=bad",true).is_err());
+    }
+
+    #[test]
     fn long_color_preview_uses_bounded_list_preview() {
         let store = storage::tests::fixture();
         let color = format!("hsla(210.12345,{}100.00000%, 50.00000%, 0.75000)", " ".repeat(30));
@@ -1669,8 +1774,9 @@ mod ui_tests {
         app.set_app_icon(build_slint_app_icon());
         app.set_items(Rc::new(VecModel::from((0..12).map(|id| ClipCardData {
             id, kind: "text".into(), preview: if id == 2 { "第一行代码\n第二行代码\n第三行不应完整显示".into() } else { format!("测试记录 {}：100% user_id ＡＢＣ 😀", id + 1).into() },
-            meta: "文本".into(), time_text: "2分钟前".into(), ..Default::default()
+            meta: "文本".into(), time_text: "2分钟前".into(), top_pinned:id==0, group_name:if id==0 { "工作资料".into() } else { "".into() }, ext_action:if id==0 { "open_url".into() } else { "".into() }, ..Default::default()
         }).collect::<Vec<_>>())).into());
+        app.set_groups(Rc::new(VecModel::from(vec![GroupTabData {id:1,name:"工作资料".into(),count:12},GroupTabData {id:2,name:"账号与常用链接".into(),count:9},GroupTabData {id:3,name:"稍后处理".into(),count:3}])).into());
         app.set_total_count(160);
         app.set_set_auto_paste("single".into());
         let actions = Rc::new(RefCell::new(Vec::new()));
@@ -1708,11 +1814,53 @@ mod ui_tests {
                 app.window().dispatch_event(WindowEvent::PointerReleased { position,button: PointerEventButton::Left });
             }
             assert_eq!(*actions.borrow(), [("copy", 1), ("star", 1), ("preview", 1), ("delete", 1)]);
+            let top_actions=actions.clone(); app.on_toggle_top_pin(move |id| top_actions.borrow_mut().push(("top",id)));
+            let position=point(row.card_x+row.card_width-132.0,y);
+            app.window().dispatch_event(WindowEvent::PointerMoved { position });
+            let _=app.window().take_snapshot().unwrap();
+            app.window().dispatch_event(WindowEvent::PointerPressed {position,button:PointerEventButton::Left});
+            app.window().dispatch_event(WindowEvent::PointerReleased {position,button:PointerEventButton::Left});
+            assert_eq!(actions.borrow().last(),Some(&("top",1)));
+            let slots=actions.clone(); app.on_paste_by_slot(move |slot|slots.borrow_mut().push(("slot",slot)));
+            app.invoke_focus_root();
+            assert!(app.invoke_dispatch_key(48,true,false,false));
+            assert_eq!(actions.borrow().last(),Some(&("slot",9)));
+            let key = |text: SharedString, pressed: bool| app.window().dispatch_event(if pressed { WindowEvent::KeyPressed { text } } else { WindowEvent::KeyReleased { text } });
+            key(slint::platform::Key::Control.into(),true); key("0".into(),true);key("0".into(),false);key(slint::platform::Key::Control.into(),false);
+            assert_eq!(actions.borrow().iter().filter(|a|**a==("slot",9)).count(),2);
+            let plain_actions=actions.clone();app.on_paste_plain_item(move |id|plain_actions.borrow_mut().push(("plain",id)));
+            app.invoke_focus_search();app.set_search_text("needle".into());let _=app.window().take_snapshot().unwrap();
+            key(slint::platform::Key::Control.into(),true);key(slint::platform::Key::Return.into(),true);key(slint::platform::Key::Return.into(),false);key(slint::platform::Key::Control.into(),false);
+            assert_eq!(actions.borrow().last(),Some(&("plain",0)));
+            let count=actions.borrow().len();
+            key(slint::platform::Key::Control.into(),true);key("c".into(),true);key("c".into(),false);key(slint::platform::Key::Control.into(),false);
+            assert_eq!(actions.borrow().len(),count);
+            key(" ".into(),true);key(" ".into(),false);assert!(app.get_search_text().contains(' '));
+            assert!(!app.invoke_dispatch_key(37,false,false,false));
+            app.set_search_text("".into());app.invoke_focus_root();let _=app.window().take_snapshot().unwrap();
+
+
             let store = storage::tests::fixture();
             let plain = store.upsert_text("ordinary", "test").unwrap();
             let protected = store.upsert_text("sensitive body", "test").unwrap();
             store.update_note(protected,"账号备注").unwrap();
             bind_delete_callbacks(&app,&store,&Arc::new(Mutex::new(AppSettings::default())));
+            bind_group_callbacks(&app,&store,&Arc::new(Mutex::new(AppSettings::default())));
+            app.invoke_open_group_bar("create".into()); app.set_group_input_text("回归分组".into());
+            let shot=app.window().take_snapshot().unwrap();image::save_buffer("target/v03-create-group.png",shot.as_bytes(),shot.width(),shot.height(),image::ColorType::Rgba8).unwrap();
+            key(slint::platform::Key::Return.into(),true);key(slint::platform::Key::Return.into(),false);
+            let group=app.get_active_group_id(); assert!(group>0);
+            app.invoke_open_assign_group(plain as i32);
+            let shot=app.window().take_snapshot().unwrap();image::save_buffer("target/v03-assign-group.png",shot.as_bytes(),shot.width(),shot.height(),image::ColorType::Rgba8).unwrap();
+            app.invoke_assign_clip_group(plain as i32,group);
+            assert_eq!(app.get_total_count(),1);
+            app.invoke_open_group_bar("rename".into()); assert_eq!(app.get_group_input_text(),"回归分组");
+            app.set_group_input_text("改名后".into());app.invoke_submit_group_bar();assert_eq!(store.list_groups().unwrap()[0].name,"改名后");
+            assert!(app.invoke_dispatch_key(9,false,false,false));assert_eq!(app.get_active_group_id(),0);
+            assert!(app.invoke_dispatch_key(9,false,true,false));assert_eq!(app.get_active_group_id(),group);
+            app.invoke_toggle_top_pin(plain as i32); assert!(store.get_by_id(plain).unwrap().unwrap().top_pinned);
+            app.invoke_toggle_top_pin(plain as i32);
+            app.invoke_delete_active_group();assert_eq!(store.get_by_id(plain).unwrap().unwrap().group_id,0);
             refresh_ui_list(&app,&store);
             app.invoke_delete_item(protected as i32);
             assert_eq!(app.get_confirm_kind(),"delete-one");
@@ -1782,6 +1930,7 @@ mod ui_tests {
         let app = weak.upgrade().unwrap();
         if index == 20 {
             app.set_settings_open(false);
+            app.set_groups(Rc::new(VecModel::<GroupTabData>::default()).into());
             app.invoke_apply_theme(true);
             app.window().set_size(slint::LogicalSize::new(440.0, 660.0));
             slint::Timer::single_shot(Duration::from_millis(200), done);

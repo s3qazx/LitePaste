@@ -543,9 +543,102 @@ pub fn extract_exe_icon_rgba(exe_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
+struct ShellApartment(bool);
+impl ShellApartment {
+    fn enter() -> Self { Self(unsafe { windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_APARTMENTTHREADED) }.is_ok()) }
+}
+impl Drop for ShellApartment {
+    fn drop(&mut self) { if self.0 { unsafe { windows::Win32::System::Com::CoUninitialize(); } } }
+}
+
+/// 只把允许的网络协议交给系统处理，不能打开任意文件或命令。
+pub fn external_url(text: &str, email: bool) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(|c| c.is_control() || c.is_whitespace()) { return Err("链接含空白或控制字符".into()); }
+    if email {
+        if !text.contains('@') || text.contains([':', '?', '#', '&']) { return Err("邮箱格式不正确".into()); }
+        return Ok(format!("mailto:{text}"));
+    }
+    let url = if text.to_ascii_lowercase().starts_with("www.") { format!("https://{text}") } else { text.into() };
+    if !["http://", "https://", "ftp://"].iter().any(|prefix|url.to_ascii_lowercase().starts_with(prefix) && url.len()>prefix.len()) { return Err("仅允许 HTTP、HTTPS 或 FTP 链接".into()); }
+    Ok(url)
+}
+
+pub fn open_url_or_mailto(text: &str, email: bool) -> Result<(), String> {
+    let url=external_url(text,email)?;
+    let _apartment=ShellApartment::enter();
+    let wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+    let result=unsafe { windows::Win32::UI::Shell::ShellExecuteW(None,w!("open"),windows::core::PCWSTR(wide.as_ptr()),None,None,windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+    if result.0 as isize <= 32 { return Err("无法打开系统关联程序".into()); }
+    Ok(())
+}
+
+pub fn first_local_path(text: &str) -> Option<&Path> {
+    text.lines().map(str::trim).filter(|s| !s.starts_with(r"\\") && !s.starts_with("//")).map(Path::new).find(|p| p.is_absolute() && p.exists())
+}
+
+pub fn reveal_in_explorer(text: &str) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{ILCreateFromPathW,ILFree,SHOpenFolderAndSelectItems};
+    use std::os::windows::ffi::OsStrExt;
+    let path=first_local_path(text).ok_or("未找到可定位的本地文件")?;
+    let _apartment=ShellApartment::enter();
+    let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let pidl=ILCreateFromPathW(windows::core::PCWSTR(wide.as_ptr()));
+        if !pidl.is_null() {
+            let result=SHOpenFolderAndSelectItems(pidl,None,0);
+            ILFree(Some(pidl));
+            if result.is_ok() { return Ok(()); }
+        }
+    }
+    std::process::Command::new("explorer.exe").arg(format!("/select,{}",path.display())).spawn().map_err(|e|e.to_string())?;
+    Ok(())
+}
+
+pub fn save_image_as(src: &Path, id: i64) -> Result<Option<std::path::PathBuf>, String> {
+    use windows::Win32::UI::Controls::Dialogs::{GetSaveFileNameW,CommDlgExtendedError,OPENFILENAMEW,OFN_OVERWRITEPROMPT,OFN_PATHMUSTEXIST,OFN_NOCHANGEDIR};
+    use std::os::windows::ffi::OsStringExt;
+    let _apartment=ShellApartment::enter();
+    let mut name=[0u16;32768];
+    for (slot,c) in name.iter_mut().zip(format!("LitePaste_{id}.png").encode_utf16()) { *slot=c; }
+    let mut dialog=OPENFILENAMEW { lStructSize:std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFile:PWSTR(name.as_mut_ptr()),nMaxFile:name.len() as u32,
+        lpstrFilter:w!("PNG 图片 (*.png)\0*.png\0所有文件 (*.*)\0*.*\0\0"),lpstrDefExt:w!("png"),
+        Flags:OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR,..Default::default() };
+    if !unsafe { GetSaveFileNameW(&mut dialog) }.as_bool() {
+        let code=unsafe { CommDlgExtendedError() }.0;
+        return if code==0 { Ok(None) } else { Err(format!("保存对话框失败：{code}")) };
+    }
+    let end=name.iter().position(|&v|v==0).unwrap_or(name.len());
+    let dest=std::path::PathBuf::from(std::ffi::OsString::from_wide(&name[..end]));
+    copy_image_as_png(src,&dest)?;
+    Ok(Some(dest))
+}
+
+fn copy_image_as_png(src: &Path, dest: &Path) -> Result<(), String> {
+    let source=std::fs::canonicalize(src).map_err(|e|e.to_string())?;
+    if std::fs::canonicalize(dest).is_ok_and(|p|p==source) { return Err("不能覆盖原始图片，请选择其他位置".into()); }
+    // 导入图片可能是 JPEG/WebP；PNG 扩展名必须对应真正的 PNG 数据。
+    if image::ImageReader::open(src).map_err(|e|e.to_string())?.with_guessed_format().map_err(|e|e.to_string())?.format()==Some(image::ImageFormat::Png) {
+        std::fs::copy(src,dest).map_err(|e|e.to_string())?;
+    } else { image::open(src).map_err(|e|e.to_string())?.save_with_format(dest,image::ImageFormat::Png).map_err(|e|e.to_string())?; }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_export_preserves_png_and_converts_jpeg() {
+        let dir=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/image-export-tests").join(std::process::id().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let png=dir.join("source.png");let jpeg=dir.join("source.jpg");let dest=dir.join("export.png");
+        let pixels=image::RgbImage::from_pixel(1,1,image::Rgb([40,80,120]));pixels.save(&png).unwrap();pixels.save(&jpeg).unwrap();
+        copy_image_as_png(&png,&dest).unwrap();assert_eq!(std::fs::read(&png).unwrap(),std::fs::read(&dest).unwrap());
+        assert!(copy_image_as_png(&png,&png).is_err());
+        copy_image_as_png(&jpeg,&dest).unwrap();assert_eq!(image::guess_format(&std::fs::read(dest).unwrap()).unwrap(),image::ImageFormat::Png);
+    }
+
     fn dib(height: i32, pixels: &[u8]) -> Vec<u8> {
         let mut b = vec![0; 40];
         let header = BITMAPINFOHEADER { biSize: 40, biWidth: 1, biHeight: height, biPlanes: 1, biBitCount: 32, ..Default::default() };

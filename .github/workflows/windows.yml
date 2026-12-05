@@ -108,6 +108,7 @@ jobs:
             target/followup-hover-preview.png
             target/alignment-*-preview.png
             target/hig-*.png
+            target/v03-*.png
           if-no-files-found: warn
           retention-days: 14
       - name: Upload portable build
