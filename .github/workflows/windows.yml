@@ -110,6 +110,7 @@ jobs:
             target/hig-*.png
             target/v03-*.png
             target/v04-*.png
+            target/v05-*.png
           if-no-files-found: warn
           retention-days: 14
       - name: Upload portable build

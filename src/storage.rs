@@ -6,8 +6,8 @@ use rusqlite::functions::FunctionFlags;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 pub use crate::content::detect_text_sub_kind;
 
 /// EcoPaste 导入结果统计
@@ -38,6 +38,11 @@ pub struct AppSettings {
     pub enable_ocr: bool,
     pub auto_sort_on_paste: bool,
     pub sort_mode: String,
+    pub wake_hotkey: String,
+    pub settings_hotkey: String,
+    pub copy_sound: bool,
+    pub run_as_admin: bool,
+    pub auto_check_update: bool,
     pub secret_policy: String,
     pub excluded_apps: String,
     pub auto_favorite_on_note: bool,
@@ -65,6 +70,11 @@ impl Default for AppSettings {
             enable_ocr: true,
             auto_sort_on_paste: false,
             sort_mode: "updated".into(),
+            wake_hotkey: "Win+V".into(),
+            settings_hotkey: "Alt+X".into(),
+            copy_sound: false,
+            run_as_admin: false,
+            auto_check_update: false,
             secret_policy: "mask".into(),
             excluded_apps: String::new(),
             auto_favorite_on_note: false,
@@ -105,10 +115,10 @@ pub struct ClipItem {
 /// 本地 SQLite + 图片磁盘缓存存储层
 #[derive(Clone)]
 pub struct Storage {
-    conn: Arc<Mutex<Connection>>,
-    data_dir: PathBuf,
-    images_dir: PathBuf,
-    app_icons_dir: PathBuf,
+    pub(crate) conn: Arc<Mutex<Connection>>,
+    pub(crate) root: Arc<RwLock<PathBuf>>,
+    pub(crate) file_gate: Arc<Mutex<()>>,
+    pub(crate) generation: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -120,7 +130,7 @@ fn group_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-fn migrate_v03_schema(conn: &Connection) -> Result<(), String> {
+pub(crate) fn migrate_v03_schema(conn: &Connection) -> Result<(), String> {
     let columns = conn.prepare("PRAGMA table_info(clips)").map_err(|e| e.to_string())?
         .query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
@@ -137,7 +147,7 @@ fn migrate_v03_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_clips_group ON clips(group_id);").map_err(|e| e.to_string())
 }
 
-fn migrate_v04_schema(conn: &Connection) -> Result<(), String> {
+pub(crate) fn migrate_v04_schema(conn: &Connection) -> Result<(), String> {
     let columns = conn.prepare("PRAGMA table_info(clips)").map_err(|e|e.to_string())?
         .query_map([], |r|r.get::<_,String>(1)).map_err(|e|e.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
@@ -158,10 +168,10 @@ impl Storage {
         let proj_dirs = ProjectDirs::from("dev", "LitePaste", "LitePaste")
             .ok_or_else(|| "无法定位本地应用数据目录".to_string())?;
         let data_dir = proj_dirs.data_local_dir().to_path_buf();
-        Self::open_at(data_dir)
+        Self::open_at(Self::resolve_data_root(&data_dir))
     }
 
-    fn open_at(data_dir: PathBuf) -> Result<Self, String> {
+    pub(crate) fn open_at(data_dir: PathBuf) -> Result<Self, String> {
         let app_icons_dir = data_dir.join("app_icons");
         fs::create_dir_all(&app_icons_dir).map_err(|e| e.to_string())?;
         let images_dir = data_dir.join("images");
@@ -210,7 +220,7 @@ impl Storage {
         migrate_v03_schema(&conn)?;
         migrate_v04_schema(&conn)?;
 
-        let storage = Self { conn: Arc::new(Mutex::new(conn)), data_dir, images_dir, app_icons_dir };
+        let storage = Self { conn: Arc::new(Mutex::new(conn)), root:Arc::new(RwLock::new(data_dir)), file_gate:Arc::new(Mutex::new(())), generation:Arc::new(AtomicU64::new(0)) };
         storage.purge_expired_deleted(300_000, 200)?;
         Ok(storage)
     }
@@ -231,9 +241,20 @@ impl Storage {
     }
 
     /// 返回本地数据根目录路径
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+    pub fn data_dir(&self) -> PathBuf { self.root.read().unwrap().clone() }
+    pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
+    pub(crate) fn resolve_data_root(bootstrap: &Path) -> PathBuf {
+        if let Ok(path)=fs::read_to_string(bootstrap.join("data_root.txt")) {
+            let path=PathBuf::from(path.trim());
+            if path.is_absolute() && path.is_dir() {
+                let probe=path.join(format!(".litepaste-access-{}",std::process::id()));
+                if let Ok(file)=fs::OpenOptions::new().write(true).create_new(true).open(&probe) { drop(file);let _=fs::remove_file(probe);return path; }
+            }
+        }
+        bootstrap.to_path_buf()
     }
+    pub(crate) fn bootstrap_dir() -> Result<PathBuf,String> { ProjectDirs::from("dev","LitePaste","LitePaste").map(|p|p.data_local_dir().to_path_buf()).ok_or_else(||"无法定位引导目录".into()) }
+
 
     /// 读取持久化的应用设置
     pub fn load_settings(&self) -> AppSettings {
@@ -263,6 +284,11 @@ impl Storage {
                     "auto_paste" => s.auto_paste = v,
                     "enable_ocr" => s.enable_ocr = v == "1",
                     "sort_mode" => s.sort_mode = v,
+                    "wake_hotkey" => s.wake_hotkey = v,
+                    "settings_hotkey" => s.settings_hotkey = v,
+                    "copy_sound" => s.copy_sound = v == "1",
+                    "run_as_admin" => s.run_as_admin = v == "1",
+                    "auto_check_update" => s.auto_check_update = v == "1",
                     "secret_policy" => s.secret_policy = v,
                     "excluded_apps" => s.excluded_apps = v,
                     "auto_favorite_on_note" => s.auto_favorite_on_note = v == "1",
@@ -296,6 +322,11 @@ impl Storage {
             ("auto_paste", s.auto_paste.clone()),
             ("enable_ocr", if s.enable_ocr { "1" } else { "0" }.to_string()),
             ("sort_mode", s.sort_mode.clone()),
+            ("wake_hotkey", s.wake_hotkey.clone()),
+            ("settings_hotkey", s.settings_hotkey.clone()),
+            ("copy_sound", if s.copy_sound { "1" } else { "0" }.into()),
+            ("run_as_admin", if s.run_as_admin { "1" } else { "0" }.into()),
+            ("auto_check_update", if s.auto_check_update { "1" } else { "0" }.into()),
             ("secret_policy", s.secret_policy.clone()),
             ("excluded_apps", s.excluded_apps.clone()),
             ("auto_favorite_on_note", if s.auto_favorite_on_note { "1" } else { "0" }.into()),
@@ -562,6 +593,7 @@ impl Storage {
         source_app: &str,
         source_exe: &str,
     ) -> Result<(i64, PathBuf, bool), String> {
+        let _files=self.file_gate.lock().map_err(|e|e.to_string())?;
         let now = Local::now().timestamp_millis();
         let hash = Self::sha256_hex(raw_png.unwrap_or(rgba));
 
@@ -590,8 +622,8 @@ impl Storage {
             ImageBuffer::from_raw(width, height, rgba.to_vec())
                 .ok_or_else(|| "构造 RGBA 图像缓冲区失败".to_string())?;
 
-        let image_path = self.images_dir.join(format!("{hash}.png"));
-        let thumb_path = self.images_dir.join(format!("{hash}_thumb.png"));
+        let image_path = self.data_dir().join("images").join(format!("{hash}.png"));
+        let thumb_path = self.data_dir().join("images").join(format!("{hash}_thumb.png"));
 
         if let Some(png) = raw_png {
             fs::write(&image_path, png).map_err(|e| format!("保存原图失败: {e}"))?;
@@ -641,8 +673,11 @@ impl Storage {
     }
 
     /// 后台 OCR 完成后回写识别文本，支持“以文搜图”
-    pub fn update_ocr_text(&self, id: i64, ocr_text: &str) -> Result<(), String> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn update_ocr_text(&self, id:i64, text:&str)->Result<(),String> {self.update_ocr_current(id,text,self.generation())}
+    pub fn update_ocr_current(&self, id: i64, ocr_text: &str, generation:u64) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if self.generation()!=generation {return Err("旧数据目录的 OCR 任务已取消".into());}
         conn.execute(
             "UPDATE clips SET ocr_text = ?1 WHERE id = ?2",
             params![ocr_text.trim(), id],
@@ -819,11 +854,12 @@ impl Storage {
 
     /// 仅删除位于 LitePaste 自身缓存目录下的文件，防止误删从 EcoPaste 引用过来的原图
     fn remove_managed_file(&self, path_str: &str) {
+        let Ok(_files)=self.file_gate.lock() else {return;};
         if path_str.is_empty() {
             return;
         }
         let p = Path::new(path_str);
-        if p.starts_with(&self.images_dir) {
+        if p.starts_with(self.data_dir().join("images")) {
             let _ = fs::remove_file(p);
         }
     }
@@ -859,6 +895,8 @@ impl Storage {
 
     /// 按需为缺少缩略图的图片记录（含 EcoPaste 旧图及单张图片文件记录）懒生成缩略图并缓存路径
     pub fn ensure_thumb_for_item(&self, item: &ClipItem) -> Option<PathBuf> {
+        let _files=self.file_gate.lock().ok()?;
+        if self.get_by_id(item.id).ok()??.content != item.content { return None; }
         if !item.thumb_path.is_empty() {
             let p = PathBuf::from(&item.thumb_path);
             if p.exists() {
@@ -869,7 +907,7 @@ impl Storage {
         let dyn_img = image::open(&src).ok()?;
         let src_str = src.to_string_lossy().to_string();
         let hash = Self::sha256_hex(src_str.as_bytes());
-        let thumb_path = self.images_dir.join(format!("th_{hash}_thumb.png"));
+        let thumb_path = self.data_dir().join("images").join(format!("th_{hash}_thumb.png"));
         let thumb = if dyn_img.width() > 360 || dyn_img.height() > 200 {
             dyn_img.resize(360, 200, FilterType::Triangle)
         } else {
@@ -967,11 +1005,12 @@ impl Storage {
     }
 
     pub fn ensure_app_icon(&self, source_exe: &str) -> Option<PathBuf> {
+        let _files=self.file_gate.lock().ok()?;
         if source_exe.is_empty() || source_exe.starts_with(r"\\") || source_exe.starts_with("//") { return None; }
         let path = Path::new(source_exe);
         if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) && path.is_file() { return Some(path.to_path_buf()); }
         let hash = Self::sha256_hex(source_exe.to_lowercase().as_bytes());
-        let target = self.app_icons_dir.join(format!("app_{}.png", &hash[..24]));
+        let target = self.data_dir().join("app_icons").join(format!("app_{}.png", &hash[..24]));
         if !target.is_file() {
             let (w,h,pixels) = crate::clipboard::extract_exe_icon_rgba(path)?;
             image::save_buffer(&target, &pixels, w, h, image::ColorType::Rgba8).ok()?;
@@ -1216,7 +1255,7 @@ fn ensure_column(conn: &Connection, column: &str, declaration: &str) -> rusqlite
     Ok(())
 }
 
-fn initialize_search(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn initialize_search(conn: &Connection) -> rusqlite::Result<()> {
     for column in ["sub_kind", "note", "source_exe"] { ensure_column(conn, column, "TEXT NOT NULL DEFAULT ''")?; }
     ensure_column(conn, "deleted_at", "INTEGER NOT NULL DEFAULT 0")?;
     conn.create_scalar_function("contains_icase", 2,
@@ -1342,13 +1381,13 @@ pub(crate) mod tests {
         store.soft_clear_unpinned().unwrap(); assert!(store.get_by_id(a).unwrap().is_some());
         store.clear_unpinned().unwrap(); assert!(store.get_by_id(a).unwrap().is_some());
         store.delete_group(group).unwrap(); assert_eq!(store.get_by_id(a).unwrap().unwrap().group_id,0);
-        let reopened=Storage::open_at(store.data_dir.clone()).unwrap();
+        let reopened=Storage::open_at(store.data_dir()).unwrap();
         assert!(reopened.get_by_id(a).unwrap().unwrap().top_pinned);
     }
 
     #[test]
     fn ecopaste_import_groups_and_pinned_merge() {
-        let store=fixture(); let root=store.data_dir.join("eco"); fs::create_dir_all(root.join("db")).unwrap();
+        let store=fixture(); let root=store.data_dir().join("eco"); fs::create_dir_all(root.join("db")).unwrap();
         let src=Connection::open(root.join("db/clipboard.db")).unwrap();
         src.execute_batch("CREATE TABLE clipboard_apps(id TEXT,name TEXT,icon_file TEXT);
             CREATE TABLE clipboard_groups(id TEXT,name TEXT,sort_order INTEGER);
@@ -1370,8 +1409,8 @@ pub(crate) mod tests {
     #[test]
     fn ecopaste_modern_clipboard_db_and_favorite_merge() {
         let store = fixture();
-        let package = store.data_dir.join("package");
-        let custom = store.data_dir.join("EcoPasteData/prod");
+        let package = store.data_dir().join("package");
+        let custom = store.data_dir().join("EcoPasteData/prod");
         fs::create_dir_all(package.join("prod")).unwrap();
         fs::create_dir_all(custom.join("db")).unwrap();
         fs::create_dir_all(custom.join("resources/clipboard-images/origin/ab")).unwrap();
@@ -1419,7 +1458,7 @@ pub(crate) mod tests {
     #[test]
     fn legacy_ecopaste_duplicate_preserves_favorite_and_note() {
         let store = fixture();
-        let root = store.data_dir.join("legacy");
+        let root = store.data_dir().join("legacy");
         fs::create_dir_all(&root).unwrap();
         let src = Connection::open(root.join("EcoPaste.db")).unwrap();
         src.execute_batch("CREATE TABLE history(type TEXT,value TEXT,search TEXT,width INTEGER,height INTEGER,favorite INTEGER,createTime TEXT,note TEXT,subtype TEXT);
@@ -1617,8 +1656,8 @@ pub(crate) mod tests {
     #[test]
     fn ecopaste_nested_and_legacy_data_directories() {
         let store = fixture();
-        let config_dir = store.data_dir.join("eco-config");
-        let custom_dir = store.data_dir.join("自定义😀");
+        let config_dir = store.data_dir().join("eco-config");
+        let custom_dir = store.data_dir().join("自定义😀");
         fs::create_dir_all(&config_dir).unwrap();
         fs::create_dir_all(&custom_dir).unwrap();
         fs::write(custom_dir.join("EcoPaste.db"), []).unwrap();

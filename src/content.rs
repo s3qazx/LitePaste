@@ -107,7 +107,7 @@ pub fn format_html_readable(raw: &[u8]) -> String {
             if let Some(end)=tail.find('>') {
                 let tag=tail[1..end].trim().to_ascii_lowercase();
                 let name=tag.split_whitespace().next().unwrap_or("").trim_end_matches('/');
-                if ["script","style","head"].contains(&name) { hidden=name.into(); }
+                if !tag.ends_with('/') && ["script","style","head"].contains(&name) { hidden=name.into(); }
                 else if !hidden.is_empty() { if name.strip_prefix('/')==Some(hidden.as_str()) { hidden.clear(); } }
                 else if ["/p","/div","/tr","/h1","/h2","/h3","/h4","/h5","/h6","br","/li"].contains(&name) { out.push('\n'); }
                 else if name=="li" { out.push_str("• "); }
@@ -119,8 +119,8 @@ pub fn format_html_readable(raw: &[u8]) -> String {
         if hidden.is_empty() {
             if c=='&' {
                 if let Some(end)=tail.as_bytes().iter().take(13).position(|&b|b==b';') {
-                    let entity=&tail[1..end];
-                    let decoded=match entity { "nbsp"=>Some(' '),"lt"=>Some('<'),"gt"=>Some('>'),"amp"=>Some('&'),"quot"=>Some('"'),"apos"=>Some('\''),_=>entity.strip_prefix("#x").or_else(||entity.strip_prefix("#X")).and_then(|n|u32::from_str_radix(n,16).ok()).or_else(||entity.strip_prefix('#').and_then(|n|n.parse().ok())).and_then(char::from_u32) };
+                    let entity=tail[1..end].to_ascii_lowercase();
+                    let decoded=match entity.as_str() { "nbsp"=>Some(' '),"lt"=>Some('<'),"gt"=>Some('>'),"amp"=>Some('&'),"quot"=>Some('"'),"apos"=>Some('\''),_=>entity.strip_prefix("#x").or_else(||entity.strip_prefix("#X")).and_then(|n|u32::from_str_radix(n,16).ok()).or_else(||entity.strip_prefix('#').and_then(|n|n.parse().ok())).and_then(char::from_u32) };
                     if let Some(c)=decoded { out.push(c); i+=end+1; continue; }
                 }
             }
@@ -138,4 +138,12 @@ pub fn format_html_readable(raw: &[u8]) -> String {
         result.push_str(line);
     }
     result.trim().to_string()
+}
+
+#[cfg(test)]
+mod html_tests {
+    #[test]
+    fn self_closing_blocks_and_uppercase_entities() {
+        assert_eq!(super::format_html_readable(br#"<script src="x"/><head/><p>A&NBSP;&AMP;B</p>"#),"A &B");
+    }
 }

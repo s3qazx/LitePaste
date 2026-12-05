@@ -546,6 +546,30 @@ export component AppWindow inherits Window {
     in-out property <bool> set-auto-sort: false;
     in-out property <int> set-max-history: 0;
     in-out property <int> set-retention-days: 0;
+    in-out property <string> set-wake-hotkey: "Win+V";
+    in-out property <string> set-settings-hotkey: "Alt+X";
+    in-out property <string> recording-hotkey: "";
+    in-out property <bool> set-copy-sound: false;
+    in-out property <bool> set-run-admin: false;
+    in-out property <bool> set-auto-update: false;
+    in property <bool> is-admin: false;
+    in property <string> version-label: "";
+    in property <string> update-message: "";
+    in property <string> update-url: "";
+    in-out property <string> backup-password: "";
+    in-out property <bool> backup-overwrite-confirm: false;
+    in property <bool> backup-busy: false;
+    callback backup-action(string);
+    callback change-runtime-options(bool,bool,bool);
+    callback preview-copy-sound();
+    callback restart-admin();
+    callback check-update();
+    callback open-update();
+    callback begin-hotkey-recording(string);
+    callback record-hotkey(string);
+    callback capture-hotkey(string,bool,bool,bool,bool);
+    callback reset-hotkeys();
+    callback disable-settings-hotkey();
     in property <string> data-dir-path: "";
     in property <[ClipCardData]> items: [];
     in property <int> total-count: 0;
@@ -610,6 +634,7 @@ export component AppWindow inherits Window {
     callback preview-selected();
 
     public function close-subview() {
+        root.begin-hotkey-recording("");
         root.preview-open = false;
         root.group-bar-open = false;
         root.note-editing = false;
@@ -657,6 +682,11 @@ export component AppWindow inherits Window {
             width: 100%;
             height: 100%;
             capture-key-pressed(event) => {
+                if (root.recording-hotkey != "") {
+                    if (event.text == Key.Escape) { root.begin-hotkey-recording(""); }
+                    else { root.capture-hotkey(event.text,event.modifiers.control,event.modifiers.alt,event.modifiers.shift,event.modifiers.meta); }
+                    return accept;
+                }
                 let key = event.text == Key.Return ? 13 : event.text == Key.Escape ? 27 : event.text == Key.Delete ? 46 : event.text == Key.Backspace ? 8 : event.text == Key.Tab ? 9 : event.text == Key.LeftArrow ? 37 : event.text == Key.RightArrow ? 39 : event.text == Key.UpArrow ? 38 : event.text == Key.DownArrow ? 40 : event.text == " " ? 32 : event.text == "," ? 188 :
                     (event.text == "c" || event.text == "C") ? 67 : (event.text == "d" || event.text == "D") ? 68 : (event.text == "f" || event.text == "F") ? 70 : (event.text == "k" || event.text == "K") ? 75 : (event.text == "m" || event.text == "M") ? 77 : (event.text == "n" || event.text == "N") ? 78 : (event.text == "o" || event.text == "O") ? 79 : (event.text == "p" || event.text == "P") ? 80 : (event.text == "q" || event.text == "Q") ? 81 : (event.text == "t" || event.text == "T") ? 84 : (event.text == "x" || event.text == "X") ? 88 : (event.text == "z" || event.text == "Z") ? 90 :
                     event.text == "0" ? 48 : event.text == "1" ? 49 : event.text == "2" ? 50 : event.text == "3" ? 51 : event.text == "4" ? 52 : event.text == "5" ? 53 : event.text == "6" ? 54 : event.text == "7" ? 55 : event.text == "8" ? 56 : event.text == "9" ? 57 : 0;
@@ -869,8 +899,9 @@ export component AppWindow inherits Window {
                             accepted => { root.submit-group-bar(); }
                         }
                         if root.group-bar-mode == "app": ScrollView {
-                            height: 30px;
+                            horizontal-stretch: 1; height: 34px;
                             HorizontalLayout {
+                                width: self.preferred-width; height: 28px;
                                 spacing: 4px;
                                 QuietAction { label: "全部应用"; clicked => { root.select-source-app(""); } }
                                 for source in root.source-apps: QuietAction { label: source.name + " " + source.count; clicked => { root.select-source-app(source.name); } }
@@ -879,6 +910,7 @@ export component AppWindow inherits Window {
                         if root.group-bar-mode == "assign": ScrollView {
                             horizontal-stretch: 1; height: 34px;
                             HorizontalLayout {
+                                        padding-right: 4px;
                                 width: self.preferred-width; height: 28px; spacing: 4px;
                                 QuietAction { label: "移出分组"; clicked => { root.assign-clip-group(root.group-target-clip-id,0); } }
                                 for g in root.groups: QuietAction { label: g.name; clicked => { root.assign-clip-group(root.group-target-clip-id,g.id); } }
@@ -1099,7 +1131,7 @@ export component AppWindow inherits Window {
                                 }
                                 IconBtn { btn-size: 24px; a11y-label: "新建分组 (Ctrl+N)"; Text { text: "+"; color: Palette.text-secondary; horizontal-alignment: center; vertical-alignment: center; } clicked => { root.open-group-bar("create"); } }
                                 app-flt-btn := IconBtn { btn-size: 24px; a11y-label: "筛选来源应用"; active: root.active-source-app != "";
-                                    Path { x: 5px; y: 5px; width: 14px; height: 14px; commands: "M1 1 H13 V13 H1 Z M1 5 H13 M4 3 H5"; fill: transparent; stroke: root.active-source-app != "" ? Palette.accent-text : Palette.text-secondary; stroke-width: 1.3px; }
+                                    Path { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16; commands: "M 2 3 H 14 V 13 H 2 Z M 2 6 H 14 M 4.5 4.5 H 5.5"; fill: transparent; stroke: root.active-source-app != "" ? Palette.accent-text : Palette.text-secondary; stroke-width: 1.3px; }
                                     clicked => { if (root.group-bar-open && root.group-bar-mode == "app") { root.group-bar-open = false; } else { root.open-group-bar("app"); } }
                                 }
                                 if root.active-group-id > 0: IconBtn { btn-size: 24px; a11y-label: "重命名分组"; Text { text: "改"; color: Palette.text-secondary; horizontal-alignment: center; vertical-alignment: center; } clicked => { root.open-group-bar("rename"); } }
@@ -1830,25 +1862,25 @@ export component AppWindow inherits Window {
                                             label: "剪贴板";
                                             active: root.settings-tab == "clipboard";
                                             horizontal-stretch: 1;
-                                            clicked => { root.settings-tab = "clipboard"; }
+                                            clicked => { root.begin-hotkey-recording(""); root.settings-tab = "clipboard"; }
                                         }
                                         SegmentOption {
                                             label: "历史数据";
                                             active: root.settings-tab == "history";
                                             horizontal-stretch: 1;
-                                            clicked => { root.settings-tab = "history"; }
+                                            clicked => { root.begin-hotkey-recording(""); root.settings-tab = "history"; }
                                         }
                                         SegmentOption {
                                             label: "通用";
                                             active: root.settings-tab == "general";
                                             horizontal-stretch: 1;
-                                            clicked => { root.settings-tab = "general"; }
+                                            clicked => { root.begin-hotkey-recording(""); root.settings-tab = "general"; }
                                         }
                                         SegmentOption {
                                             label: "快捷键";
                                             active: root.settings-tab == "shortcut";
                                             horizontal-stretch: 1;
-                                            clicked => { root.settings-tab = "shortcut"; }
+                                            clicked => { root.begin-hotkey-recording(""); root.settings-tab = "shortcut"; }
                                         }
                                     }
                                 }
@@ -2031,10 +2063,32 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
+                                    if root.settings-tab == "clipboard": SettingGroup {
+                                        SettingSwitch { title: "复制新内容时播放轻快提示音"; checked: root.set-copy-sound;
+                                            toggled => { root.set-copy-sound = !root.set-copy-sound; root.change-runtime-options(root.set-copy-sound,root.set-run-admin,root.set-auto-update); } }
+                                        QuietAction { label: "试听提示音"; clicked => { root.preview-copy-sound(); } }
+                                    }
                                     // === Tab 2: 历史与数据 ===
                                     if root.settings-tab == "history": VerticalLayout {
                                         spacing: 14px;
 
+                                        SettingGroup {
+                                            VerticalLayout { padding: 12px; spacing: 8px;
+                                                Text { text: "备份、恢复与存储目录"; color: Palette.text-primary; font-size: TypeScale.body; }
+                                                Text { text: "密码留空导出 ZIP；密码不保存"; color: Palette.text-muted; font-size: TypeScale.sm; }
+                                                Rectangle { height: 30px; background: Palette.bg-track; border-radius: 6px;
+                                                    TextInput { x:8px; width:parent.width - 16px; height:parent.height; single-line:true; input-type:password; color:Palette.text-primary; vertical-alignment:center; text <=> root.backup-password; }
+                                                }
+                                                if !root.backup-busy: HorizontalLayout { spacing: 4px;
+                                                    QuietAction { label: "导出备份"; clicked => { root.backup-action("export"); } }
+                                                    QuietAction { label: "合并导入"; clicked => { root.backup-action("merge"); } }
+                                                    QuietAction { label: "更改目录"; clicked => { root.backup-action("relocate"); } }
+                                                }
+                                                if !root.backup-busy: QuietAction { danger: true; label: root.backup-overwrite-confirm ? "再次点击：确认覆盖当前数据" : "覆盖恢复…";
+                                                    clicked => { if (root.backup-overwrite-confirm) { root.backup-overwrite-confirm = false; root.backup-action("overwrite"); } else { root.backup-overwrite-confirm = true; } } }
+                                                if root.backup-busy: Text { text: "正在处理备份数据…"; color: Palette.text-muted; font-size: TypeScale.sm; }
+                                            }
+                                        }
                                         SettingGroup {
                                             VerticalLayout {
                                                 padding: 12px; spacing: 8px;
@@ -2204,6 +2258,14 @@ export component AppWindow inherits Window {
                                         spacing: 14px;
 
                                         SettingGroup {
+                                            VerticalLayout { padding:12px; spacing:6px;
+                                                Text { text: root.is-admin ? "当前权限：管理员" : "当前权限：普通用户"; color:Palette.text-primary; font-size:TypeScale.body; }
+                                                QuietAction { label:"以管理员身份重启"; clicked => { root.restart-admin(); } }
+                                                SettingSwitch { title:"启动时请求管理员权限"; checked:root.set-run-admin;
+                                                    toggled => { root.set-run-admin = !root.set-run-admin; root.change-runtime-options(root.set-copy-sound,root.set-run-admin,root.set-auto-update); } }
+                                            }
+                                        }
+                                        SettingGroup {
                                             VerticalLayout {
                                                 padding: 12px;
                                                 spacing: 6px;
@@ -2287,10 +2349,31 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
+                                    if root.settings-tab == "general": SettingGroup {
+                                        VerticalLayout { padding:12px; spacing:6px;
+                                            Text { text: "LitePaste " + root.version-label; color:Palette.text-primary; font-size:TypeScale.body; }
+                                            SettingSwitch { title:"启动时自动检查新版本"; desc:"默认关闭；开启后仅请求 GitHub Release"; checked:root.set-auto-update;
+                                                toggled => { root.set-auto-update = !root.set-auto-update; root.change-runtime-options(root.set-copy-sound,root.set-run-admin,root.set-auto-update); } }
+                                            HorizontalLayout { QuietAction { label:"检查更新"; clicked => {root.check-update();} }
+                                                if root.update-url != "": QuietAction {label:"前往下载"; clicked => {root.open-update();} }
+                                            }
+                                            Text { text:root.update-message; color:Palette.text-muted; font-size:TypeScale.sm; wrap:word-wrap; }
+                                        }
+                                    }
+                                    if root.settings-tab == "shortcut": SettingGroup {
+                                        VerticalLayout { padding:12px; spacing:8px;
+                                            Text {text:"全局热键设置"; color:Palette.text-primary; font-size:TypeScale.body;}
+                                            HorizontalLayout { Text {text:"呼出/收起面板"; color:Palette.text-secondary; font-size:TypeScale.sm; vertical-alignment:center;}
+                                                QuietAction {label:root.recording-hotkey == "wake" ? "请按快捷键… Esc 取消" : root.set-wake-hotkey; clicked => {root.begin-hotkey-recording("wake");} } }
+                                            HorizontalLayout { Text {text:"打开偏好设置"; color:Palette.text-secondary; font-size:TypeScale.sm; vertical-alignment:center;}
+                                                QuietAction {label:root.recording-hotkey == "settings" ? "请按快捷键… Esc 取消" : root.set-settings-hotkey == "" ? "已禁用" : root.set-settings-hotkey; clicked => {root.begin-hotkey-recording("settings");} } }
+                                            HorizontalLayout {QuietAction {label:"恢复默认"; clicked => {root.reset-hotkeys();} } QuietAction {label:"禁用设置热键"; clicked => {root.disable-settings-hotkey();} } }
+                                        }
+                                    }
                                     // === Tab 4: 快捷键 ===
                                     if root.settings-tab == "shortcut": SettingGroup {
                                         for sc[sidx] in [
-                                            { k: "Win + V", d: "呼出或收起面板" },
+                                            { k: root.set-wake-hotkey, d: "呼出或收起面板" },
                                             { k: "Enter / Ctrl+Enter", d: "粘贴 / 纯文本或路径粘贴" },
                                             { k: "Ctrl + 1~9 / 0", d: "粘贴第 1~9 / 第 10 条" },
                                             { k: "Space / Alt+P", d: "打开详情；详情空格返回" },

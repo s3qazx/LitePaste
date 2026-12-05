@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backup;
+mod sound;
+mod updater;
 mod secrets;
 mod drag_out;
 mod clipboard;
@@ -54,13 +57,15 @@ fn start_thumbnail_worker(storage: Storage, weak: slint::Weak<AppWindow>, visibl
     THUMB_WORKER.set(tx).expect("缩略图线程只能启动一次");
     std::thread::Builder::new().name("litepaste-thumb".into()).spawn(move || {
         while let Ok(item) = rx.recv() {
-            let current = if item.kind == "text" { Some(item.clone()) } else { storage.get_by_id(item.id).ok().flatten() };
+            let generation = storage.generation();
+            let current = storage.get_by_id(item.id).ok().flatten();
             let path = current.as_ref().and_then(|current| storage.ensure_thumb_for_item(current));
             let icon = current.as_ref().and_then(|current| storage.ensure_app_icon(&current.source_exe));
             let weak = weak.clone();
             let visible = visible.clone();
+            let storage_ui = storage.clone();
             let _ = slint::invoke_from_event_loop(move || {
-                if visible.load(Ordering::Relaxed) {
+                if visible.load(Ordering::Relaxed) && storage_ui.generation() == generation {
                     if let Some(app) = weak.upgrade() {
                         let icon = icon.and_then(|path| Image::load_from_path(&path).ok());
                         if !item.source_exe.is_empty() {
@@ -392,6 +397,9 @@ fn sync_settings_to_ui(win: &AppWindow, s: &AppSettings) {
     win.set_set_show_all(s.show_all_on_show);
     win.set_set_auto_paste(SharedString::from(s.auto_paste.as_str()));
     win.set_set_enable_ocr(s.enable_ocr);
+    win.set_set_wake_hotkey(s.wake_hotkey.as_str().into());win.set_set_settings_hotkey(s.settings_hotkey.as_str().into());
+    win.set_set_copy_sound(s.copy_sound);win.set_set_run_admin(s.run_as_admin);win.set_set_auto_update(s.auto_check_update);
+    win.set_is_admin(win_hooks::is_current_process_elevated());win.set_version_label(concat!("v",env!("CARGO_PKG_VERSION")).into());
     win.set_set_auto_sort(s.auto_sort_on_paste);
     win.set_set_sort_mode(s.sort_mode.clone().into());
     win.set_set_max_history(s.max_history);
@@ -470,6 +478,7 @@ fn hide_and_trim(
     is_visible: &AtomicBool,
 ) {
     persist_window_geometry(storage, settings);
+    win.invoke_begin_hotkey_recording("".into());
     win.set_preview_open(false);
     win.set_group_bar_open(false);
     win.set_note_editing(false);
@@ -630,7 +639,7 @@ fn bind_delete_callbacks(app: &AppWindow, storage: &Storage, settings: &Arc<Mute
         if let (Some(win), Ok(Some(item))) = (weak.upgrade(), st.get_by_id(id as i64)) {
             if item.is_sensitive || item.pinned || item.top_pinned || !item.note.trim().is_empty() || cfg.lock().map(|s| s.confirm_delete).unwrap_or(true) {
                 win.set_confirm_kind("delete-one".into()); win.set_confirm_target_id(id);
-                win.set_confirm_message(if item.pinned || item.top_pinned { "该记录已收藏或置顶，确认删除？" } else if !item.note.is_empty() { "该记录含备注，确认删除？" } else { "确认删除这条记录？" }.into());
+                win.set_confirm_message(if item.pinned || item.top_pinned { "该记录已收藏或置顶，确认删除？" } else if !item.note.is_empty() { "该记录含备注，确认删除？" } else if item.is_sensitive { "该记录含敏感凭据，确认删除？" } else { "确认删除这条记录？" }.into());
             } else { execute_soft_delete_one(&win,&st,id as i64); }
         }
     });
@@ -715,6 +724,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let storage = Storage::open().map_err(|e| format!("初始化存储失败: {e}"))?;
     let mut initial_settings = storage.load_settings();
+    if initial_settings.run_as_admin && !win_hooks::is_current_process_elevated() && !std::env::args().any(|a|a=="--no-elevate")
+        && win_hooks::restart_as_admin().is_ok() { return Ok(()); }
     let (cursor_x, cursor_y) = win_hooks::cursor_position();
     storage.migrate_window_dip(&mut initial_settings, win_hooks::monitor_work_area(cursor_x, cursor_y).1)?;
     let settings = Arc::new(Mutex::new(initial_settings.clone()));
@@ -759,8 +770,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ocr_storage = storage.clone();
     let ocr_weak = app_weak.clone();
     let ocr_vis = is_visible.clone();
-    let ocr_tx = ocr::spawn_ocr_worker(move |clip_id, text| {
-        if ocr_storage.update_ocr_text(clip_id, &text).is_ok() && ocr_vis.load(Ordering::Relaxed) {
+    let ocr_tx = ocr::spawn_ocr_worker(move |clip_id, generation, text| {
+        if ocr_storage.update_ocr_current(clip_id, &text, generation).is_ok() && ocr_vis.load(Ordering::Relaxed) {
             let st = ocr_storage.clone();
             let weak = ocr_weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -945,10 +956,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
-        let data_dir = storage.data_dir().to_path_buf();
+        let st = storage.clone();
         app.on_open_data_dir(move || {
             let _ = std::process::Command::new("explorer.exe")
-                .arg(&data_dir)
+                .arg(st.data_dir())
                 .spawn();
         });
     }
@@ -1111,6 +1122,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = st.save_settings(&s);
                 if let Some(win) = weak.upgrade() {
                     win.set_set_enable_ocr(s.enable_ocr);
+    win.set_set_wake_hotkey(s.wake_hotkey.as_str().into());win.set_set_settings_hotkey(s.settings_hotkey.as_str().into());
+    win.set_set_copy_sound(s.copy_sound);win.set_set_run_admin(s.run_as_admin);win.set_set_auto_update(s.auto_check_update);
+    win.set_is_admin(win_hooks::is_current_process_elevated());win.set_version_label(concat!("v",env!("CARGO_PKG_VERSION")).into());
                 }
             }
         });
@@ -1164,6 +1178,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     bind_group_callbacks(&app,&storage,&settings);
+    {
+        let st=storage.clone();let cfg=settings.clone();let weak=app_weak.clone();
+        app.on_change_runtime_options(move |sound,admin,update| {if let Ok(mut s)=cfg.lock(){let mut next=s.clone();next.copy_sound=sound;next.run_as_admin=admin;next.auto_check_update=update;
+            match st.save_settings(&next){Ok(())=>*s=next,Err(e)=>if let Some(win)=weak.upgrade(){sync_settings_to_ui(&win,&s);win.set_status_hint(e.into());}}
+        }});
+    }
+    app.on_preview_copy_sound(sound::play_copy_sound);
+    {
+        let weak=app_weak.clone();app.on_restart_admin(move || {match win_hooks::restart_as_admin(){Ok(())=>{win_hooks::request_shutdown();let _=slint::quit_event_loop();},Err(e)=>if let Some(win)=weak.upgrade(){win.set_status_hint(e.into());}}});
+    }
+    {
+        let checking=Arc::new(AtomicBool::new(false));let weak=app_weak.clone();
+        app.on_check_update(move || {if checking.swap(true,Ordering::AcqRel){return;}
+            if let Some(win)=weak.upgrade(){win.set_update_message("正在检查更新…".into());}
+            let weak=weak.clone();let checking=checking.clone();std::thread::spawn(move || {let result=updater::check_latest();checking.store(false,Ordering::Release);
+                let _=slint::invoke_from_event_loop(move || {if let Some(win)=weak.upgrade(){let (message,url)=match result {Ok(Some((tag,url)))=>(format!("发现新版本 {tag}"),url),Ok(None)=>(format!("当前已是最新版本 (v{})",env!("CARGO_PKG_VERSION")),String::new()),Err(e)=>(format!("检查更新失败：{e}"),String::new())};win.set_update_message(message.as_str().into());win.set_status_hint(message.into());win.set_update_url(url.into());}});
+            });
+        });
+        let weak=app_weak.clone();app.on_open_update(move || {if let Some(win)=weak.upgrade(){if let Err(e)=clipboard::open_url_or_mailto(&win.get_update_url(),false){win.set_status_hint(e.into());}}});
+    }
+    let save_hotkeys={let st=storage.clone();let cfg=settings.clone();let weak=app_weak.clone();Rc::new(move |wake:String,preferences:String| {
+        let result=(||{let mut s=cfg.lock().map_err(|e|e.to_string())?;win_hooks::apply_global_hotkeys(&wake,&preferences)?;
+            let mut next=s.clone();next.wake_hotkey=wake;next.settings_hotkey=preferences;
+            if let Err(e)=st.save_settings(&next){let _=win_hooks::apply_global_hotkeys(&s.wake_hotkey,&s.settings_hotkey);return Err(e);}*s=next;
+            if let Some(win)=weak.upgrade(){sync_settings_to_ui(&win,&s);win.set_recording_hotkey("".into());}win_hooks::set_recording_hotkey(false);Ok(())})();
+        if let Some(win)=weak.upgrade(){win.set_status_hint(match result {Ok(())=>"✓ 全局热键已更新".into(),Err(e)=>e.into()});}
+    })};
+    {
+        let weak=app_weak.clone();app.on_begin_hotkey_recording(move |target| {win_hooks::set_recording_hotkey(!target.is_empty());if let Some(win)=weak.upgrade(){let recording=!target.is_empty();win.set_recording_hotkey(target);if recording {win_hooks::focus_search_window();win.invoke_focus_root();}}});
+        let save=save_hotkeys.clone();let weak=app_weak.clone();app.on_record_hotkey(move |text| {if let Some(win)=weak.upgrade(){let target=win.get_recording_hotkey();if target.is_empty(){return;}match win_hooks::parse_hotkey(&text){Ok(h)=>{let canonical=win_hooks::format_hotkey(h.key,h.modifiers);save(if target=="wake"{canonical.clone()}else{win.get_set_wake_hotkey().to_string()},if target=="settings"{canonical}else{win.get_set_settings_hotkey().to_string()});},Err(e)=>win.set_status_hint(e.into())}}});
+        let weak=app_weak.clone();app.on_capture_hotkey(move |text,ctrl,alt,shift,meta| {let vk=if text==" "{32}else if text.len()==1 && text.as_bytes()[0].is_ascii_alphanumeric(){text.as_bytes()[0].to_ascii_uppercase() as u32}else{[slint::platform::Key::F1,slint::platform::Key::F2,slint::platform::Key::F3,slint::platform::Key::F4,slint::platform::Key::F5,slint::platform::Key::F6,slint::platform::Key::F7,slint::platform::Key::F8,slint::platform::Key::F9,slint::platform::Key::F10,slint::platform::Key::F11,slint::platform::Key::F12].iter().position(|k|SharedString::from(*k)==text).map(|i|112+i as u32).unwrap_or(0)};
+            if vk!=0 {if let Some(win)=weak.upgrade(){win.invoke_record_hotkey(win_hooks::format_hotkey(vk,(alt as u32)|((ctrl as u32)<<1)|((shift as u32)<<2)|((meta as u32)<<3)).into());}}
+        });
+        let save=save_hotkeys.clone();app.on_reset_hotkeys(move ||save("Win+V".into(),"Alt+X".into()));
+        let save=save_hotkeys.clone();let weak=app_weak.clone();app.on_disable_settings_hotkey(move ||{if let Some(win)=weak.upgrade(){save(win.get_set_wake_hotkey().to_string(),String::new());}});
+    }
+    {
+        let busy=Arc::new(AtomicBool::new(false));let st=storage.clone();let cfg=settings.clone();let weak=app_weak.clone();let vis=is_visible.clone();let last_show=last_show_ms.clone();let blur=blur_auto_hide.clone();
+        app.on_backup_action(move |action| {
+            if busy.swap(true,Ordering::AcqRel){return;}let Some(win)=weak.upgrade() else {busy.store(false,Ordering::Release);return;};
+            let password=zeroize::Zeroizing::new(win.get_backup_password().to_string());win.set_backup_password("".into());
+            vis.store(false,Ordering::Relaxed);win_hooks::set_panel_visible(false);let _=win.hide();
+            let selected=if action=="relocate"{clipboard::choose_data_directory()}else{clipboard::choose_backup_path(action=="export",!password.is_empty())};
+            last_show.store(Local::now().timestamp_millis(),Ordering::Relaxed);let _=win.show();vis.store(true,Ordering::Relaxed);win_hooks::set_panel_visible(true);win_hooks::focus_search_window();
+            let path=match selected {Ok(Some(path))=>path,Ok(None)=>{busy.store(false,Ordering::Release);return;},Err(e)=>{win.set_status_hint(e.into());busy.store(false,Ordering::Release);return;}};
+            win.set_backup_busy(true);let paused=win_hooks::is_capture_paused();win_hooks::set_capture_paused(true);
+            let st=st.clone();let cfg=cfg.clone();let weak=weak.clone();let busy=busy.clone();let blur=blur.clone();
+            std::thread::spawn(move || {let result=match action.as_str(){"export"=>backup::export(&st,&path,password),"merge"=>backup::restore(&st,&path,password,backup::RestoreMode::Merge),"overwrite"=>backup::restore(&st,&path,password,backup::RestoreMode::Overwrite),"relocate"=>backup::relocate_data_dir(&st,&path),_=>Err("未知备份操作".into())};
+                win_hooks::set_capture_paused(paused);busy.store(false,Ordering::Release);
+                let _=slint::invoke_from_event_loop(move || {if let Some(win)=weak.upgrade(){win.set_backup_busy(false);match result {Ok(())=>{let next=st.load_settings();if let Ok(mut s)=cfg.lock(){*s=next.clone();}blur.store(next.blur_auto_hide,Ordering::Relaxed);sync_settings_to_ui(&win,&next);clear_thumb_cache();refresh_ui_list(&win,&st);win.set_data_dir_path(st.data_dir().to_string_lossy().as_ref().into());win.set_status_hint("✓ 备份操作已完成".into());if let Err(e)=win_hooks::apply_global_hotkeys(&next.wake_hotkey,&next.settings_hotkey){win.set_status_hint(e.into());}},Err(e)=>win.set_status_hint(e.into())}}});
+            });
+        });
+    }
+
     {
         let st=storage.clone(); let weak=app_weak.clone(); let cfg=settings.clone();
         app.on_change_privacy(move |policy,excluded,favorite| { if let Ok(mut s)=cfg.lock() {
@@ -1525,6 +1593,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             WinEvent::ClipboardChanged => {
                 if win_hooks::is_capture_paused() { let _=clipboard::take_ignore_next_update(); return; }
                 let capture_settings=cfg.lock().map(|s|s.clone()).unwrap_or_default();
+                let generation = st.generation();
                 if let Some(snap) = clipboard::read_clipboard_snapshot(&capture_settings.excluded_apps) {
                     let (enable_ocr, max_h, days) = cfg
                         .lock()
@@ -1550,6 +1619,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Ok((id, img_path, need_ocr)) => {
                                 if need_ocr && enable_ocr {
                                     let _ = ocr_sender.send(ocr::OcrJob {
+                                        generation,
                                         clip_id: id,
                                         image_path: img_path,
                                     });
@@ -1560,6 +1630,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         },
                     };
                     if changed {
+                        if capture_settings.copy_sound {sound::play_copy_sound();}
                         if max_h > 0 || days > 0 {
                             let _ = st.prune_history(max_h, days);
                         }
@@ -1652,6 +1723,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
+            WinEvent::RecordHotkey(encoded) => {
+                let weak=weak.clone();let _=slint::invoke_from_event_loop(move || {if let Some(win)=weak.upgrade(){let key=encoded&255;if key==27 {win.invoke_begin_hotkey_recording("".into());}else{let text=win_hooks::format_hotkey(key,encoded>>8);if !text.is_empty(){win.invoke_record_hotkey(text.into());}}}});
+            }
             WinEvent::SystemThemeChanged(dark) => {
                 if cfg.lock().map(|s|s.theme_mode=="system").unwrap_or(false) { let weak=weak.clone(); let _=slint::invoke_from_event_loop(move || { if let Some(win)=weak.upgrade() { win.invoke_apply_theme(dark); } }); }
             }
@@ -1698,6 +1772,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+
+    if let Err(e)=win_hooks::apply_global_hotkeys(&initial_settings.wake_hotkey,&initial_settings.settings_hotkey) {app.set_status_hint(e.into());}
+    if initial_settings.auto_check_update {app.invoke_check_update();}
 
     // 16. 支持 --hidden / --settings / --query / --light / --dark / --size WxH 启动参数
     let args: Vec<String> = std::env::args().collect();
@@ -1813,6 +1890,11 @@ mod ui_tests {
         let app = AppWindow::new().unwrap();
         bind_card_geometry(&app);
         app.set_app_icon(build_slint_app_icon());
+        app.set_set_wake_hotkey("Win+V".into());
+        app.set_set_settings_hotkey("Alt+X".into());
+        app.set_version_label("v0.5.0".into());
+        app.set_is_admin(false);
+        app.set_data_dir_path("D:\\LitePaste\\data".into());
         app.set_items(Rc::new(VecModel::from((0..12).map(|id| ClipCardData {
             id, kind: "text".into(), preview: if id == 2 { "第一行代码\n第二行代码\n第三行不应完整显示".into() } else { format!("测试记录 {}：100% user_id ＡＢＣ 😀", id + 1).into() },
             meta: "文本".into(), time_text: "2分钟前".into(), top_pinned:id==0, group_name:if id==0 { "工作资料".into() } else { "".into() }, ext_action:if id==0 { "open_url".into() } else { "".into() }, ..Default::default()
@@ -2016,7 +2098,21 @@ mod ui_tests {
             assert!((shot.width() as f32 - width * scale).abs() <= 1.0);
             image::save_buffer(format!("target/hig-{theme}-{page}-{width}-{}.png", (scale * 100.0).round()),
                 shot.as_bytes(), shot.width(), shot.height(), image::ColorType::Rgba8).unwrap();
-            capture_hig_views(weak, index + 1, done);
+            if page == "general" || page == "clipboard" {
+                app.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                    position: slint::LogicalPosition::new(width / 2.0, 400.0), delta_x: 0.0, delta_y: -5000.0,
+                });
+                slint::Timer::single_shot(Duration::from_millis(150), move || {
+                    let app=weak.upgrade().unwrap();
+                    let shot=app.window().take_snapshot().unwrap();
+                    image::save_buffer(format!("target/v05-{theme}-{page}-bottom-{width}-{}.png", (scale * 100.0).round()),
+                        shot.as_bytes(),shot.width(),shot.height(),image::ColorType::Rgba8).unwrap();
+                    app.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                        position: slint::LogicalPosition::new(width / 2.0, 400.0), delta_x: 0.0, delta_y: 5000.0,
+                    });
+                    capture_hig_views(weak,index + 1,done);
+                });
+            } else { capture_hig_views(weak, index + 1, done); }
         });
     }
 

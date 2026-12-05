@@ -11,13 +11,14 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 /// 离线 OCR 任务
 pub struct OcrJob {
     pub clip_id: i64,
+    pub generation: u64,
     pub image_path: PathBuf,
 }
 
 /// 启动后台低开销离线 OCR 队列线程（使用 Windows 11 原生 Windows.Media.Ocr）
 pub fn spawn_ocr_worker<F>(on_done: F) -> Sender<OcrJob>
 where
-    F: Fn(i64, String) + Send + 'static,
+    F: Fn(i64, u64, String) + Send + 'static,
 {
     let (tx, rx) = mpsc::channel::<OcrJob>();
     thread::Builder::new()
@@ -34,7 +35,7 @@ where
                     if let Ok(text) = recognize_with_engine(&job.image_path, engine) {
                         let cleaned = text.trim().to_string();
                         if !cleaned.is_empty() {
-                            on_done(job.clip_id, cleaned);
+                            on_done(job.clip_id, job.generation, cleaned);
                         }
                     }
                 }
@@ -69,6 +70,7 @@ fn create_ocr_engine() -> Result<OcrEngine, String> {
 }
 
 fn recognize_with_engine(path: &Path, engine: &OcrEngine) -> Result<String, String> {
+    let _heavy=crate::backup::HEAVY_LOCK.lock().map_err(|e|e.to_string())?;
     let max = OcrEngine::MaxImageDimension().unwrap_or(4096).max(1);
     let mut image = image::open(path).map_err(|e| format!("读取 OCR 图片失败: {e}"))?;
     if image.width() > max {

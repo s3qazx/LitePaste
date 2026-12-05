@@ -417,7 +417,7 @@ pub fn hdrop_bytes(paths: &[String]) -> Vec<u8> {
     bytes
 }
 
-fn process_elevated(pid: u32) -> windows::core::Result<bool> {
+pub(crate) fn process_elevated(pid: u32) -> windows::core::Result<bool> {
     use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
     use windows::Win32::System::Threading::OpenProcessToken;
     unsafe {
@@ -656,6 +656,27 @@ fn copy_image_as_png(src: &Path, dest: &Path) -> Result<(), String> {
         std::fs::copy(src,dest).map_err(|e|e.to_string())?;
     } else { image::open(src).map_err(|e|e.to_string())?.save_with_format(dest,image::ImageFormat::Png).map_err(|e|e.to_string())?; }
     Ok(())
+}
+
+pub fn choose_backup_path(save:bool,encrypted:bool)->Result<Option<std::path::PathBuf>,String> {
+    use windows::Win32::UI::Controls::Dialogs::*;
+    use std::os::windows::ffi::OsStringExt;
+    let _apartment=ShellApartment::enter();let mut name=vec![0u16;32768];
+    if save {let text:Vec<_>=if encrypted {"LitePaste.lpbackup"} else {"LitePaste.zip"}.encode_utf16().collect();name[..text.len()].copy_from_slice(&text);}
+    let mut dialog=OPENFILENAMEW {lStructSize:std::mem::size_of::<OPENFILENAMEW>() as u32,lpstrFile:PWSTR(name.as_mut_ptr()),nMaxFile:name.len() as u32,
+        lpstrFilter:w!("LitePaste 备份\0*.lpbackup;*.zip\0所有文件\0*.*\0\0"),lpstrDefExt:if encrypted {w!("lpbackup")}else{w!("zip")},
+        Flags:OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST|if save {OFN_OVERWRITEPROMPT}else{OFN_FILEMUSTEXIST},..Default::default()};
+    let ok=unsafe {if save {GetSaveFileNameW(&mut dialog)}else{GetOpenFileNameW(&mut dialog)}};
+    if !ok.as_bool(){let code=unsafe {CommDlgExtendedError()}.0;return if code==0 {Ok(None)}else{Err(format!("备份文件对话框失败：{code}"))};}
+    let end=name.iter().position(|&v|v==0).unwrap_or(name.len());Ok(Some(std::ffi::OsString::from_wide(&name[..end]).into()))
+}
+pub fn choose_data_directory()->Result<Option<std::path::PathBuf>,String> {
+    use windows::Win32::UI::Shell::*;
+    use std::os::windows::ffi::OsStringExt;
+    let _apartment=ShellApartment::enter();
+    let info=BROWSEINFOW {lpszTitle:w!("选择新的空数据目录"),ulFlags:BIF_RETURNONLYFSDIRS|BIF_NEWDIALOGSTYLE,..Default::default()};
+    unsafe {let pidl=SHBrowseForFolderW(&info);if pidl.is_null(){return Ok(None);}let mut path=[0u16;260];let ok=SHGetPathFromIDListW(pidl,&mut path).as_bool();windows::Win32::System::Com::CoTaskMemFree(Some(pidl.cast()));
+        if !ok {return Err("无法读取所选目录".into());}let end=path.iter().position(|&v|v==0).unwrap_or(path.len());Ok(Some(std::ffi::OsString::from_wide(&path[..end]).into()))}
 }
 
 #[cfg(test)]
