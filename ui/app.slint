@@ -569,6 +569,8 @@ export component AppWindow inherits Window {
     in property <string> version-label: "";
     in property <string> update-message: "";
     in property <string> update-url: "";
+    in property <bool> update-can-install: false;
+    in property <bool> update-busy: false;
     in-out property <string> backup-password: "";
     in-out property <bool> backup-overwrite-confirm: false;
     in property <bool> backup-busy: false;
@@ -577,6 +579,7 @@ export component AppWindow inherits Window {
     callback preview-copy-sound();
     callback restart-admin();
     callback check-update();
+    callback install-update();
     callback open-update();
     callback begin-hotkey-recording(string);
     callback record-hotkey(string);
@@ -2564,14 +2567,16 @@ export component AppWindow inherits Window {
                                     }
 
                                     if root.settings-tab == "general": SettingGroup {
-                                        VerticalLayout { padding:12px; spacing:6px;
-                                            Text { text: "LitePaste " + root.version-label; color:Palette.text-primary; font-size:TypeScale.body; }
-                                            SettingSwitch { title:"启动时自动检查新版本"; desc:"默认关闭；开启后仅请求 GitHub Release"; checked:root.set-auto-update;
+                                        VerticalLayout { padding:12px; spacing:8px;
+                                            Text { text: "LitePaste " + root.version-label; color:Palette.text-primary; font-size:TypeScale.body; font-weight: 600; }
+                                            SettingSwitch { title:"启动时自动检查新版本"; desc:"默认关闭；开启后仅请求 GitHub Release"; checked:root.set-auto-update; pad-x: 0px; is-last: true;
                                                 toggled => { root.set-auto-update = !root.set-auto-update; root.change-runtime-options(root.set-copy-sound,root.set-run-admin,root.set-auto-update); } }
-                                            HorizontalLayout { QuietAction { label:"检查更新"; clicked => {root.check-update();} }
-                                                if root.update-url != "": QuietAction {label:"前往下载"; clicked => {root.open-update();} }
+                                            HorizontalLayout { spacing: 8px; alignment: start;
+                                                QuietAction { label: root.update-busy ? "更新中…" : "检查更新"; clicked => { if (!root.update-busy) { root.check-update(); } } }
+                                                if root.update-can-install && !root.update-busy: PrimaryAction { label: "立即更新"; clicked => { root.install-update(); } }
+                                                if root.update-url != "": QuietAction { label: "前往下载"; clicked => { root.open-update(); } }
                                             }
-                                            Text { text:root.update-message; color:Palette.text-muted; font-size:TypeScale.sm; wrap:word-wrap; }
+                                            if root.update-message != "": Text { text:root.update-message; color:Palette.text-muted; font-size:TypeScale.sm; wrap:word-wrap; }
                                         }
                                     }
                                     if root.settings-tab == "shortcut": SettingGroup {

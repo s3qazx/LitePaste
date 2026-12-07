@@ -7,8 +7,10 @@
 
 ## 下载与使用
 
-1. 打开 [GitHub Releases](https://github.com/s3qazx/LitePaste/releases/latest)，下载 `LitePaste-v版本号-windows-x64.zip`。
-2. 解压到固定目录，双击 `litepaste.exe`。按 **Win+V** 呼出面板。
+1. 打开 [GitHub Releases](https://github.com/s3qazx/LitePaste/releases/latest)，按需二选一：
+   - **安装版（推荐日常使用）**：下载 `LitePaste-v版本号-windows-x64-setup.exe`，默认安装至 `%LOCALAPPDATA%\Programs\LitePaste`（无需管理员权限），后续支持在「偏好设置 → 通用」中点击「立即更新」静默覆盖升级。
+   - **便携版**：下载 `LitePaste-v版本号-windows-x64.zip`，解压到固定目录双击 `litepaste.exe` 即可运行；如需将数据也保存在程序目录旁（真便携模式），在 `litepaste.exe` 同级新建空白 `portable.txt` 文件即可。
+2. 按 **Win+V** 呼出面板；已有版本可在「偏好设置 → 通用」中检查并一键原地覆盖更新（自动校验 `SHA256SUMS.txt` 与 PE 头，升级过程保留历史记录与自定义 OCR 模型）。
 3. 退出时使用系统托盘菜单中的“退出 LitePaste”；窗口关闭按钮会隐藏面板。
 
 面向 Windows 11 x64。离线 OCR 使用 Windows 自带的 OCR 引擎，需要系统安装相应语言支持。Windows 10、ARM64、跨屏和提权应用的具体使用情况请以实机验证为准。
@@ -69,7 +71,7 @@
 
 ## 数据与 EcoPaste 导入
 
-历史和图片缓存位于 `%LOCALAPPDATA%\LitePaste\LitePaste\data`，设置中可查看实际路径。升级前退出程序，再替换 EXE；保留数据目录即可继续使用原历史。
+默认情况下，历史和图片缓存位于 `%LOCALAPPDATA%\LitePaste\LitePaste\data`（若在 `litepaste.exe` 同级放置 `portable.txt` 或 `portable.flag`，则改为程序目录下的 `data/` 与 `config/`），设置中可查看实际路径。支持应用内一键原地覆盖更新，也可直接运行新版安装器覆盖升级，历史数据均会自动保留。
 
 优先读取新版 `%LOCALAPPDATA%\com.ayangweb.eco-paste\prod\storage.json`（也支持 `dev`）中的 `dataDir`，导入该目录下 `db\clipboard.db`。未找到新版库时，回退旧版 `%APPDATA%\com.ayangweb.EcoPaste\.store.json` 的 `globalStore.env.saveDataDir` / 顶层 `saveDataDir` 及默认目录中的 `EcoPaste.db`。源数据库只读打开。
 
@@ -114,6 +116,6 @@ Hosted runner 的测试不能代替真实用户环境中的 Office / 微信粘�
 
 合并导入按内容 hash 去重并合并收藏、置顶、备注、分组和富文本。覆盖恢复先在临时目录完整校验，再切换数据库，失败回滚。更改目录需选择空目录，在线复制并热切换，旧目录保留供核对；默认配置目录中的 `data_root.txt` 保存新位置。普通备份包含明文历史，包括被遮罩的敏感内容。
 
-设置 → 快捷键可录制唤醒键（默认 Win+V）与设置键（默认 Alt+X，可禁用）。冲突时恢复原绑定。提示音默认关闭；管理员重启只有 UAC 成功后才退出旧进程。自动检查更新默认关闭，不主动联网；手动检查或启用自动检查才访问本仓库 GitHub API，只提供下载页链接，不自动安装。
+设置 → 快捷键可录制唤醒键（默认 Win+V）与设置键（默认 Alt+X，可禁用）。冲突时恢复原绑定。提示音默认关闭；管理员重启只有 UAC 成功后才退出旧进程。自动检查更新默认关闭，不主动联网；手动检查或启用自动检查才访问本仓库 GitHub API，可点击「立即更新」校验 `SHA256SUMS.txt` 后原地覆盖升级，或通过「前往下载」手动获取。
 
 验证范围：自动测试覆盖备份往返、错误密码、篡改、截断、丢帧/换序、热切换、快捷键解析、WAV 和更新响应；桌面测试覆盖双缩放设置页与既有交互。实际 UAC 确认、真实网络代理、跨屏与其他应用全局热键冲突仍需对应环境实机验证，不将功能清单视为全场景覆盖证明。

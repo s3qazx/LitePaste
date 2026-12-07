@@ -432,7 +432,17 @@ fn sync_settings_to_ui(win: &AppWindow, s: &AppSettings) {
     win.set_set_ocr_has_api_key(secrets::has_ocr_api_key(&app_config_dir_or_fallback()));
     win.set_set_wake_hotkey(s.wake_hotkey.as_str().into());win.set_set_settings_hotkey(s.settings_hotkey.as_str().into());
     win.set_set_copy_sound(s.copy_sound);win.set_set_run_admin(s.run_as_admin);win.set_set_auto_update(s.auto_check_update);
-    win.set_is_admin(win_hooks::is_current_process_elevated());win.set_version_label(concat!("v",env!("CARGO_PKG_VERSION")).into());
+    win.set_is_admin(win_hooks::is_current_process_elevated());
+    let install_mode = updater::detect_install_mode();
+    let portable_data = Storage::portable_root().is_some();
+    win.set_version_label(
+        format!(
+            "v{} · {}",
+            env!("CARGO_PKG_VERSION"),
+            install_mode.label(portable_data)
+        )
+        .into(),
+    );
     win.set_set_auto_sort(s.auto_sort_on_paste);
     win.set_set_sort_mode(s.sort_mode.clone().into());
     win.set_set_max_history(s.max_history);
@@ -784,15 +794,27 @@ fn bind_card_geometry(app: &AppWindow) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 0. 外置离线 OCR Worker 子进程模式：在单实例与 UI 初始化前拦截，保证零窗口与零句柄污染
-    if std::env::args().nth(1).as_deref() == Some("--ocr-worker") {
+    // 0. 外置离线 OCR Worker 与便携更新器模式：在单实例与 UI 初始化前拦截，保证零窗口与零句柄污染
+    let cli_args: Vec<String> = std::env::args().collect();
+    if cli_args.get(1).map(String::as_str) == Some("--ocr-worker") {
         return ocr::worker::run_stdio_worker();
+    }
+    if cli_args.get(1).map(String::as_str) == Some("--apply-update") {
+        return updater::run_apply_update_cli(&cli_args);
     }
 
     // 1. 单实例保护：若已有实例在后台运行，直接唤醒已有窗口并退出
     let Some(_instance_guard) = win_hooks::acquire_single_instance() else {
         return Ok(());
     };
+    // 清理上次更新遗留的临时目录；若刚由更新器拉起，1.5s 后再顺手回收刚退出的 updater 自身目录
+    updater::cleanup_stale_update_temp_dirs();
+    if cli_args.iter().any(|a| a == "--updated" || a == "--update-failed") {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(1500));
+            updater::cleanup_stale_update_temp_dirs();
+        });
+    }
 
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
@@ -1669,14 +1691,134 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak=app_weak.clone();app.on_restart_admin(move || {match win_hooks::restart_as_admin(){Ok(())=>{win_hooks::request_shutdown();let _=slint::quit_event_loop();},Err(e)=>if let Some(win)=weak.upgrade(){win.set_status_hint(e.into());}}});
     }
     {
-        let checking=Arc::new(AtomicBool::new(false));let weak=app_weak.clone();
-        app.on_check_update(move || {if checking.swap(true,Ordering::AcqRel){return;}
-            if let Some(win)=weak.upgrade(){win.set_update_message("正在检查更新…".into());}
-            let weak=weak.clone();let checking=checking.clone();std::thread::spawn(move || {let result=updater::check_latest();checking.store(false,Ordering::Release);
-                let _=slint::invoke_from_event_loop(move || {if let Some(win)=weak.upgrade(){let (message,url)=match result {Ok(Some((tag,url)))=>(format!("发现新版本 {tag}"),url),Ok(None)=>(format!("当前已是最新版本 (v{})",env!("CARGO_PKG_VERSION")),String::new()),Err(e)=>(format!("检查更新失败：{e}"),String::new())};win.set_update_message(message.as_str().into());win.set_status_hint(message.into());win.set_update_url(url.into());}});
+        let checking = Arc::new(AtomicBool::new(false));
+        let updating = Arc::new(AtomicBool::new(false));
+        let latest_release: Arc<Mutex<Option<updater::ReleaseInfo>>> = Arc::new(Mutex::new(None));
+        {
+            let weak = app_weak.clone();
+            let checking = checking.clone();
+            let updating = updating.clone();
+            let latest_release = latest_release.clone();
+            app.on_check_update(move || {
+                if updating.load(Ordering::Acquire) || checking.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                if let Some(win) = weak.upgrade() {
+                    win.set_update_message("正在检查更新…".into());
+                }
+                let weak = weak.clone();
+                let checking = checking.clone();
+                let latest_release = latest_release.clone();
+                std::thread::spawn(move || {
+                    let result = updater::check_latest();
+                    checking.store(false, Ordering::Release);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = weak.upgrade() {
+                            match result {
+                                Ok(Some(info)) => {
+                                    let mode = updater::detect_install_mode();
+                                    let can_install = info.can_self_update(mode);
+                                    let msg = if can_install {
+                                        format!("发现新版本 {}，可点击“立即更新”原地覆盖升级", info.tag)
+                                    } else {
+                                        format!("发现新版本 {}（该版本暂缺完整校验资产，请前往下载页获取）", info.tag)
+                                    };
+                                    let url = info.html_url.clone();
+                                    if let Ok(mut guard) = latest_release.lock() {
+                                        *guard = Some(info);
+                                    }
+                                    win.set_update_can_install(can_install);
+                                    win.set_update_url(url.into());
+                                    win.set_update_message(msg.as_str().into());
+                                    win.set_status_hint(msg.into());
+                                }
+                                Ok(None) => {
+                                    if let Ok(mut guard) = latest_release.lock() {
+                                        *guard = None;
+                                    }
+                                    let msg = format!("当前已是最新版本 (v{})", env!("CARGO_PKG_VERSION"));
+                                    win.set_update_can_install(false);
+                                    win.set_update_url("".into());
+                                    win.set_update_message(msg.as_str().into());
+                                    win.set_status_hint(msg.into());
+                                }
+                                Err(e) => {
+                                    let msg = format!("检查更新失败：{e}");
+                                    win.set_update_can_install(false);
+                                    win.set_update_url("".into());
+                                    win.set_update_message(msg.as_str().into());
+                                    win.set_status_hint(msg.into());
+                                }
+                            }
+                        }
+                    });
+                });
             });
+        }
+        {
+            let weak = app_weak.clone();
+            let updating = updating.clone();
+            let latest_release = latest_release.clone();
+            let ocr_ctrl = ocr_tx.clone();
+            app.on_install_update(move || {
+                if updating.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let Some(release) = latest_release.lock().ok().and_then(|g| g.clone()) else {
+                    updating.store(false, Ordering::Release);
+                    return;
+                };
+                if let Some(win) = weak.upgrade() {
+                    win.set_update_busy(true);
+                    win.set_update_message("正在准备覆盖更新…".into());
+                }
+                let weak = weak.clone();
+                let updating = updating.clone();
+                let ocr_ctrl = ocr_ctrl.clone();
+                std::thread::spawn(move || {
+                    let mode = updater::detect_install_mode();
+                    let weak_progress = weak.clone();
+                    let prepared = updater::download_and_prepare_update(&release, mode, move |msg| {
+                        let weak_ui = weak_progress.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(win) = weak_ui.upgrade() {
+                                win.set_update_message(msg.as_str().into());
+                                win.set_status_hint(msg.into());
+                            }
+                        });
+                    });
+                    let launch_res = prepared.and_then(updater::spawn_prepared_update);
+                    match launch_res {
+                        Ok(()) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                ocr_ctrl.shutdown();
+                                win_hooks::request_shutdown();
+                                let _ = slint::quit_event_loop();
+                            });
+                        }
+                        Err(e) => {
+                            updating.store(false, Ordering::Release);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = weak.upgrade() {
+                                    win.set_update_busy(false);
+                                    let msg = format!("更新失败：{e}");
+                                    win.set_update_message(msg.as_str().into());
+                                    win.set_status_hint(msg.into());
+                                }
+                            });
+                        }
+                    }
+                });
+            });
+        }
+        let weak = app_weak.clone();
+        app.on_open_update(move || {
+            if let Some(win) = weak.upgrade() {
+                if let Err(e) = clipboard::open_url_or_mailto(&win.get_update_url(), false) {
+                    win.set_status_hint(e.into());
+                }
+            }
         });
-        let weak=app_weak.clone();app.on_open_update(move || {if let Some(win)=weak.upgrade(){if let Err(e)=clipboard::open_url_or_mailto(&win.get_update_url(),false){win.set_status_hint(e.into());}}});
     }
     let save_hotkeys={let st=storage.clone();let cfg=settings.clone();let weak=app_weak.clone();Rc::new(move |wake:String,preferences:String| {
         let result=(||{let mut s=cfg.lock().map_err(|e|e.to_string())?;win_hooks::apply_global_hotkeys(&wake,&preferences)?;
@@ -2270,6 +2412,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if need_cli_refresh {
         refresh_ui_list(&app, &storage);
     }
+    let updated_tag = args
+        .iter()
+        .position(|a| a == "--updated")
+        .and_then(|pos| args.get(pos + 1))
+        .cloned();
+    let update_failed_msg = args
+        .iter()
+        .position(|a| a == "--update-failed")
+        .and_then(|pos| args.get(pos + 1))
+        .cloned();
+
     if start_hidden {
         is_visible.store(false, Ordering::SeqCst);
         clear_thumb_cache();
@@ -2281,6 +2434,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let (x, y) = win_hooks::cursor_position();
         show_popup_window(&app, &storage, &settings, &is_visible, &last_show_ms, (x, y), start_settings);
+        if let Some(tag) = updated_tag {
+            let msg = format!("✓ 已覆盖更新至 {tag}");
+            app.set_update_message(msg.as_str().into());
+            app.set_status_hint(msg.into());
+        } else if let Some(err) = update_failed_msg {
+            let msg = format!("覆盖更新失败，已自动回滚：{err}");
+            app.set_update_message(msg.as_str().into());
+            app.set_status_hint(msg.into());
+        }
         let _ = slint::run_event_loop_until_quit();
     }
 
@@ -2611,6 +2773,39 @@ mod ui_tests {
         .unwrap();
         app.set_preview_open(false);
         app.set_set_ocr_backend("local_onnx".into());
+
+        // 截取“发现新版本可原地一键更新”状态的通用设置底部视图（440px 深色 + 360px 浅色）
+        app.set_version_label("v0.7.0 · 安装版".into());
+        app.set_update_can_install(true);
+        app.set_update_busy(false);
+        app.set_update_url("https://github.com/s3qazx/LitePaste/releases/tag/v0.7.1".into());
+        app.set_update_message("发现新版本 v0.7.1，可点击“立即更新”原地覆盖升级".into());
+        app.set_settings_open(true);
+        app.set_settings_tab("general".into());
+        for (theme_name, dark, width) in [("dark", true, 440.0f32), ("light", false, 360.0f32)] {
+            app.invoke_apply_theme(dark);
+            app.window().set_size(slint::LogicalSize::new(width, 660.0));
+            app.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(width / 2.0, 400.0),
+                delta_x: 0.0,
+                delta_y: -5000.0,
+            });
+            let shot = app.window().take_snapshot().unwrap();
+            image::save_buffer(
+                format!("target/updater-ready-{theme_name}-{}.png", width as i32),
+                shot.as_bytes(),
+                shot.width(),
+                shot.height(),
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
+        app.invoke_apply_theme(true);
+        app.window().set_size(slint::LogicalSize::new(440.0, 660.0));
+        app.set_settings_open(false);
+        app.set_update_can_install(false);
+        app.set_update_url("".into());
+        app.set_update_message("".into());
     }
 
     fn capture_hig_views(weak: slint::Weak<AppWindow>, index: usize, done: Box<dyn FnOnce()>) {

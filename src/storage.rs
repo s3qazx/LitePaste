@@ -203,13 +203,24 @@ fn store_original(root:&Path,snapshot:&ClipboardSnapshot)->Result<PathBuf,String
 fn authoritative(app:&str)->bool { !app.is_empty() && app!="EcoPaste导入" && !app.eq_ignore_ascii_case("litepaste") && !app.eq_ignore_ascii_case("litepaste.exe") && !clipboard::is_clipboard_relay_app(app) }
 type FileHashCache=HashMap<[u8;32],(String,u32,u32,bool)>;
 impl Storage {
+    /// 检测程序同级目录是否存在 `portable.txt` 或 `portable.flag`（真便携模式：数据与配置均保存在程序目录内）
+    pub fn portable_root() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        if dir.join("portable.txt").is_file() || dir.join("portable.flag").is_file() {
+            Some(dir.to_path_buf())
+        } else {
+            None
+        }
+    }
+
     /// 打开或初始化本地数据库与图片缓存目录
     pub fn open() -> Result<Self, String> {
-        let proj_dirs = ProjectDirs::from("dev", "LitePaste", "LitePaste")
-            .ok_or_else(|| "无法定位本地应用数据目录".to_string())?;
-        let data_dir = proj_dirs.data_local_dir().to_path_buf();
-        let storage=Self::open_at(Self::resolve_data_root(&data_dir))?;
-        let _=storage.run_phase_a_fast_clean();storage.purge_expired_deleted(300_000,200)?;Ok(storage)
+        let base_dir = Self::bootstrap_dir()?;
+        let storage = Self::open_at(Self::resolve_data_root(&base_dir))?;
+        let _ = storage.run_phase_a_fast_clean();
+        storage.purge_expired_deleted(300_000, 200)?;
+        Ok(storage)
     }
 
     pub(crate) fn open_at(data_dir: PathBuf) -> Result<Self, String> {
@@ -379,9 +390,19 @@ impl Storage {
         }
         bootstrap.to_path_buf()
     }
-    pub(crate) fn bootstrap_dir() -> Result<PathBuf,String> { ProjectDirs::from("dev","LitePaste","LitePaste").map(|p|p.data_local_dir().to_path_buf()).ok_or_else(||"无法定位引导目录".into()) }
+    pub(crate) fn bootstrap_dir() -> Result<PathBuf, String> {
+        if let Some(root) = Self::portable_root() {
+            return Ok(root.join("data"));
+        }
+        ProjectDirs::from("dev", "LitePaste", "LitePaste")
+            .map(|p| p.data_local_dir().to_path_buf())
+            .ok_or_else(|| "无法定位引导目录".into())
+    }
     /// 返回独立于 data/ 的配置根目录（用于存放 DPAPI 加密凭据，不随数据覆盖恢复或明文备份导出）
     pub fn app_config_dir() -> Result<PathBuf, String> {
+        if let Some(root) = Self::portable_root() {
+            return Ok(root.join("config"));
+        }
         ProjectDirs::from("dev", "LitePaste", "LitePaste")
             .map(|p| p.config_local_dir().to_path_buf())
             .ok_or_else(|| "无法定位本地配置目录".into())

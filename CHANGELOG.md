@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.7.0
+
+- 新增双形态发行包：每个 Release 同时提供 **Windows 安装器**（`LitePaste-vX.Y.Z-windows-x64-setup.exe`，Inno Setup 6 单用户默认路径免 UAC 弹窗、覆盖升级自动优雅退出旧实例并保留历史数据）与 **便携压缩包**（`LitePaste-vX.Y.Z-windows-x64.zip`），统一写入 `SHA256SUMS.txt` 与 `BUILD-INFO.json`。
+- 新增应用内「立即更新」一键原地覆盖升级：自动识别安装版与便携版，通过 WinHTTP 逐跳白名单校验 HTTPS 重定向，强制比对 `SHA256SUMS.txt` 与完整 Windows PE 文件头（`MZ + PE\0\0 + AMD64/I386`）；安装版静默覆盖重启，便携版经临时 `--apply-update` 进程事务性替换 `litepaste.exe` 与 `ocr/`（自动保留 `ocr/models/` 下用户自定义模型目录及用户数据）且异常自动回滚。
+- 新增 `portable.txt` / `portable.flag` 真便携模式：在 `litepaste.exe` 同级目录放置标记文件后，`data/` 与 `config/`（含 DPAPI 加密的 OCR API Key）直接保存在程序目录旁，便于 U 盘或同步盘整体迁移。
+- 通用设置页展示当前运行形态（安装版 / 便携版 / 真便携版）与实时更新下载进度；新版启动后自动回收遗留的更新临时目录。未新增任何第三方 Cargo 依赖。
+
 ## 0.6.1
 
 - 修复桌面回归测试 `render_ocr_views` 跨线程二次初始化 Slint 平台的问题（合并回单线程 `render_load_more` 并在 CI 上传 `ocr-*.png` 验证截图）；包含 `0.6.0` 全部自定义三引擎 OCR 与图片去重改动。
