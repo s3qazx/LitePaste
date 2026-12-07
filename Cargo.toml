@@ -1,6 +1,6 @@
 [package]
 name = "litepaste"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "极简轻量、零 WebView2 的 Rust + Slint 现代剪贴板管理工具"
 
@@ -36,6 +36,7 @@ features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",

@@ -95,6 +95,39 @@ jobs:
       - name: Runtime smoke test (20 clipboard and wake cycles)
         timeout-minutes: 3
         run: ./.github/scripts/windows-smoke.ps1 -Exe "target/$env:BUILD_TARGET/release/litepaste.exe"
+      - name: Cache verified OCR runtime and PP-OCRv5 models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/ocr-assets
+          key: windows-ocr-assets-${{ hashFiles('.github/scripts/fetch-ocr-assets.ps1') }}
+      - name: Fetch and SHA-256 verify bundled OCR assets
+        run: ./.github/scripts/fetch-ocr-assets.ps1
+      - name: OCR worker end-to-end smoke test (PP-OCRv5 + clean exit)
+        timeout-minutes: 2
+        run: |
+          $exe = (Resolve-Path "target/$env:BUILD_TARGET/release/litepaste.exe").Path
+          $ocrRoot = (Resolve-Path "target/ocr-assets/ocr").Path
+          $mDir = Join-Path $ocrRoot "models/ppocr-v5-mobile"
+          $realShot = (Resolve-Path "docs/images/list-hover.png").Path
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          $psi = [System.Diagnostics.ProcessStartInfo]::new($exe, "--ocr-worker")
+          $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
+          $psi.StandardInputEncoding = $utf8; $psi.StandardOutputEncoding = $utf8; $psi.CreateNoWindow = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $initReq = @{ cmd = "init"; dll = (Join-Path $ocrRoot "onnxruntime.dll"); det = (Join-Path $mDir "ch_PP-OCRv5_det_mobile.onnx"); rec = (Join-Path $mDir "ch_PP-OCRv5_rec_mobile.onnx"); cls = (Join-Path $mDir "ch_ppocr_mobile_v2.0_cls_mobile.onnx"); dict = (Join-Path $mDir "ppocrv5_dict.txt") } | ConvertTo-Json -Compress
+            $proc.StandardInput.WriteLine($initReq)
+            $initResp = $proc.StandardOutput.ReadLine() | ConvertFrom-Json
+            if (-not $initResp.ok) { throw "OCR worker init failed: $($initResp.err)" }
+            $proc.StandardInput.WriteLine((@{ cmd = "ocr"; image_path = $realShot } | ConvertTo-Json -Compress))
+            $ocrResp = $proc.StandardOutput.ReadLine() | ConvertFrom-Json
+            if (-not $ocrResp.ok -or [string]::IsNullOrWhiteSpace($ocrResp.text)) { throw "OCR worker inference failed: $($ocrResp.err)" }
+            $proc.StandardInput.WriteLine('{"cmd":"quit"}')
+            [void]$proc.StandardOutput.ReadLine()
+            if (-not $proc.WaitForExit(1500) -or $proc.ExitCode -ne 0) { throw "OCR worker did not exit cleanly within 1500ms" }
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
       - name: Package with build provenance and checksums
         run: ./.github/scripts/package.ps1
       - name: Upload verification logs and screenshots

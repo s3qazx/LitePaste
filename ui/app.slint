@@ -303,6 +303,7 @@ component SettingSwitch inherits Rectangle {
     in property <string> desc;
     in property <bool> checked;
     in property <bool> is-last: false;
+    in property <length> pad-x: 14px;
     callback toggled();
 
     accessible-role: checkbox;
@@ -316,8 +317,8 @@ component SettingSwitch inherits Rectangle {
     animate background { duration: 130ms; easing: ease-out; }
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
         spacing: 12px;
 
         VerticalLayout {
@@ -543,6 +544,18 @@ export component AppWindow inherits Window {
     in-out property <bool> set-show-all: false;
     in-out property <string> set-auto-paste: "double";
     in-out property <bool> set-enable-ocr: true;
+    in-out property <string> set-ocr-backend: "local_onnx";
+    in-out property <string> set-ocr-model-dir: "";
+    in-out property <string> set-ocr-rapidocr-exe: "";
+    in-out property <string> set-ocr-vision-url: "http://127.0.0.1:11434/v1/chat/completions";
+    in-out property <string> set-ocr-vision-model: "";
+    in-out property <string> set-ocr-vision-prompt: "";
+    in-out property <bool> set-ocr-vision-auto: false;
+    in-out property <string> set-ocr-vision-key-input: "";
+    in-out property <bool> set-ocr-has-api-key: false;
+    in-out property <bool> set-ocr-advanced-open: false;
+    in property <string> ocr-test-status: "";
+    in property <bool> ocr-test-busy: false;
     in-out property <bool> set-auto-sort: false;
     in-out property <int> set-max-history: 0;
     in-out property <int> set-retention-days: 0;
@@ -587,6 +600,8 @@ export component AppWindow inherits Window {
     in-out property <string> preview-rich-source: "";
     in-out property <bool> preview-source-mode: false;
     in-out property <string> preview-ocr: "";
+    in-out property <string> preview-ocr-status: "";
+    in-out property <bool> preview-ocr-busy: false;
     in-out property <bool> preview-has-image: false;
     in-out property <image> preview-image;
 
@@ -616,6 +631,16 @@ export component AppWindow inherits Window {
     callback toggle-show-all();
     callback change-auto-paste(string);
     callback toggle-enable-ocr();
+    callback change-ocr-backend(string);
+    callback pick-ocr-model-dir();
+    callback reset-ocr-model-dir();
+    callback pick-ocr-rapidocr-exe();
+    callback clear-ocr-rapidocr-exe();
+    callback save-ocr-vision(string, string, string, bool);
+    callback save-ocr-api-key(string);
+    callback clear-ocr-api-key();
+    callback run-ocr-self-test();
+    callback retry-preview-ocr(int);
     callback toggle-auto-sort();
     callback change-max-history(int);
     callback change-retention-days(int);
@@ -639,6 +664,7 @@ export component AppWindow inherits Window {
         root.group-bar-open = false;
         root.note-editing = false;
         root.settings-open = false;
+        root.set-ocr-vision-key-input = "";
         root.restore-panel-focus-mode();
     }
 
@@ -1647,7 +1673,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // 图片缩略图展示区
-                                        if item.has_thumb && card.reveal-content: Rectangle {
+                                        if item.kind == "image" && item.has_thumb && card.reveal-content: Rectangle {
                                             height: 108px;
                                             border-radius: 7px;
                                             background: Palette.bg-track;
@@ -1664,7 +1690,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // 失效文件提示（原路径已移动或删除）
-                                        if card.reveal-content && item.kind == "files" && item.file_missing && !item.has_thumb: HorizontalLayout {
+                                        if card.reveal-content && item.kind == "files" && item.file_missing: HorizontalLayout {
                                             spacing: 7px;
                                             alignment: start;
 
@@ -1698,13 +1724,21 @@ export component AppWindow inherits Window {
                                         }
 
                                         // 普通文本 / 有效文件列表正文（严格保持 <= 2 行高度上限）
-                                        if card.reveal-content && item.kind != "image" && !item.is_color && !(item.kind == "files" && item.file_missing && !item.has_thumb): Text {
+                                        if card.reveal-content && item.kind == "files" && !item.file_missing && item.has_thumb: HorizontalLayout {
+                                            spacing: 8px; height: 38px;
+                                            Text { text: item.preview; color: Palette.text-primary; font-size: TypeScale.body; wrap: word-wrap; overflow: elide; min-width: 0px; height: min(self.preferred-height, 38px); horizontal-stretch: 1; vertical-alignment: center; }
+                                            Rectangle { y: 1px; width: 36px; height: 36px; horizontal-stretch: 0; border-radius: 6px; background: Palette.bg-track; clip: true;
+                                                Image { source: item.thumb; width: 100%; height: 100%; image-fit: cover; }
+                                                Rectangle { width: 100%; height: 100%; border-radius: 6px; border-width: 1px; border-color: Palette.card-border; background: transparent; }
+                                            }
+                                        }
+                                        if card.reveal-content && item.kind != "image" && !item.is_color && !(item.kind == "files" && (item.file_missing || item.has_thumb)): Text {
                                             text: item.preview;
-                                            color: item.has_thumb ? Palette.text-secondary : Palette.text-primary;
-                                            font-size: item.has_thumb ? TypeScale.sm : TypeScale.body;
+                                            color: Palette.text-primary;
+                                            font-size: TypeScale.body;
                                             wrap: word-wrap;
                                             overflow: elide;
-                                            height: min(self.preferred-height, item.has_thumb ? 18px : 38px);
+                                            height: min(self.preferred-height, 38px);
                                         }
 
                                         // 图片离线识别文字摘要
@@ -2042,11 +2076,191 @@ export component AppWindow inherits Window {
                                             }
                                             SettingGroup {
                                                 SettingSwitch {
-                                                    title: "截图自动离线文字识别";
-                                                    desc: "调用本地识别引擎建立图片文字搜索索引";
+                                                    title: "截图自动文字识别";
+                                                    desc: "支持本地 ONNX、系统原生与 Vision 接口";
                                                     checked: root.set-enable-ocr;
                                                     toggled => { root.toggle-enable-ocr(); }
                                                 }
+                                                if root.set-enable-ocr: Rectangle {
+                                                    background: Palette.bg-surface;
+                                                    VerticalLayout {
+                                                        padding-left: 12px;
+                                                        padding-right: 12px;
+                                                        padding-top: 8px;
+                                                        padding-bottom: 10px;
+                                                        spacing: 8px;
+
+                                                        Rectangle {
+                                                            height: 32px;
+                                                            border-radius: 7px;
+                                                            background: Palette.bg-track;
+                                                            HorizontalLayout {
+                                                                padding: 3px;
+                                                                spacing: 3px;
+                                                                SegmentOption {
+                                                                    label: "本地高精";
+                                                                    active: root.set-ocr-backend == "local_onnx";
+                                                                    horizontal-stretch: 1;
+                                                                    clicked => { root.change-ocr-backend("local_onnx"); }
+                                                                }
+                                                                SegmentOption {
+                                                                    label: "系统原生";
+                                                                    active: root.set-ocr-backend == "win_native";
+                                                                    horizontal-stretch: 1;
+                                                                    clicked => { root.change-ocr-backend("win_native"); }
+                                                                }
+                                                                SegmentOption {
+                                                                    label: "Vision";
+                                                                    active: root.set-ocr-backend == "openai_vision";
+                                                                    horizontal-stretch: 1;
+                                                                    clicked => { root.change-ocr-backend("openai_vision"); }
+                                                                }
+                                                            }
+                                                        }
+
+                                                        if root.set-ocr-backend == "local_onnx": VerticalLayout {
+                                                            spacing: 6px;
+                                                            Text {
+                                                                text: root.set-ocr-model-dir == "" ? "模型目录：随包默认 PP-OCRv5 Mobile（缺失回退系统原生）" : "模型目录：" + root.set-ocr-model-dir;
+                                                                color: Palette.text-muted;
+                                                                font-size: TypeScale.sm;
+                                                                overflow: elide;
+                                                            }
+                                                            HorizontalLayout {
+                                                                spacing: 4px;
+                                                                QuietAction {
+                                                                    label: "选模型目录";
+                                                                    clicked => { root.pick-ocr-model-dir(); }
+                                                                }
+                                                                if root.set-ocr-model-dir != "": QuietAction {
+                                                                    label: "恢复默认";
+                                                                    clicked => { root.reset-ocr-model-dir(); }
+                                                                }
+                                                                QuietAction {
+                                                                    label: root.set-ocr-advanced-open ? "收起高级" : "高级…";
+                                                                    clicked => { root.set-ocr-advanced-open = !root.set-ocr-advanced-open; }
+                                                                }
+                                                            }
+                                                            if root.set-ocr-advanced-open: VerticalLayout {
+                                                                spacing: 4px;
+                                                                Text {
+                                                                    text: root.set-ocr-rapidocr-exe == "" ? "外部引擎：内置 --ocr-worker（空闲 30s 自动回收）" : "外部引擎：" + root.set-ocr-rapidocr-exe;
+                                                                    color: Palette.text-muted;
+                                                                    font-size: TypeScale.sm;
+                                                                    overflow: elide;
+                                                                }
+                                                                HorizontalLayout {
+                                                                    spacing: 4px;
+                                                                    QuietAction {
+                                                                        label: "选 RapidOCR-json.exe";
+                                                                        clicked => { root.pick-ocr-rapidocr-exe(); }
+                                                                    }
+                                                                    if root.set-ocr-rapidocr-exe != "": QuietAction {
+                                                                        label: "切回内置";
+                                                                        clicked => { root.clear-ocr-rapidocr-exe(); }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+
+                                                        if root.set-ocr-backend == "win_native": Text {
+                                                            text: "使用 Windows 系统内置离线引擎，零子进程开销，需已安装系统语言包。";
+                                                            color: Palette.text-muted;
+                                                            font-size: TypeScale.sm;
+                                                            wrap: word-wrap;
+                                                        }
+
+                                                        if root.set-ocr-backend == "openai_vision": VerticalLayout {
+                                                            spacing: 6px;
+                                                            Text { text: "接口地址（本地 Ollama 支持 http，公网强制 https）"; color: Palette.text-muted; font-size: TypeScale.sm; }
+                                                            Rectangle {
+                                                                height: 30px; background: Palette.bg-track; border-radius: 6px; border-width: 1px; border-color: Palette.divider;
+                                                                TextInput {
+                                                                    x: 8px; width: parent.width - 16px; height: parent.height;
+                                                                    single-line: true; vertical-alignment: center; color: Palette.text-primary;
+                                                                    text <=> root.set-ocr-vision-url;
+                                                                    changed has-focus => { if (self.has-focus) { root.activate-search(); } }
+                                                                    edited => { root.save-ocr-vision(self.text, root.set-ocr-vision-model, root.set-ocr-vision-prompt, root.set-ocr-vision-auto); }
+                                                                }
+                                                            }
+                                                            Text { text: "模型名称（如 glm-ocr / qwen2.5vl:7b / gpt-4o-mini）"; color: Palette.text-muted; font-size: TypeScale.sm; }
+                                                            Rectangle {
+                                                                height: 30px; background: Palette.bg-track; border-radius: 6px; border-width: 1px; border-color: Palette.divider;
+                                                                TextInput {
+                                                                    x: 8px; width: parent.width - 16px; height: parent.height;
+                                                                    single-line: true; vertical-alignment: center; color: Palette.text-primary;
+                                                                    text <=> root.set-ocr-vision-model;
+                                                                    changed has-focus => { if (self.has-focus) { root.activate-search(); } }
+                                                                    edited => { root.save-ocr-vision(root.set-ocr-vision-url, self.text, root.set-ocr-vision-prompt, root.set-ocr-vision-auto); }
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: root.set-ocr-has-api-key ? "API Key（已由 Windows DPAPI 本机加密保存，不随明文备份导出）" : "API Key（本地 Ollama 可留空；保存后仅本机 DPAPI 加密）";
+                                                                color: Palette.text-muted; font-size: TypeScale.sm; wrap: word-wrap;
+                                                            }
+                                                            HorizontalLayout {
+                                                                spacing: 4px;
+                                                                Rectangle {
+                                                                    horizontal-stretch: 1; height: 30px; background: Palette.bg-track; border-radius: 6px; border-width: 1px; border-color: Palette.divider;
+                                                                    TextInput {
+                                                                        x: 8px; width: parent.width - 16px; height: parent.height;
+                                                                        single-line: true; input-type: password; vertical-alignment: center; color: Palette.text-primary;
+                                                                        text <=> root.set-ocr-vision-key-input;
+                                                                        changed has-focus => { if (self.has-focus) { root.activate-search(); } }
+                                                                        accepted => { root.save-ocr-api-key(self.text); }
+                                                                    }
+                                                                }
+                                                                QuietAction {
+                                                                    label: "保存";
+                                                                    clicked => { root.save-ocr-api-key(root.set-ocr-vision-key-input); }
+                                                                }
+                                                                if root.set-ocr-has-api-key: QuietAction {
+                                                                    label: "清除";
+                                                                    danger: true;
+                                                                    clicked => { root.clear-ocr-api-key(); }
+                                                                }
+                                                            }
+                                                            Text { text: "自定义 Prompt（留空使用内置高保真文字提取指令）"; color: Palette.text-muted; font-size: TypeScale.sm; }
+                                                            Rectangle {
+                                                                height: 30px; background: Palette.bg-track; border-radius: 6px; border-width: 1px; border-color: Palette.divider;
+                                                                TextInput {
+                                                                    x: 8px; width: parent.width - 16px; height: parent.height;
+                                                                    single-line: true; vertical-alignment: center; color: Palette.text-primary;
+                                                                    text <=> root.set-ocr-vision-prompt;
+                                                                    changed has-focus => { if (self.has-focus) { root.activate-search(); } }
+                                                                    edited => { root.save-ocr-vision(root.set-ocr-vision-url, root.set-ocr-vision-model, self.text, root.set-ocr-vision-auto); }
+                                                                }
+                                                            }
+                                                            SettingSwitch {
+                                                                pad-x: 0px;
+                                                                title: "新截图自动后台识别";
+                                                                desc: "关闭时仅在预览页手动点击识别，防隐私外发";
+                                                                checked: root.set-ocr-vision-auto;
+                                                                is-last: true;
+                                                                toggled => {
+                                                                    root.set-ocr-vision-auto = !root.set-ocr-vision-auto;
+                                                                    root.save-ocr-vision(root.set-ocr-vision-url, root.set-ocr-vision-model, root.set-ocr-vision-prompt, root.set-ocr-vision-auto);
+                                                                }
+                                                            }
+                                                        }
+
+                                                        HorizontalLayout {
+                                                            spacing: 6px;
+                                                            QuietAction {
+                                                                label: root.ocr-test-busy ? "自检中…" : "一键自检";
+                                                                active: !root.ocr-test-busy;
+                                                                clicked => { if (!root.ocr-test-busy) { root.run-ocr-self-test(); } }
+                                                            }
+                                                        }
+                                                        if root.ocr-test-status != "": Text {
+                                                            text: root.ocr-test-status;
+                                                            color: Palette.text-muted;
+                                                            font-size: TypeScale.sm;
+                                                            wrap: word-wrap;
+                                                        }
+                                                    }
+                                                }
+                                                if root.set-enable-ocr: Rectangle { height: 1px; background: Palette.divider; }
                                                 SettingSwitch {
                                                     title: "保存非空备注时自动加入收藏";
                                                     checked: root.set-auto-favorite-note;
@@ -2613,7 +2827,7 @@ export component AppWindow inherits Window {
                                     QuietAction { label: "纯文本粘贴"; clicked => { root.paste-plain-item(root.preview-id); } }
                                 }
                             }
-                            if root.preview-kind == "image" && root.preview-has-image: Rectangle {
+                            if root.preview-has-image: Rectangle {
                                 vertical-stretch: 1;
                                 background: Palette.bg-surface;
                                 clip: true;
@@ -2628,8 +2842,49 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            if root.preview-kind == "image": Rectangle {
+                                height: 38px;
+                                background: Palette.bg-surface;
+
+                                Rectangle {
+                                    x: 0px; y: 0px; width: parent.width; height: 1px;
+                                    background: Palette.divider;
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 6px;
+                                    alignment: space-between;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.preview-ocr-busy ? "正在识别图片文字…" : (root.preview-ocr-status != "" ? root.preview-ocr-status : (root.preview-ocr != "" ? "图片文字识别结果" : "暂无识别文字（可点击右侧识别）"));
+                                        color: Palette.text-muted;
+                                        font-size: TypeScale.sm;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        if root.preview-ocr != "": QuietAction {
+                                            y: 5px;
+                                            label: "复制文字";
+                                            clicked => { root.copy-ocr-text(root.preview-id); }
+                                        }
+                                        QuietAction {
+                                            y: 5px;
+                                            label: root.preview-ocr-busy ? "识别中…" : (root.preview-ocr != "" ? "重新识别" : "识别文字");
+                                            active: !root.preview-ocr-busy;
+                                            clicked => { if (!root.preview-ocr-busy) { root.retry-preview-ocr(root.preview-id); } }
+                                        }
+                                    }
+                                }
+                            }
+
                             if root.preview-kind == "image" && root.preview-ocr != "": Rectangle {
-                                height: 132px;
+                                height: 120px;
                                 background: Palette.bg-canvas;
 
                                 Rectangle {
@@ -2656,7 +2911,31 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            if root.preview-kind != "image": pv := ScrollView {
+                            if root.preview-kind != "image" && root.preview-has-image: Rectangle {
+                                height: 76px;
+                                background: Palette.bg-canvas;
+                                VerticalLayout {
+                                    spacing: 0px;
+                                    Rectangle { height: 1px; background: Palette.divider; }
+                                    paths := ScrollView {
+                                        vertical-stretch: 1;
+                                        VerticalLayout {
+                                            width: paths.visible-width;
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            Text {
+                                                text: root.preview-body;
+                                                color: Palette.text-secondary;
+                                                font-size: TypeScale.sm;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if root.preview-kind != "image" && !root.preview-has-image: pv := ScrollView {
                                 vertical-stretch: 1;
                                 VerticalLayout {
                                     width: pv.visible-width;

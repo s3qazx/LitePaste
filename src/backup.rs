@@ -153,7 +153,9 @@ pub fn restore(storage:&Storage,src:&Path,password:Zeroizing<String>,mode:Restor
     let temp=TempDir::new(&std::env::temp_dir())?;let unpacked=unpack(src,&password,&temp.0)?;
     let _files=storage.file_gate.lock().map_err(error)?;
     let root=storage.data_dir();let staged=Connection::open(unpacked.join("litepaste.db")).map_err(error)?;remap_paths(&staged,&root)?;drop(staged);
-    match mode {RestoreMode::Merge=>merge(storage,&unpacked),RestoreMode::Overwrite=>overwrite(storage,&unpacked)}
+    match mode {RestoreMode::Merge=>merge(storage,&unpacked),RestoreMode::Overwrite=>overwrite(storage,&unpacked)}?;
+    storage.conn.lock().map_err(error)?.execute("UPDATE clips SET hash_ver=0 WHERE kind='image' AND hash_ver=1",[]).map_err(error)?;
+    drop(_files);let _=storage.run_phase_a_fast_clean();storage.wake_phase_b();Ok(())
 }
 fn merge(storage:&Storage,unpacked:&Path)->Result<(),String> {
     let conn=storage.conn.lock().map_err(error)?;
@@ -161,8 +163,8 @@ fn merge(storage:&Storage,unpacked:&Path)->Result<(),String> {
     let result=(|| {
         let tx=conn.unchecked_transaction().map_err(error)?;
         tx.execute_batch("INSERT INTO groups(name,sort_order,created_at) SELECT name,sort_order,created_at FROM imported.groups WHERE true ON CONFLICT(name) DO NOTHING;
-            INSERT INTO clips(kind,content,preview,ocr_text,note,sub_kind,source_exe,deleted_at,hash,image_path,thumb_path,width,height,char_count,source_app,pinned,created_at,updated_at,top_pinned,group_id,use_count,rich_flags,is_sensitive)
-            SELECT c.kind,c.content,c.preview,c.ocr_text,c.note,c.sub_kind,c.source_exe,c.deleted_at,c.hash,c.image_path,c.thumb_path,c.width,c.height,c.char_count,c.source_app,c.pinned,c.created_at,c.updated_at,c.top_pinned,COALESCE(g.id,0),c.use_count,c.rich_flags,c.is_sensitive
+            INSERT INTO clips(kind,content,preview,ocr_text,note,sub_kind,source_exe,deleted_at,hash,image_path,thumb_path,width,height,char_count,source_app,pinned,created_at,updated_at,top_pinned,group_id,use_count,rich_flags,is_sensitive,hash_ver)
+            SELECT c.kind,c.content,c.preview,c.ocr_text,c.note,c.sub_kind,c.source_exe,c.deleted_at,c.hash,c.image_path,c.thumb_path,c.width,c.height,c.char_count,c.source_app,c.pinned,c.created_at,c.updated_at,c.top_pinned,COALESCE(g.id,0),c.use_count,c.rich_flags,c.is_sensitive,c.hash_ver
             FROM imported.clips c LEFT JOIN imported.groups ig ON ig.id=c.group_id LEFT JOIN groups g ON g.name=ig.name WHERE true
             ON CONFLICT(hash) DO UPDATE SET pinned=MAX(clips.pinned,excluded.pinned),top_pinned=MAX(clips.top_pinned,excluded.top_pinned),use_count=MAX(clips.use_count,excluded.use_count),
             note=CASE WHEN excluded.note!='' THEN excluded.note ELSE clips.note END,rich_flags=clips.rich_flags|excluded.rich_flags,is_sensitive=MAX(clips.is_sensitive,excluded.is_sensitive),
@@ -234,6 +236,19 @@ mod tests {
             relocate_at(&target,&new_root,&bootstrap).unwrap();assert_eq!(Storage::resolve_data_root(&bootstrap),new_root.canonicalize().unwrap());assert_eq!(clone.data_dir(),target.data_dir());
             clone.upsert_text("after relocation","test").unwrap();let reopened=Storage::open_at(Storage::resolve_data_root(&bootstrap)).unwrap();assert_eq!(reopened.total_count(),3);
             assert!(reopened.query("all","image","",80).unwrap().0.iter().all(|r|Path::new(&r.image_path).is_file()));
+        }
+    }
+    #[test]
+    fn restore_remaps_packed_image_before_cleaning_file_history() {
+        let source=crate::storage::tests::fixture();let dir=TempDir::new(source.data_dir().parent().unwrap()).unwrap();
+        let (_,original,_)=source.upsert_image(&[9,70,120,255],None,1,1,"Editor").unwrap();let expected=fs::read(&original).unwrap();
+        let ordinary=dir.0.join("design.png");fs::write(&ordinary,&expected).unwrap();let id=source.upsert_files(&[ordinary.to_string_lossy().into_owned()],"Explorer").unwrap();
+        source.conn.lock().unwrap().execute("UPDATE clips SET preview=content WHERE id=?1",[id]).unwrap();source.upsert_files(&[dir.0.join("ClipboardTmp/gone.png").to_string_lossy().into_owned()],"Relay").unwrap();
+        source.conn.lock().unwrap().execute_batch("UPDATE clips SET hash_ver=0 WHERE kind='files'; UPDATE clips SET hash_ver=1 WHERE kind='image';").unwrap();
+        let archive=dir.0.join("roundtrip.lpbackup");export(&source,&archive,password("" )).unwrap();fs::remove_file(original).unwrap();
+        for mode in [RestoreMode::Merge,RestoreMode::Overwrite] {let target=crate::storage::tests::fixture();restore(&target,&archive,password(""),mode).unwrap();
+            let rows=target.query("all","","",10).unwrap().0;assert_eq!(rows.len(),2);let file=rows.iter().find(|row|row.kind=="files").unwrap();assert_eq!(file.preview,"design.png");assert_eq!(Path::new(&file.content),ordinary);
+            let img=rows.iter().find(|row|row.kind=="image").unwrap();assert!(Path::new(&img.image_path).starts_with(target.data_dir().join("images")));assert_eq!(fs::read(&img.image_path).unwrap(),expected);assert_eq!(target.conn.lock().unwrap().query_row("SELECT hash_ver FROM clips WHERE id=?1",[img.id],|r|r.get::<_,i64>(0)).unwrap(),0);
         }
     }
     #[test]

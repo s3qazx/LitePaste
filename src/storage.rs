@@ -1,10 +1,12 @@
 use chrono::{Local, NaiveDateTime, TimeZone};
 use directories::ProjectDirs;
 use image::{imageops::FilterType, ImageBuffer, Rgba};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use rusqlite::functions::FunctionFlags;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::collections::{BTreeMap,HashMap};
+use crate::clipboard::{self,ClipboardSnapshot,SourceTrust};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -36,6 +38,13 @@ pub struct AppSettings {
     pub show_all_on_show: bool,
     pub auto_paste: String,         // "double" | "single" | "off"
     pub enable_ocr: bool,
+    pub ocr_backend: String,        // "local_onnx" | "win_native" | "openai_vision"
+    pub ocr_model_dir: String,      // 自定义本地 ONNX 模型文件夹（留空使用随包默认）
+    pub ocr_rapidocr_exe: String,   // 可选外部 RapidOCR-json.exe 路径
+    pub ocr_vision_url: String,     // OpenAI 兼容 Vision 接口地址
+    pub ocr_vision_model: String,   // Vision 模型名称
+    pub ocr_vision_prompt: String,  // 自定义识别 Prompt（留空使用内置）
+    pub ocr_vision_auto: bool,      // Vision 模式下是否对新截图自动后台识别
     pub auto_sort_on_paste: bool,
     pub sort_mode: String,
     pub wake_hotkey: String,
@@ -68,6 +77,13 @@ impl Default for AppSettings {
             show_all_on_show: false,
             auto_paste: "double".to_string(),
             enable_ocr: true,
+            ocr_backend: "local_onnx".to_string(),
+            ocr_model_dir: String::new(),
+            ocr_rapidocr_exe: String::new(),
+            ocr_vision_url: "http://127.0.0.1:11434/v1/chat/completions".to_string(),
+            ocr_vision_model: String::new(),
+            ocr_vision_prompt: String::new(),
+            ocr_vision_auto: false,
             auto_sort_on_paste: false,
             sort_mode: "updated".into(),
             wake_hotkey: "Win+V".into(),
@@ -87,6 +103,7 @@ impl Default for AppSettings {
 /// 剪贴板记录数据结构
 #[derive(Debug, Clone)]
 pub struct ClipItem {
+    pub hash:String,
     pub id: i64,
     pub kind: String,       // "text" | "image" | "files"
     pub content: String,    // 文本正文 / 文件路径列表 / 图片路径
@@ -118,6 +135,7 @@ pub struct Storage {
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) root: Arc<RwLock<PathBuf>>,
     pub(crate) file_gate: Arc<Mutex<()>>,
+    phase_b_wake:Arc<Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
     pub(crate) generation: Arc<AtomicU64>,
 }
 
@@ -130,6 +148,16 @@ fn group_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
+pub(crate) fn migrate_v06_schema(conn:&Connection)->Result<(),String> {
+    ensure_column(conn,"hash_ver","INTEGER NOT NULL DEFAULT 0").map_err(|e|e.to_string())?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_clips_migration ON clips(kind,hash_ver) WHERE hash_ver < 2").map_err(migration_error)
+}
+#[derive(Debug)]
+pub enum UpsertImageOutcome {
+    Inserted {id:i64,image_path:PathBuf,need_ocr:bool},
+    UpdatedVisible {id:i64,image_path:PathBuf,need_ocr:bool},
+    AbsorbedSilent {id:i64},
+}
 pub(crate) fn migrate_v03_schema(conn: &Connection) -> Result<(), String> {
     let columns = conn.prepare("PRAGMA table_info(clips)").map_err(|e| e.to_string())?
         .query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?
@@ -162,13 +190,26 @@ pub(crate) fn migrate_v04_schema(conn: &Connection) -> Result<(), String> {
             DELETE FROM clip_payloads WHERE clip_id=old.id; END;").map_err(|e|e.to_string())
 }
 
+fn migration_error(err:impl std::fmt::Display)->String {err.to_string()}
+fn decode_file(path:&Path)->Option<ClipboardSnapshot>{
+    clipboard::image_snapshot(&clipboard::read_image_bytes(path).ok()?,String::new(),String::new(),SourceTrust::Relay)
+}
+fn store_original(root:&Path,snapshot:&ClipboardSnapshot)->Result<PathBuf,String>{
+    let ClipboardSnapshot::Image{raw_original,hash,rgba,width,height,..}=snapshot else {return Err("不是图像".into());};
+    let path=root.join("images").join(format!("{hash}.{}",raw_original.as_ref().map_or("png",|(_,ext)|ext)));
+    if !path.is_file(){if let Some((bytes,_))=raw_original {fs::write(&path,bytes).map_err(migration_error)?;}else {image::save_buffer(&path,rgba,*width,*height,image::ColorType::Rgba8).map_err(migration_error)?;}}
+    Ok(path)
+}
+fn authoritative(app:&str)->bool { !app.is_empty() && app!="EcoPaste导入" && !app.eq_ignore_ascii_case("litepaste") && !app.eq_ignore_ascii_case("litepaste.exe") && !clipboard::is_clipboard_relay_app(app) }
+type FileHashCache=HashMap<[u8;32],(String,u32,u32,bool)>;
 impl Storage {
     /// 打开或初始化本地数据库与图片缓存目录
     pub fn open() -> Result<Self, String> {
         let proj_dirs = ProjectDirs::from("dev", "LitePaste", "LitePaste")
             .ok_or_else(|| "无法定位本地应用数据目录".to_string())?;
         let data_dir = proj_dirs.data_local_dir().to_path_buf();
-        Self::open_at(Self::resolve_data_root(&data_dir))
+        let storage=Self::open_at(Self::resolve_data_root(&data_dir))?;
+        let _=storage.run_phase_a_fast_clean();storage.purge_expired_deleted(300_000,200)?;Ok(storage)
     }
 
     pub(crate) fn open_at(data_dir: PathBuf) -> Result<Self, String> {
@@ -219,9 +260,9 @@ impl Storage {
         initialize_search(&conn).map_err(|e| format!("初始化搜索索引失败: {e}"))?;
         migrate_v03_schema(&conn)?;
         migrate_v04_schema(&conn)?;
+        migrate_v06_schema(&conn)?;
 
-        let storage = Self { conn: Arc::new(Mutex::new(conn)), root:Arc::new(RwLock::new(data_dir)), file_gate:Arc::new(Mutex::new(())), generation:Arc::new(AtomicU64::new(0)) };
-        storage.purge_expired_deleted(300_000, 200)?;
+        let storage = Self { conn: Arc::new(Mutex::new(conn)), root:Arc::new(RwLock::new(data_dir)), file_gate:Arc::new(Mutex::new(())), phase_b_wake:Default::default(), generation:Arc::new(AtomicU64::new(0)) };
         Ok(storage)
     }
 
@@ -241,6 +282,91 @@ impl Storage {
     }
 
     /// 返回本地数据根目录路径
+    fn pre_v06_snapshot(&self,conn:&Connection)->Result<(),String>{
+        let root=self.data_dir();let local=root.join("litepaste.pre_v06.db.bak");
+        let parent=root.parent().map(|dir|dir.join("litepaste.pre_v06.db.bak"));
+        if local.is_file() || parent.as_ref().is_some_and(|p|p.is_file()){return Ok(());}
+        let create=|backup:&Path|->Result<(),String>{let temp=backup.with_extension("bak.partial");
+            if temp.exists(){fs::remove_file(&temp).map_err(migration_error)?;}
+            conn.execute("VACUUM INTO ?1",[temp.to_string_lossy().as_ref()]).map_err(migration_error)?;fs::rename(temp,backup).map_err(migration_error)
+        };
+        if parent.as_ref().is_some_and(|p|create(p).is_ok()){return Ok(());}create(&local)
+    }
+    pub fn run_phase_a_fast_clean(&self)->Result<usize,String>{
+        fn paths_in(content:&str)->impl Iterator<Item=&str> {content.lines().map(str::trim).filter(|p|!p.is_empty())}
+        let files=self.file_gate.lock().map_err(migration_error)?;
+        let rows={let conn=self.conn.lock().map_err(migration_error)?;let mut stmt=conn.prepare("SELECT id,content,thumb_path,pinned=0 AND top_pinned=0 AND trim(note)='' AND group_id=0 FROM clips WHERE kind='files' AND hash_ver < 2").map_err(migration_error)?;
+            let rows=stmt.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?))).map_err(migration_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(migration_error)?;
+            if rows.iter().any(|(_,content,_,eligible)|{let mut paths=paths_in(content);*eligible && paths.next().is_some_and(clipboard::is_ephemeral_clipboard_image) && paths.next().is_none()}) || conn.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE kind='image' AND hash_ver=0 AND hash_ver < 2)",[],|r|r.get::<_,bool>(0)).map_err(migration_error)?{self.pre_v06_snapshot(&conn)?;}rows};
+        if rows.is_empty(){return Ok(0);}
+        let root=self.data_dir();let mut plans=Vec::new();
+        for (id,content,thumb,eligible) in rows {let paths:Vec<_>=paths_in(&content).map(str::to_owned).collect();let clean=Self::format_files_preview(&paths);
+            let ephemeral=eligible && paths.len()==1 && clipboard::is_ephemeral_clipboard_image(&paths[0]);
+            let missing=ephemeral && Path::new(&paths[0]).try_exists().ok()==Some(false);
+            let promote=if ephemeral && !missing {
+                if let Some(snapshot @ ClipboardSnapshot::Image{..})=decode_file(Path::new(&paths[0])) {
+                    let path=store_original(&root,&snapshot)?;let ClipboardSnapshot::Image{hash,width,height,..}=snapshot else {unreachable!()};
+                    let nearby={let conn=self.conn.lock().map_err(migration_error)?;
+                        let mut stmt=conn.prepare("SELECT id,image_path FROM clips WHERE kind='image' AND deleted_at=0 AND hash_ver!=2 AND width=?1 AND height=?2 AND abs(created_at-(SELECT created_at FROM clips WHERE id=?3))<=15000").map_err(migration_error)?;
+                        let rows=stmt.query_map(params![width,height,id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(migration_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(migration_error)?;rows};
+                    let mut candidates=vec![id];for (candidate,original) in nearby {if matches!(decode_file(&root.join(original)),Some(ClipboardSnapshot::Image{hash:other,..}) if other==hash){candidates.push(candidate);}}
+                    Some((hash,width,height,path,candidates))
+                }else{None}
+            }else{None};
+            plans.push((id,clean,thumb,missing,promote));
+        }
+        let mut garbage=Vec::new();let mut changed=0;
+        {let mut conn=self.conn.lock().map_err(migration_error)?;let tx=conn.transaction().map_err(migration_error)?;
+        for (id,preview,thumb,missing,promote) in plans {
+            let eligible=tx.query_row("SELECT pinned=0 AND top_pinned=0 AND trim(note)='' AND group_id=0 FROM clips WHERE id=?1 AND kind='files' AND hash_ver < 2",[id],|r|r.get::<_,bool>(0)).optional().map_err(migration_error)?;if eligible.is_none(){continue;}
+            if missing && eligible==Some(true) {tx.execute("DELETE FROM clips WHERE id=?1",[id]).map_err(migration_error)?;garbage.push(thumb);}
+            else if let Some((hash,width,height,path,candidates))=promote.filter(|_|eligible==Some(true)) {
+                tx.execute("UPDATE clips SET kind='image',content=?2,image_path=?2,preview=?3,width=?4,height=?5,char_count=0,hash_ver=2 WHERE id=?1",params![id,path.to_string_lossy(),format!("图片 {width} × {height}"),width,height]).map_err(migration_error)?;
+                Self::merge_images(&tx,&root,&hash,width,height,&candidates,&mut garbage).map_err(migration_error)?;
+            }else{tx.execute("UPDATE clips SET preview=?1,hash_ver=2 WHERE id=?2",params![preview,id]).map_err(migration_error)?;}changed+=1;
+        }tx.commit().map_err(migration_error)?;}drop(files);for path in garbage {self.remove_managed_file(&path);}Ok(changed)
+    }
+    fn merge_images(conn:&Connection,root:&Path,hash:&str,width:u32,height:u32,candidates:&[i64],garbage:&mut Vec<String>)->rusqlite::Result<Vec<(i64,i64)>>{
+        let mut ids=candidates.to_vec();if let Some(id)=conn.query_row("SELECT id FROM clips WHERE hash=?1",[hash],|r|r.get(0)).optional()? {if !ids.contains(&id){ids.push(id);}}
+        let mut rows=Vec::new();for id in ids {if let Some(row)=conn.query_row("SELECT deleted_at,source_app,created_at,source_exe,image_path,thumb_path,pinned,top_pinned,is_sensitive,use_count,updated_at,group_id,note,ocr_text,rich_flags FROM clips WHERE id=?1",[id],|r|Ok((id,r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,i64>(6)?,r.get::<_,i64>(7)?,r.get::<_,i64>(8)?,r.get::<_,i64>(9)?,r.get::<_,i64>(10)?,r.get::<_,i64>(11)?,r.get::<_,String>(12)?,r.get::<_,String>(13)?,r.get::<_,i64>(14)?))).optional()? {rows.push(row);}}
+        rows.sort_by_key(|r|(r.1!=0,!authoritative(&r.2),r.3,r.0));let Some(first)=rows.first() else{return Ok(vec![]);};let winner=first.0;
+        let source=rows.iter().find(|r|authoritative(&r.2)).or_else(||rows.iter().find(|r|!r.2.is_empty())).unwrap_or(first);
+        let choose=|thumb:bool|{rows.iter().map(|r|if thumb{&r.6}else{&r.5}).filter(|p|!p.is_empty()).map(|p|root.join(p)).filter(|p|p.is_file()).min_by_key(|p|!clipboard::path_under_dir(p,&root.join("images"))).map(|p|p.to_string_lossy().into_owned()).unwrap_or_else(||if thumb{first.6.clone()}else{first.5.clone()})};let image=choose(false);let thumb=choose(true);
+        let mut notes=Vec::new();for row in &rows {if !row.13.trim().is_empty() && !notes.contains(&row.13.as_str()){notes.push(row.13.as_str());}for path in [&row.5,&row.6]{if !path.is_empty() && path!=&image && path!=&thumb {garbage.push(path.clone());}}}
+        let losers:Vec<_>=rows.iter().skip(1).map(|r|r.0).collect();for id in &losers {conn.execute("DELETE FROM clips WHERE id=?1",[id])?;}
+        conn.execute("UPDATE clips SET hash=?1,hash_ver=2,content=?2,image_path=?2,thumb_path=?3,width=?4,height=?5,source_app=?6,source_exe=?7,deleted_at=?8,pinned=?9,top_pinned=?10,is_sensitive=?11,use_count=?12,created_at=?13,updated_at=?14,group_id=?15,note=?16,ocr_text=?17,rich_flags=?18,preview=?19 WHERE id=?20",params![hash,image,thumb,width,height,source.2,source.4,rows.iter().map(|r|r.1).min(),rows.iter().map(|r|r.7).max(),rows.iter().map(|r|r.8).max(),rows.iter().map(|r|r.9).max(),rows.iter().map(|r|r.10).max(),rows.iter().map(|r|r.3).min(),rows.iter().map(|r|r.11).max(),rows.iter().map(|r|r.12).find(|v|*v!=0).unwrap_or(0),notes.join(" | "),rows.iter().map(|r|&r.14).max_by_key(|v|v.chars().count()),rows.iter().fold(0,|flags,r|flags|r.15),format!("图片 {width} × {height}"),winner])?;Ok(losers.into_iter().map(|id|(id,winner)).collect())
+    }
+    pub fn run_phase_b_batch(&self,batch_size:usize,cache:&mut FileHashCache)->Result<(usize,Vec<(i64,i64)>),String>{
+        let generation=self.generation();let root=self.data_dir();let cutoff=Local::now().timestamp_millis()-30_000;
+        let rows={let conn=self.conn.lock().map_err(migration_error)?;let mut stmt=conn.prepare("WITH eligible AS (SELECT id,width,height,image_path,hash,hash_ver FROM clips WHERE kind='image' AND hash_ver=0 AND deleted_at=0 AND (created_at<=?1 OR trim(ocr_text)!='')), buckets AS (SELECT width,height,count(*) n,sum(hash_ver=0) legacy FROM eligible GROUP BY width,height HAVING legacy>0), ranked AS (SELECT *,coalesce(sum(min(n,?2)) OVER (ORDER BY (n>1) DESC,width,height ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) prior FROM buckets) SELECT c.id,c.image_path,c.hash FROM eligible c JOIN ranked b USING(width,height) WHERE (b.prior=0 OR b.prior+b.n<=?2) AND (b.n<=?2 OR c.hash_ver=0) ORDER BY b.prior,c.hash_ver,c.id LIMIT ?2").map_err(migration_error)?;
+            let rows=stmt.query_map(params![cutoff,batch_size],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(migration_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(migration_error)?;if !rows.is_empty(){self.pre_v06_snapshot(&conn)?;}rows};
+        if rows.is_empty(){return Ok((0,vec![]));}
+        let mut decoded=Vec::new();{let _heavy=crate::backup::HEAVY_LOCK.lock().map_err(migration_error)?;
+        for (id,path,old_hash) in rows {let disk=root.join(&path);
+            let value=(|| {let mut file=fs::File::open(&disk).ok()?;let mut digest=Sha256::new();std::io::copy(&mut file,&mut digest).ok()?;
+                let key:[u8;32]=digest.finalize().into();if let Some(hit)=cache.get(&key){return Some(hit.clone());}
+                let ClipboardSnapshot::Image{hash,width,height,is_animated,..}=decode_file(&disk)? else{return None;};
+                let entry=(hash,width,height,is_animated);cache.insert(key,entry.clone());Some(entry)
+            })();decoded.push((id,path,old_hash,value));}}
+        let files=self.file_gate.lock().map_err(migration_error)?;if self.generation()!=generation{return Ok((0,vec![]));}
+        let mut garbage=Vec::new();let mut losers=Vec::new();let mut count=0;
+        {let mut conn=self.conn.lock().map_err(migration_error)?;let tx=conn.transaction().map_err(migration_error)?;let mut groups=BTreeMap::new();
+        for (id,path,old_hash,value) in decoded {if !tx.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE id=?1 AND image_path=?2 AND hash=?3 AND deleted_at=0 AND hash_ver=0)",params![id,path,old_hash],|r|r.get::<_,bool>(0)).map_err(migration_error)?{continue;}
+            if let Some((hash,width,height,_))=value {groups.entry((hash,width,height)).or_insert_with(Vec::new).push(id);}else{count+=tx.execute("UPDATE clips SET hash_ver=1 WHERE id=?1",[id]).map_err(migration_error)?;}}
+        for ((hash,width,height),ids) in groups {
+            let mut check=tx.prepare("SELECT created_at,ocr_text,deleted_at FROM clips WHERE hash=?1 OR id=?2").map_err(migration_error)?;
+            let mut hot=false;
+            for id in &ids {let mut rows=check.query(params![hash,id]).map_err(migration_error)?;while let Some(row)=rows.next().map_err(migration_error)? {
+                if row.get::<_,i64>(2).map_err(migration_error)?==0 && row.get::<_,i64>(0).map_err(migration_error)?>cutoff && row.get::<_,String>(1).map_err(migration_error)?.trim().is_empty(){hot=true;break;}
+            }if hot{break;}}
+            if hot{continue;}count+=ids.len();losers.extend(Self::merge_images(&tx,&root,&hash,width,height,&ids,&mut garbage).map_err(migration_error)?);}tx.commit().map_err(migration_error)?;}drop(files);
+        for path in garbage{self.remove_managed_file(&path);}Ok((count,losers))
+    }
+    pub fn spawn_phase_b_worker(&self,changed:impl Fn(u64,Vec<(i64,i64)>)+Send+'static){
+        let (sender,receiver)=std::sync::mpsc::sync_channel(1);*self.phase_b_wake.lock().unwrap()=Some(sender);let store=self.clone();
+        std::thread::spawn(move ||{use std::time::Duration;std::thread::sleep(Duration::from_millis(1500));let mut cache=HashMap::new();loop {let generation=store.generation();match store.run_phase_b_batch(14,&mut cache){Ok((0,_))|Err(_)=>{let hot=store.conn.lock().ok().and_then(|conn|conn.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE kind='image' AND hash_ver=0 AND deleted_at=0)",[],|r|r.get::<_,bool>(0)).ok()).unwrap_or(false);if hot {let _=receiver.recv_timeout(Duration::from_secs(30));}else if receiver.recv().is_err(){break;}cache.clear();},Ok((_,ids))=>{if !ids.is_empty(){changed(generation,ids);}std::thread::sleep(Duration::from_millis(40));}}}});
+    }
+    pub(crate) fn wake_phase_b(&self){if let Some(sender)=self.phase_b_wake.lock().unwrap().as_ref(){let _=sender.try_send(());}}
     pub fn data_dir(&self) -> PathBuf { self.root.read().unwrap().clone() }
     pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
     pub(crate) fn resolve_data_root(bootstrap: &Path) -> PathBuf {
@@ -254,6 +380,12 @@ impl Storage {
         bootstrap.to_path_buf()
     }
     pub(crate) fn bootstrap_dir() -> Result<PathBuf,String> { ProjectDirs::from("dev","LitePaste","LitePaste").map(|p|p.data_local_dir().to_path_buf()).ok_or_else(||"无法定位引导目录".into()) }
+    /// 返回独立于 data/ 的配置根目录（用于存放 DPAPI 加密凭据，不随数据覆盖恢复或明文备份导出）
+    pub fn app_config_dir() -> Result<PathBuf, String> {
+        ProjectDirs::from("dev", "LitePaste", "LitePaste")
+            .map(|p| p.config_local_dir().to_path_buf())
+            .ok_or_else(|| "无法定位本地配置目录".into())
+    }
 
 
     /// 读取持久化的应用设置
@@ -283,6 +415,16 @@ impl Storage {
                     "show_all_on_show" => s.show_all_on_show = v == "1",
                     "auto_paste" => s.auto_paste = v,
                     "enable_ocr" => s.enable_ocr = v == "1",
+                    "ocr_backend" => s.ocr_backend = match v.as_str() {
+                        "local_onnx" | "win_native" | "openai_vision" => v,
+                        _ => "local_onnx".to_string(),
+                    },
+                    "ocr_model_dir" => s.ocr_model_dir = v,
+                    "ocr_rapidocr_exe" => s.ocr_rapidocr_exe = v,
+                    "ocr_vision_url" => s.ocr_vision_url = v,
+                    "ocr_vision_model" => s.ocr_vision_model = v,
+                    "ocr_vision_prompt" => s.ocr_vision_prompt = v,
+                    "ocr_vision_auto" => s.ocr_vision_auto = v == "1",
                     "sort_mode" => s.sort_mode = v,
                     "wake_hotkey" => s.wake_hotkey = v,
                     "settings_hotkey" => s.settings_hotkey = v,
@@ -321,6 +463,13 @@ impl Storage {
             ("show_all_on_show", if s.show_all_on_show { "1" } else { "0" }.to_string()),
             ("auto_paste", s.auto_paste.clone()),
             ("enable_ocr", if s.enable_ocr { "1" } else { "0" }.to_string()),
+            ("ocr_backend", s.ocr_backend.clone()),
+            ("ocr_model_dir", s.ocr_model_dir.clone()),
+            ("ocr_rapidocr_exe", s.ocr_rapidocr_exe.clone()),
+            ("ocr_vision_url", s.ocr_vision_url.clone()),
+            ("ocr_vision_model", s.ocr_vision_model.clone()),
+            ("ocr_vision_prompt", s.ocr_vision_prompt.clone()),
+            ("ocr_vision_auto", if s.ocr_vision_auto { "1" } else { "0" }.to_string()),
             ("sort_mode", s.sort_mode.clone()),
             ("wake_hotkey", s.wake_hotkey.clone()),
             ("settings_hotkey", s.settings_hotkey.clone()),
@@ -535,26 +684,16 @@ impl Storage {
     pub fn upsert_files(&self, paths: &[String], source_app: &str) -> Result<i64, String> {
         self.upsert_files_with_exe(paths, source_app, "")
     }
+    pub fn format_files_preview(paths:&[String])->String {
+        let mut names=paths.iter().filter(|p|!p.trim().is_empty()).map(|p|Path::new(p).file_name().and_then(|s|s.to_str()).unwrap_or(p));
+        let mut preview=names.by_ref().take(4).collect::<Vec<_>>().join("\n");let rest=names.count();if rest>0 {preview.push_str(&format!("\n… 共 {} 个文件",4+rest));}preview
+    }
     pub fn upsert_files_with_exe(&self, paths: &[String], source_app: &str, source_exe: &str) -> Result<i64, String> {
         let now = Local::now().timestamp_millis();
         let joined = paths.join("\n");
         let hash = Self::sha256_hex(format!("files:{joined}").as_bytes());
 
-        let file_names: Vec<String> = paths
-            .iter()
-            .take(4)
-            .map(|p| {
-                Path::new(p)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(p)
-                    .to_string()
-            })
-            .collect();
-        let mut preview = file_names.join("\n");
-        if paths.len() > 4 {
-            preview.push_str(&format!("\n… 共 {} 个文件", paths.len()));
-        }
+        let preview=Self::format_files_preview(paths);
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         if let Ok(existing_id) =
@@ -563,16 +702,16 @@ impl Storage {
             })
         {
             conn.execute(
-                "UPDATE clips SET updated_at = ?1, source_app = ?2, source_exe = CASE WHEN ?4 != '' THEN ?4 ELSE source_exe END, deleted_at = 0 WHERE id = ?3",
-                params![now, source_app, existing_id, source_exe],
+                "UPDATE clips SET updated_at = ?1, source_app = ?2, source_exe = CASE WHEN ?4 != '' THEN ?4 ELSE source_exe END, deleted_at = 0, hash_ver = 2, preview = ?5 WHERE id = ?3",
+                params![now, source_app, existing_id, source_exe, preview],
             )
             .map_err(|e| e.to_string())?;
             return Ok(existing_id);
         }
 
         conn.execute(
-            "INSERT INTO clips (kind, content, preview, hash, char_count, source_app, created_at, updated_at, source_exe)
-             VALUES ('files', ?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+            "INSERT INTO clips (kind, content, preview, hash, char_count, source_app, created_at, updated_at, source_exe, hash_ver)
+             VALUES ('files', ?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, 2)",
             params![joined, preview, hash, paths.len() as i32, source_app, now, source_exe],
         )
         .map_err(|e| e.to_string())?;
@@ -593,27 +732,33 @@ impl Storage {
         source_app: &str,
         source_exe: &str,
     ) -> Result<(i64, PathBuf, bool), String> {
+        let hash=crate::clipboard::compute_static_rgba_hash(width,height,rgba);
+        match self.upsert_image_snapshot(rgba,raw_png.map(|p|(p,"png")),width,height,&hash,source_app,source_exe,crate::clipboard::SourceTrust::Authoritative)? {
+            UpsertImageOutcome::Inserted{id,image_path,need_ocr}|UpsertImageOutcome::UpdatedVisible{id,image_path,need_ocr}=>Ok((id,image_path,need_ocr)),
+            UpsertImageOutcome::AbsorbedSilent{..}=>unreachable!(),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_image_snapshot(&self,rgba:&[u8],original:Option<(&[u8],&str)>,width:u32,height:u32,hash:&str, source_app:&str,source_exe:&str,trust:crate::clipboard::SourceTrust)->Result<UpsertImageOutcome,String>{
+        use crate::clipboard::{SourceTrust,check_image_writeback};
         let _files=self.file_gate.lock().map_err(|e|e.to_string())?;
-        let now = Local::now().timestamp_millis();
-        let hash = Self::sha256_hex(raw_png.unwrap_or(rgba));
-
-        let mut existing = None;
+        let now=Local::now().timestamp_millis();
+        let mut existing=None;
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            if let Ok((existing_id, img_path, ocr_text, thumb_path)) = conn.query_row(
-                "SELECT id, image_path, ocr_text, thumb_path FROM clips WHERE hash = ?1",
-                params![hash],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
-            ) {
-                conn.execute(
-                    "UPDATE clips SET updated_at = ?1, source_app = ?2, source_exe = CASE WHEN ?4 != '' THEN ?4 ELSE source_exe END, deleted_at = 0 WHERE id = ?3",
-                    params![now, source_app, existing_id, source_exe],
-                )
-                .map_err(|e| e.to_string())?;
-                if Path::new(&img_path).is_file() && Path::new(&thumb_path).is_file() {
-                    return Ok((existing_id, PathBuf::from(img_path), ocr_text.is_empty()));
+            if let Some((id,path,ocr,thumb,previous,updated,deleted))=conn.query_row("SELECT id,image_path,ocr_text,thumb_path,source_app,updated_at,deleted_at FROM clips WHERE hash=?1",[hash],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).optional().map_err(|e|e.to_string())? {
+                let has_original=Path::new(&path).is_file();
+                let intact=has_original && Path::new(&thumb).is_file();
+                if has_original && deleted==0 && trust!=SourceTrust::Authoritative {
+                    if let Some(touch)=check_image_writeback(hash).or_else(||(0..10_000).contains(&now.saturating_sub(updated)).then_some(false)) {
+                        if touch {conn.execute("UPDATE clips SET updated_at=?1 WHERE id=?2",params![now,id]).map_err(|e|e.to_string())?;}
+                        return Ok(UpsertImageOutcome::AbsorbedSilent{id});
+                    }
                 }
-                existing = Some((existing_id, ocr_text.is_empty()));
+                let replace=!source_app.is_empty() && (trust==SourceTrust::Authoritative || !authoritative(&previous));
+                conn.execute("UPDATE clips SET updated_at=?1,deleted_at=0,hash_ver=2,source_app=CASE WHEN ?2 THEN ?3 ELSE source_app END,source_exe=CASE WHEN ?2 AND (?4!='' OR source_app!=?3 COLLATE NOCASE) THEN ?4 ELSE source_exe END WHERE id=?5",params![now,replace,source_app,source_exe,id]).map_err(|e|e.to_string())?;
+                if intact {return Ok(UpsertImageOutcome::UpdatedVisible{id,image_path:path.into(),need_ocr:ocr.is_empty()});}
+                existing=Some((id,ocr.is_empty()));
             }
         }
 
@@ -622,10 +767,10 @@ impl Storage {
             ImageBuffer::from_raw(width, height, rgba.to_vec())
                 .ok_or_else(|| "构造 RGBA 图像缓冲区失败".to_string())?;
 
-        let image_path = self.data_dir().join("images").join(format!("{hash}.png"));
+        let image_path = self.data_dir().join("images").join(format!("{hash}.{}",original.map_or("png",|(_,ext)|ext)));
         let thumb_path = self.data_dir().join("images").join(format!("{hash}_thumb.png"));
 
-        if let Some(png) = raw_png {
+        if let Some((png,_)) = original {
             fs::write(&image_path, png).map_err(|e| format!("保存原图失败: {e}"))?;
         } else {
             img.save(&image_path).map_err(|e| format!("保存原图失败: {e}"))?;
@@ -649,11 +794,11 @@ impl Storage {
         if let Some((id, needs_ocr)) = existing {
             conn.execute("UPDATE clips SET content = ?1, image_path = ?1, thumb_path = ?2 WHERE id = ?3",
                 params![img_str, thumb_str, id]).map_err(|e| e.to_string())?;
-            return Ok((id, image_path, needs_ocr));
+            return Ok(UpsertImageOutcome::UpdatedVisible{id,image_path,need_ocr:needs_ocr});
         }
         conn.execute(
-            "INSERT INTO clips (kind, content, preview, hash, image_path, thumb_path, width, height, source_app, created_at, updated_at, source_exe)
-             VALUES ('image', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
+            "INSERT INTO clips (kind, content, preview, hash, image_path, thumb_path, width, height, source_app, created_at, updated_at, source_exe, hash_ver)
+             VALUES ('image', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, 2)",
             params![
                 img_str,
                 preview,
@@ -669,18 +814,21 @@ impl Storage {
         )
         .map_err(|e| e.to_string())?;
 
-        Ok((conn.last_insert_rowid(), image_path, true))
+        Ok(UpsertImageOutcome::Inserted{id:conn.last_insert_rowid(),image_path,need_ocr:true})
     }
 
     /// 后台 OCR 完成后回写识别文本，支持“以文搜图”
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn update_ocr_text(&self, id:i64, text:&str)->Result<(),String> {self.update_ocr_current(id,text,self.generation())}
     pub fn update_ocr_current(&self, id: i64, ocr_text: &str, generation:u64) -> Result<(), String> {
+        self.update_ocr_with_sensitivity(id, ocr_text, generation, false)
+    }
+    pub fn update_ocr_with_sensitivity(&self, id: i64, ocr_text: &str, generation: u64, mark_sensitive: bool) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         if self.generation()!=generation {return Err("旧数据目录的 OCR 任务已取消".into());}
         conn.execute(
-            "UPDATE clips SET ocr_text = ?1 WHERE id = ?2",
-            params![ocr_text.trim(), id],
+            "UPDATE clips SET ocr_text = ?1, is_sensitive = CASE WHEN ?3 THEN 1 ELSE is_sensitive END WHERE id = ?2",
+            params![ocr_text.trim(), id, mark_sensitive],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -742,7 +890,7 @@ impl Storage {
             "SELECT clips.id, kind,
              CASE WHEN kind = 'files' OR sub_kind = 'path' THEN substr(content, 1, 32768)
                   WHEN kind = 'text' AND char_count <= 64 THEN substr(content, 1, 64) ELSE '' END,
-             preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, {match_column}, sub_kind, note, source_exe, top_pinned, group_id, COALESCE(g.name,''), use_count, rich_flags, is_sensitive
+             preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, {match_column}, sub_kind, note, source_exe, top_pinned, group_id, COALESCE(g.name,''), use_count, rich_flags, is_sensitive, clips.hash
              FROM clips LEFT JOIN groups g ON g.id=clips.group_id{filter} ORDER BY {order} LIMIT ?{}", values.len());
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
@@ -751,7 +899,7 @@ impl Storage {
                 rusqlite::params_from_iter(values.iter()),
                 |r| {
                     Ok(ClipItem {
-                        rich_flags: r.get(21)?, is_sensitive: r.get(22)?,
+                        hash:r.get(23)?, rich_flags: r.get(21)?, is_sensitive: r.get(22)?,
                         top_pinned: r.get(17)?, group_id: r.get(18)?, group_name: r.get(19)?, use_count: r.get(20)?,
                         match_source: r.get(13)?,
                         sub_kind: r.get(14)?, note: r.get(15)?, source_exe: r.get(16)?,
@@ -785,7 +933,7 @@ impl Storage {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, kind, content, preview, ocr_text, image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, sub_kind, note, source_exe, top_pinned, group_id, COALESCE((SELECT name FROM groups WHERE groups.id = clips.group_id),''), use_count, rich_flags, is_sensitive
+                "SELECT id, kind, content, preview, ocr_text, image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, sub_kind, note, source_exe, top_pinned, group_id, COALESCE((SELECT name FROM groups WHERE groups.id = clips.group_id),''), use_count, rich_flags, is_sensitive, hash
                  FROM clips WHERE id = ?1 AND deleted_at = 0",
             )
             .map_err(|e| e.to_string())?;
@@ -793,7 +941,7 @@ impl Storage {
         let mut rows = stmt
             .query_map(params![id], |r| {
                 Ok(ClipItem {
-                    rich_flags: r.get(20)?, is_sensitive: r.get(21)?,
+                    hash:r.get(22)?, rich_flags: r.get(20)?, is_sensitive: r.get(21)?,
                     top_pinned: r.get(16)?, group_id: r.get(17)?, group_name: r.get(18)?, use_count: r.get(19)?,
                     match_source: String::new(),
                     sub_kind: r.get(13)?, note: r.get(14)?, source_exe: r.get(15)?,
@@ -858,10 +1006,22 @@ impl Storage {
         if path_str.is_empty() {
             return;
         }
-        let p = Path::new(path_str);
-        if p.starts_with(self.data_dir().join("images")) {
-            let _ = fs::remove_file(p);
-        }
+        let root=self.data_dir();let Ok(dir)=root.join("images").canonicalize() else{return;};let candidate=root.join(path_str);let Ok(path)=candidate.canonicalize() else{return;};
+        if !path.starts_with(&dir) || !candidate.parent().and_then(|p|p.canonicalize().ok()).is_some_and(|p|p.starts_with(&dir)) {return;}
+        let Some(target_name)=candidate.file_name().and_then(|name|name.to_str()).map(str::to_lowercase) else{return;};
+        let aliases={
+            let Ok(conn)=self.conn.lock() else{return;};
+            if conn.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE image_path=?1 OR thumb_path=?1)",[path_str],|row|row.get::<_,bool>(0)).unwrap_or(true){return;}
+            let Ok(mut stmt)=conn.prepare("SELECT image_path,thumb_path FROM clips WHERE image_path!='' OR thumb_path!=''") else{return;};
+            let Ok(mut rows)=stmt.query([]) else{return;};let mut aliases=Vec::new();
+            loop {match rows.next(){
+                Ok(Some(row))=>for index in [0,1]{let Ok(value)=row.get::<_,String>(index) else{return;};
+                    if !value.starts_with(r"\\") && !value.starts_with("//") && Path::new(&value).file_name().and_then(|name|name.to_str()).is_some_and(|name|name.to_lowercase()==target_name){aliases.push(value);}
+                },
+                Ok(None)=>break,Err(_)=>return,
+            }}aliases
+        };
+        if !aliases.iter().any(|value|root.join(value).canonicalize().is_ok_and(|p|p==path)){let _=fs::remove_file(candidate);}
     }
 
     /// 提取单张图片文件记录对应的真实磁盘路径（兼容 kind="image" 与单图片文件 kind="files"）
@@ -875,16 +1035,10 @@ impl Storage {
             let mut lines = item.content.lines().filter(|l| !l.trim().is_empty());
             if let (Some(first), None) = (lines.next(), lines.next()) {
                 let first = first.trim();
-                let ext = Path::new(first)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase());
-                if matches!(
-                    ext.as_deref(),
-                    Some("png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif")
-                ) {
+                if first.starts_with(r"\\") || first.starts_with("//") {return None;}
+                if crate::clipboard::is_image_file_path(first) {
                     let p = PathBuf::from(first);
-                    if p.exists() {
+                    if p.is_file() {
                         return Some(p);
                     }
                 }
@@ -904,7 +1058,7 @@ impl Storage {
             }
         }
         let src = Self::resolve_image_source_path(item)?;
-        let dyn_img = image::open(&src).ok()?;
+        let dyn_img = image::ImageReader::open(&src).ok()?.with_guessed_format().ok()?.decode().ok()?;
         let src_str = src.to_string_lossy().to_string();
         let hash = Self::sha256_hex(src_str.as_bytes());
         let thumb_path = self.data_dir().join("images").join(format!("th_{hash}_thumb.png"));
@@ -1043,6 +1197,7 @@ impl Storage {
         };
         let mut statement = src.prepare(&sql).map_err(|e| format!("读取 EcoPaste 表失败: {e}"))?;
         let mut rows = statement.query([]).map_err(|e| e.to_string())?;
+        let files=self.file_gate.lock().map_err(migration_error)?;
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut group_map = std::collections::HashMap::new();
@@ -1061,16 +1216,20 @@ impl Storage {
         }
         let mut report = ImportReport { imported: 0, skipped: 0, total_scanned: 0 };
         {
-            let mut insert = tx.prepare("INSERT INTO clips(kind,sub_kind,content,preview,ocr_text,note,hash,image_path,thumb_path,width,height,char_count,source_app,source_exe,pinned,deleted_at,created_at,updated_at,top_pinned,use_count,group_id)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,?10,?11,?12,?13,?14,0,?15,?16,?17,?18,?19)
+            let mut insert = tx.prepare("INSERT INTO clips(kind,sub_kind,content,preview,ocr_text,note,hash,image_path,thumb_path,width,height,char_count,source_app,source_exe,pinned,deleted_at,created_at,updated_at,top_pinned,use_count,group_id,hash_ver)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,?10,?11,?12,?13,?14,0,?15,?16,?17,?18,?19,?20)
                 ON CONFLICT(hash) DO UPDATE SET deleted_at=0,pinned=MAX(clips.pinned,excluded.pinned),
                 top_pinned=MAX(clips.top_pinned,excluded.top_pinned),use_count=MAX(clips.use_count,excluded.use_count),
                 group_id=CASE WHEN clips.group_id=0 THEN excluded.group_id ELSE clips.group_id END,
                 note=CASE WHEN excluded.note!='' THEN excluded.note ELSE clips.note END,
                 sub_kind=CASE WHEN excluded.sub_kind!='' THEN excluded.sub_kind ELSE clips.sub_kind END,
                 ocr_text=CASE WHEN clips.ocr_text='' THEN excluded.ocr_text ELSE clips.ocr_text END,
-                source_app=CASE WHEN excluded.source_app!='' AND (clips.source_app='' OR clips.source_app='EcoPaste导入') THEN excluded.source_app ELSE clips.source_app END,
-                source_exe=CASE WHEN clips.source_exe='' THEN excluded.source_exe ELSE clips.source_exe END,
+                hash_ver=MAX(clips.hash_ver,excluded.hash_ver),
+                preview=CASE WHEN excluded.kind='files' THEN excluded.preview ELSE clips.preview END,
+                image_path=CASE WHEN ?22 THEN excluded.image_path ELSE clips.image_path END,
+                content=CASE WHEN ?22 THEN excluded.content ELSE clips.content END,
+                source_app=CASE WHEN ?21 THEN excluded.source_app ELSE clips.source_app END,
+                source_exe=CASE WHEN ?21 THEN excluded.source_exe ELSE clips.source_exe END,
                 updated_at=MAX(clips.updated_at,excluded.updated_at)").map_err(|e| e.to_string())?;
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
                 report.total_scanned += 1;
@@ -1080,8 +1239,8 @@ impl Storage {
                 let mut content = string(2)?;
                 let search = string(3)?;
                 let summary = string(4)?;
-                let width: i32 = row.get(5).map_err(|e| e.to_string())?;
-                let height: i32 = row.get(6).map_err(|e| e.to_string())?;
+                let mut width: i32 = row.get(5).map_err(|e| e.to_string())?;
+                let mut height: i32 = row.get(6).map_err(|e| e.to_string())?;
                 let pinned: i64 = row.get(7).map_err(|e| e.to_string())?;
                 let note = string(8)?;
                 let created = parse_ecopaste_time(&string(9)?);
@@ -1105,7 +1264,7 @@ impl Storage {
                 let rich_kind = if kind == "html" || sub == "html" { 1 } else if kind == "rtf" || sub == "rtf" { 2 } else { 0 };
                 let payload = (rich_kind != 0 && content.len() <= crate::clipboard::RICH_LIMIT).then(||content.as_bytes().to_vec());
                 if kind == "html" || kind == "rtf" { sub = kind.clone(); kind = "text".into(); }
-                let (hash,preview,image_path,ocr,chars) = match kind.as_str() {
+                let mut managed_original=false;let mut version=0;let (hash,preview,image_path,ocr,chars) = match kind.as_str() {
                     "text" => {
                         if sub == "html" || sub == "rtf" { content = if !search.trim().is_empty() { search.clone() } else if !summary.trim().is_empty() { summary } else if sub == "html" { crate::content::format_html_readable(content.as_bytes()) } else { content }; }
                         if content.trim().is_empty() { report.skipped += 1; continue; }
@@ -1116,8 +1275,13 @@ impl Storage {
                     "files" => {
                         let paths = if modern { content.lines().filter(|p| !p.trim().is_empty()).map(str::to_owned).collect() } else { parse_json_string_array(&content) };
                         if paths.is_empty() { report.skipped += 1; continue; }
-                        content = paths.join("\n");
-                        (Self::sha256_hex(format!("files:{content}").as_bytes()),Self::make_preview(&content,240),String::new(),String::new(),paths.len() as i32)
+                        let ephemeral=paths.len()==1 && clipboard::is_ephemeral_clipboard_image(&paths[0]);
+                        if let Some(snap)=ephemeral.then(||decode_file(Path::new(&paths[0]))).flatten() {
+                            let path=store_original(&self.data_dir(),&snap)?;let ClipboardSnapshot::Image{hash,width:w,height:h,..}=snap else{unreachable!()};
+                            managed_original=true;kind="image".into();content=path.to_string_lossy().into_owned();width=w as i32;height=h as i32;version=2;
+                            (hash,format!("图片 {width} × {height}"),content.clone(),search,0)
+                        }else if ephemeral && pinned==0 && top_pinned==0 && note.trim().is_empty() && group_id==0 && !Path::new(&paths[0]).is_file(){report.skipped+=1;continue;}
+                        else{version=2;content=paths.join("\n");(Self::sha256_hex(format!("files:{content}").as_bytes()),Self::format_files_preview(&paths),String::new(),String::new(),paths.len() as i32)}
                     }
                     "image" => {
                         let path = if modern {
@@ -1127,12 +1291,15 @@ impl Storage {
                         } else if Path::new(&content).is_absolute() { PathBuf::from(&content) } else { root.join("images").join(&content) };
                         if !path.is_file() { report.skipped += 1; continue; }
                         content = path.to_string_lossy().into_owned();
-                        (Self::sha256_hex(format!("ecoimg:{content}").as_bytes()),format!("图片 {width} × {height}"),content.clone(),search,0)
+                        let hash=if let Some(ClipboardSnapshot::Image{hash,width:w,height:h,..})=decode_file(&path){version=2;width=w as i32;height=h as i32;hash}else{Self::sha256_hex(format!("ecoimg:{content}").as_bytes())};
+                        (hash,format!("图片 {width} × {height}"),content.clone(),search,0)
                     }
                     _ => { report.skipped += 1; continue; }
                 };
-                let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE hash=?1)", [&hash], |r| r.get::<_,bool>(0)).map_err(|e| e.to_string())?;
-                insert.execute(params![kind,sub,content,preview,ocr,note.trim(),hash,image_path,width,height,chars,source,source_exe,pinned,created,updated,top_pinned,use_count.max(0),group_id]).map_err(|e| e.to_string())?;
+                let previous=tx.query_row("SELECT source_app,source_exe,image_path FROM clips WHERE hash=?1",[&hash],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional().map_err(migration_error)?;let exists=previous.is_some();
+                let replace_source=previous.as_ref().is_none_or(|(app,exe,_)|(!authoritative(app) && (authoritative(&source) || app.is_empty() || app=="EcoPaste导入")) || (app==&source && exe.is_empty()));
+                let adopt=managed_original && previous.as_ref().is_none_or(|(_,_,old)|!Path::new(old).is_file() || !clipboard::path_under_dir(Path::new(old),&self.data_dir().join("images")));
+                insert.execute(params![kind,sub,content,preview,ocr,note.trim(),hash,image_path,width,height,chars,source,source_exe,pinned,created,updated,top_pinned,use_count.max(0),group_id,version,replace_source,adopt]).map_err(|e| e.to_string())?;
                 if let Some(payload)=payload {
                     let id=tx.query_row("SELECT id FROM clips WHERE hash=?1",[&hash],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?;
                     let (html,rtf)=if rich_kind==1 { (payload.as_slice(),&[][..]) } else { (&[][..],payload.as_slice()) };
@@ -1143,7 +1310,7 @@ impl Storage {
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(report)
+        drop(conn);drop(files);let _=self.run_phase_a_fast_clean();self.wake_phase_b();Ok(report)
     }
 }
 
@@ -1313,9 +1480,134 @@ pub(crate) mod tests {
     pub(crate) fn fixture() -> Storage {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("storage-tests")
             .join(format!("{}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        Storage::open_at(root).unwrap()
+        Storage::open_at(root.join("data")).unwrap()
     }
 
+    #[test]
+    fn relay_echo_and_late_sync_preserve_authority() {
+        let store=fixture();let pixel=[123,45,67,255];let hash=clipboard::compute_static_rgba_hash(1,1,&pixel);
+        let capture=|app,trust|store.upsert_image_snapshot(&pixel,None,1,1,&hash,app,app,trust).unwrap();
+        let UpsertImageOutcome::Inserted{id,..}=capture("PixPin.exe",SourceTrust::Authoritative) else{panic!()};
+        let set_age=|age|{let time=Local::now().timestamp_millis()-age;store.conn.lock().unwrap().execute("UPDATE clips SET updated_at=?1 WHERE id=?2",params![time,id]).unwrap();time};
+        for (age,trust) in [(300,SourceTrust::Relay),(8000,SourceTrust::FallbackForeground)]{let time=set_age(age);assert!(matches!(capture("SyncClipboard",trust),UpsertImageOutcome::AbsorbedSilent{..}));let row=store.get_by_id(id).unwrap().unwrap();assert_eq!(row.updated_at,time);assert_eq!(row.source_app,"PixPin.exe");assert_eq!(row.source_exe,"PixPin.exe");}
+        set_age(-90000);assert!(matches!(capture("SyncClipboard",SourceTrust::Relay),UpsertImageOutcome::UpdatedVisible{..}));
+        store.upsert_image_snapshot(&pixel,None,1,1,&hash,"pixpin.EXE","",SourceTrust::Authoritative).unwrap();assert_eq!(store.get_by_id(id).unwrap().unwrap().source_exe,"PixPin.exe");
+        capture("PixPin.exe",SourceTrust::Authoritative);
+        set_age(12000);assert!(matches!(capture("SyncClipboard",SourceTrust::Relay),UpsertImageOutcome::UpdatedVisible{..}));assert_eq!(store.get_by_id(id).unwrap().unwrap().source_app,"PixPin.exe");
+        for touch in [false,true]{let time=set_age(60000);clipboard::record_image_writeback(&hash,touch);assert!(matches!(capture("SyncClipboard",SourceTrust::Relay),UpsertImageOutcome::AbsorbedSilent{..}));assert_eq!(store.get_by_id(id).unwrap().unwrap().updated_at>time,touch);}assert_eq!(store.total_count(),1);
+        let pixel=[128,22,10,255];let hash=clipboard::compute_static_rgba_hash(1,1,&pixel);let UpsertImageOutcome::Inserted{id,..}=store.upsert_image_snapshot(&pixel,None,1,1,&hash,"SyncClipboard","",SourceTrust::Relay).unwrap()else{panic!()};assert_eq!(store.get_by_id(id).unwrap().unwrap().source_app,"SyncClipboard");
+    }
+    #[test]
+    fn migration_preserves_fts_authority_and_shared_files(){
+        let store=fixture();let root=store.data_dir();let (canonical,original,_)=store.upsert_image(&[3,5,7,255],None,1,1,"SyncClipboard").unwrap();let canonical_item=store.get_by_id(canonical).unwrap().unwrap();
+        let external=root.join("external.png");image::RgbaImage::from_pixel(1,1,image::Rgba([3,5,7,255])).save_with_format(&external,image::ImageFormat::WebP).unwrap();let duplicate=root.join("images/duplicate.png");fs::copy(&external,&duplicate).unwrap();
+        let conn=store.conn.lock().unwrap();conn.execute("UPDATE clips SET deleted_at=1,pinned=1,note='canonical note' WHERE id=?1",[canonical]).unwrap();
+        for (key,app,path,ocr) in [("legacy1","PixPin.exe",&external,"searchable OCR"),("legacy2","EcoPaste导入",&duplicate,"")]{conn.execute("INSERT INTO clips(kind,content,preview,hash,source_app,image_path,width,height,created_at,updated_at,ocr_text,note) VALUES('image',?1,'图片 1 × 1',?2,?3,?1,1,1,1,2,?4,'legacy note')",params![path.to_string_lossy(),key,app,ocr]).unwrap();}drop(conn);
+        let mut cache=HashMap::new();let (count,deleted)=store.run_phase_b_batch(14,&mut cache).unwrap();assert_eq!((count,deleted.len(),cache.len()),(2,2,1));let item=store.query("all","image","searchable",10).unwrap().0.remove(0);assert!(item.pinned);assert!(item.note.contains("canonical note"));assert_eq!(item.source_app,"PixPin.exe");assert_eq!(item.hash,canonical_item.hash);assert!(external.exists());assert!(Path::new(&item.image_path).exists());assert_eq!([duplicate,original].iter().filter(|p|p.exists()).count(),1);assert!(root.parent().unwrap().join("litepaste.pre_v06.db.bak").is_file());
+        store.conn.lock().unwrap().execute("INSERT INTO clips_fts(clips_fts,rank) VALUES('integrity-check',1)",[]).unwrap();assert_eq!(store.run_phase_b_batch(14,&mut cache).unwrap().0,0);
+        for finish_ocr in [true,false] {
+            let (id,_,_)=store.upsert_image(&[42,finish_ocr as u8,9,255],None,1,1,"Editor").unwrap();
+            store.conn.lock().unwrap().execute("UPDATE clips SET hash='pending', hash_ver=0 WHERE id=?1",[id]).unwrap();
+            assert_eq!(store.run_phase_b_batch(14,&mut cache).unwrap().0,0);
+            assert_eq!(store.get_by_id(id).unwrap().unwrap().hash,"pending");
+            if finish_ocr {store.update_ocr_text(id,"识别完成").unwrap();} else {store.conn.lock().unwrap().execute("UPDATE clips SET created_at=created_at-31000 WHERE id=?1",[id]).unwrap();}
+            assert!(store.run_phase_b_batch(14,&mut cache).unwrap().0>0);
+            assert_ne!(store.get_by_id(id).unwrap().unwrap().hash,"pending");
+        }
+    }
+    #[test]
+    fn phase_a_compares_pixels_and_repairs_missing_original() {
+        for (same,missing) in [(false,false),(true,false),(true,true)] {
+            let store=fixture();let root=store.data_dir();let temp=root.join("ClipboardTmp");fs::create_dir(&temp).unwrap();
+            let (first,original,_)=store.upsert_image(&[1,2,3,255],None,1,1,"PixPin.exe").unwrap();
+            if missing {fs::remove_file(&original).unwrap();store.conn.lock().unwrap().execute("UPDATE clips SET image_path=?1 WHERE id=?2",params![root.join("lost.png").to_string_lossy(),first]).unwrap();}
+            else {store.conn.lock().unwrap().execute("UPDATE clips SET hash='legacy',hash_ver=0 WHERE id=?1",[first]).unwrap();}
+            let path=temp.join("fresh.png");let color=if same{[1,2,3,255]}else{[3,2,1,255]};image::RgbaImage::from_pixel(1,1,image::Rgba(color)).save(&path).unwrap();
+            let second=store.upsert_files(&[path.to_string_lossy().into_owned()],"SyncClipboard").unwrap();store.conn.lock().unwrap().execute("UPDATE clips SET hash_ver=0 WHERE id=?1",[second]).unwrap();store.run_phase_a_fast_clean().unwrap();
+            let rows=store.query("all","image","",10).unwrap().0;assert_eq!(rows.len(),if same{1}else{2});assert!(rows.iter().any(|r|r.id==first));
+            if same {assert_eq!(Path::new(&rows[0].image_path),original);assert_eq!(image::open(original).unwrap().to_rgba8().into_raw(),color);}
+            else {let other=rows.iter().find(|r|r.id==second).unwrap();assert_eq!(image::open(&other.image_path).unwrap().to_rgba8().into_raw(),color);}
+        }
+    }
+    #[test]
+    fn phase_b_isolates_bad_files_and_retries_hot_collisions() {
+        let store=fixture();let root=store.data_dir();let (fresh,path,_)=store.upsert_image(&[90,60,30,255],None,1,1,"PixPin.exe").unwrap();
+        let insert=|hash:&str,path:&Path|{let conn=store.conn.lock().unwrap();conn.execute("INSERT INTO clips(kind,content,preview,hash,image_path,width,height,created_at,updated_at) VALUES('image',?1,'image',?2,?1,1,1,1,1)",params![path.to_string_lossy(),hash]).unwrap();conn.last_insert_rowid()};
+        let version=|id|store.conn.lock().unwrap().query_row("SELECT hash_ver FROM clips WHERE id=?1",[id],|r|r.get::<_,i64>(0)).unwrap();
+        let old=insert("legacy duplicate",&path);let bad=root.join("corrupt.png");fs::write(&bad,b"not an image").unwrap();let broken=insert("corrupt",&bad);let unreadable=insert("directory",&root);
+        let valid=root.join("distinct.png");image::RgbaImage::from_pixel(1,1,image::Rgba([8,7,6,255])).save(&valid).unwrap();let good=insert("valid",&valid);let another=insert("valid copy",&valid);
+        let mut cache=HashMap::new();assert_eq!(store.run_phase_b_batch(14,&mut cache).unwrap(),(4,vec![(another,good)]));assert_eq!((version(broken),version(unreadable),version(good)),(1,1,2));assert_eq!(version(old),0);assert_eq!(version(fresh),2);
+        assert_eq!(store.run_phase_b_batch(14,&mut cache).unwrap(),(0,vec![]));store.conn.lock().unwrap().execute("UPDATE clips SET created_at=1 WHERE id=?1",[fresh]).unwrap();
+        assert_eq!(store.run_phase_b_batch(14,&mut cache).unwrap(),(1,vec![(old,fresh)]));assert!(path.is_file());assert_eq!(store.run_phase_b_batch(14,&mut cache).unwrap(),(0,vec![]));
+    }
+    #[test]
+    fn snapshot_falls_back_to_data_directory() {
+        let store=fixture();let root=store.data_dir();let parent=root.parent().unwrap();fs::create_dir(parent.join("litepaste.pre_v06.db.bak.partial")).unwrap();
+        let conn=store.conn.lock().unwrap();store.pre_v06_snapshot(&conn).unwrap();store.pre_v06_snapshot(&conn).unwrap();
+        let backup=Connection::open(root.join("litepaste.pre_v06.db.bak")).unwrap();assert_eq!(backup.query_row("PRAGMA quick_check",[],|r|r.get::<_,String>(0)).unwrap(),"ok");
+    }
+    #[test]
+    fn phase_a_skips_new_shell_files_and_finishes_unchanged_legacy_previews() {
+        let store=fixture();let temp=store.data_dir().join("AppData/Local/Temp");fs::create_dir_all(&temp).unwrap();
+        let live=temp.join("diagram.png");image::RgbaImage::from_pixel(1,1,image::Rgba([10,20,30,255])).save(&live).unwrap();
+        let version=|id|store.conn.lock().unwrap().query_row("SELECT hash_ver FROM clips WHERE id=?1",[id],|row|row.get::<_,i64>(0)).unwrap();
+        let insert=|path:&Path|store.upsert_files(&[path.to_string_lossy().into_owned()],"explorer.exe").unwrap();
+        let existing=insert(&live);let gone=temp.join("gone.png");let missing=insert(&gone);assert_eq!((version(existing),version(missing)),(2,2));
+        store.conn.lock().unwrap().execute("UPDATE clips SET hash_ver=0,preview=content WHERE id=?1",[missing]).unwrap();
+        assert_eq!(insert(&gone),missing);assert_eq!(version(missing),2);
+        let legacy=insert(&store.data_dir().join("notes.txt"));store.conn.lock().unwrap().execute("UPDATE clips SET hash_ver=0 WHERE id=?1",[legacy]).unwrap();
+        assert_eq!(store.run_phase_a_fast_clean().unwrap(),1);assert_eq!(version(legacy),2);assert_eq!(store.run_phase_a_fast_clean().unwrap(),0);
+        for (id,path) in [(existing,live),(missing,gone)]{let item=store.get_by_id(id).unwrap().unwrap();assert_eq!(item.kind,"files");assert_eq!(Path::new(&item.content),path);assert_eq!(item.preview,path.file_name().unwrap().to_str().unwrap());}
+    }
+    #[test]
+    fn managed_cleanup_checks_soft_deleted_same_name_aliases() {
+        let store=fixture();let (id,path,_)=store.upsert_image(&[11,22,33,255],None,1,1,"Editor").unwrap();
+        let name=path.file_name().unwrap().to_str().unwrap();let relative=format!("images/{}",name.to_uppercase());
+        store.conn.lock().unwrap().execute("UPDATE clips SET image_path=?1,deleted_at=1 WHERE id=?2",params![relative,id]).unwrap();
+        store.remove_managed_file(path.to_str().unwrap());assert!(path.is_file());
+        let other=store.data_dir().join(name);fs::copy(&path,&other).unwrap();store.conn.lock().unwrap().execute("UPDATE clips SET image_path=?1 WHERE id=?2",params![other.to_string_lossy(),id]).unwrap();
+        store.remove_managed_file(path.to_str().unwrap());assert!(!path.exists());assert!(other.is_file());
+    }
+    #[test]
+    fn phase_a_cleans_only_unprotected_ephemeral_images() {
+        let store=fixture(); let root=store.data_dir();let temp=root.join("ClipboardTmp");fs::create_dir(&temp).unwrap();
+        let insert=|path:&Path| {
+            let content=format!("\r\n  {}  \r\n",path.display());
+            let id=store.upsert_files(std::slice::from_ref(&content),"Explorer").unwrap();
+            store.conn.lock().unwrap().execute("UPDATE clips SET preview=?1,hash_ver=0 WHERE id=?2",params![content,id]).unwrap();id
+        };
+        let missing=insert(&temp.join("gone.png"));let orphan=root.join("images/gone_thumb.png");fs::write(&orphan,b"unused").unwrap();
+        store.conn.lock().unwrap().execute("UPDATE clips SET thumb_path=?1 WHERE id=?2",params![orphan.to_string_lossy(),missing]).unwrap();
+        let noted=insert(&temp.join("noted.png"));store.update_note(noted,"保留").unwrap();
+        let pinned=insert(&temp.join("pinned.png"));store.toggle_pin(pinned).unwrap();
+        let ordinary=root.join("drawing.apng");let live=temp.join("live.png");
+        let pixels=image::RgbaImage::from_pixel(2,3,image::Rgba([20,100,180,255]));pixels.save_with_format(&ordinary,image::ImageFormat::Png).unwrap();pixels.save(&live).unwrap();
+        let file=insert(&ordinary);let thumb=store.ensure_thumb_for_item(&store.get_by_id(file).unwrap().unwrap()).unwrap();
+        let promoted=insert(&live);store.run_phase_a_fast_clean().unwrap();
+        assert!(root.parent().unwrap().join("litepaste.pre_v06.db.bak").is_file());assert!(store.get_by_id(missing).unwrap().is_none());assert!(!orphan.exists());
+        for (id,name) in [(noted,"noted.png"),(pinned,"pinned.png")] {let row=store.get_by_id(id).unwrap().unwrap();assert_eq!((row.kind.as_str(),row.preview.as_str()),("files",name));}
+        let row=store.get_by_id(file).unwrap().unwrap();assert_eq!((row.kind.as_str(),row.preview.as_str()),("files","drawing.apng"));assert_eq!(Path::new(&row.thumb_path),thumb);assert!(thumb.is_file());
+        let row=store.get_by_id(promoted).unwrap().unwrap();assert_eq!(row.kind,"image");assert!(Path::new(&row.image_path).starts_with(root.join("images")));assert_eq!(fs::read(row.image_path).unwrap(),fs::read(live).unwrap());
+        assert_eq!(store.conn.lock().unwrap().query_row("SELECT hash_ver FROM clips WHERE id=?1",[promoted],|r|r.get::<_,i64>(0)).unwrap(),2);
+    }
+    #[test]
+    fn ecopaste_files_skip_missing_promote_live_and_preserve_real_files() {
+        let store=fixture();let root=store.data_dir().join("legacy");let temp=root.join("ClipboardTmp");fs::create_dir_all(&temp).unwrap();
+        let source=Connection::open(root.join("EcoPaste.db")).unwrap();source.execute_batch("CREATE TABLE history(type TEXT,value TEXT,search TEXT,width INTEGER,height INTEGER,favorite INTEGER,createTime TEXT,note TEXT,subtype TEXT)").unwrap();
+        let live=temp.join("live.png");let ordinary=root.join("real.png");let pixels=image::RgbaImage::from_pixel(3,2,image::Rgba([90,20,30,255]));pixels.save(&live).unwrap();pixels.save(&ordinary).unwrap();
+        for path in [&temp.join("gone.png"),&live,&ordinary] {let value=serde_json::to_string(&[path.to_string_lossy()]).unwrap();source.execute("INSERT INTO history VALUES('files',?1,'',0,0,0,'2025-01-01','','')",[value]).unwrap();}
+        for (name,favorite,note) in [("noted.png",0,"keep note"),("star.png",1,""),("opaque.png",0,"")] {
+            let path=temp.join(name);if name=="opaque.png" {fs::write(&path,b"undecodable").unwrap();}let value=serde_json::to_string(&[path.to_string_lossy()]).unwrap();
+            source.execute("INSERT INTO history VALUES('files',?1,'',0,0,?2,'2025-01-01',?3,'')",params![value,favorite,note]).unwrap();
+        }drop(source);
+        let report=store.import_ecopaste_at(&root,false).unwrap();assert_eq!((report.imported,report.skipped),(5,1));
+        let rows=store.query("all","","",10).unwrap().0;let file=|name:&str|rows.iter().find(|row|row.kind=="files" && row.preview==name).unwrap();assert_eq!(file("noted.png").note,"keep note");assert!(file("star.png").pinned);file("real.png");file("opaque.png");
+        let img=rows.iter().find(|row|row.kind=="image").unwrap();assert_eq!(img.hash,clipboard::compute_static_rgba_hash(3,2,pixels.as_raw()));assert_eq!(fs::read(&img.image_path).unwrap(),fs::read(&live).unwrap());assert!(Path::new(&img.image_path).starts_with(store.data_dir().join("images")));
+        assert_eq!(store.conn.lock().unwrap().query_row("SELECT hash_ver FROM clips WHERE id=?1",[img.id],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert!(img.thumb_path.is_empty());clipboard::record_image_writeback(&img.hash,false);
+        assert!(matches!(store.upsert_image_snapshot(pixels.as_raw(),None,3,2,&img.hash,"SyncClipboard","",SourceTrust::Relay).unwrap(),UpsertImageOutcome::AbsorbedSilent{..}));
+        assert_eq!(store.get_by_id(img.id).unwrap().unwrap().updated_at,img.updated_at);
+    }
     #[test]
     fn rich_payloads_stay_cold_and_follow_deletion() {
         let store=fixture();

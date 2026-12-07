@@ -1,5 +1,14 @@
 # 更新记录
 
+## 0.6.0
+
+- 新增混合三引擎自定义 OCR 体系：默认随包附带官方 `onnxruntime.dll 1.22.0` 与 `PP-OCRv5 Mobile` 模型（缺失或异常时无缝回退 Windows 原生 OCR），同时支持 OpenAI 兼容 Vision 接口（本地 Ollama / LM Studio 与云端多模态模型）。
+- 外置隔离 `litepaste.exe --ocr-worker` 子进程架构：队列空闲 30 秒自动退出归零推理内存，绑定 Win32 `JobObject` 防异常退出残留，主进程继续满足静息 PrivateBytes < 35 MiB、峰值 WorkingSet < 75 MiB 门禁。
+- 支持自定义 PP-OCRv4/v5 模型文件夹（自动匹配 `*det*.onnx` / `*rec*.onnx` / `*cls|ori*.onnx` / `*dict|keys*.txt` 与可选 `model.json` 覆盖，含符号链接/路径穿越防护），高级项兼容挂载外部 `RapidOCR-json.exe`。
+- Vision 接口支持本地回环直连与公网强制 HTTPS、禁用重定向防凭证泄露、自定义 Prompt 与「仅预览页手动触发 / 自动后台识别」隐私切换；API Key 通过 Windows DPAPI 原子加密存于 `data/` 之外，不随明文备份导出；显式 Vision 识别失败不混入低阶引擎结果，支持在预览页一键重试。
+- 图片详情预览页新增 OCR 状态栏与「复制文字 / 重新识别」操作，设置页新增引擎切换卡与「一键自检」；截图识别命中敏感凭据时同步联动 `is_sensitive` 保护。
+- 优化图片去重与历史迁移（`hash_ver` 两阶段平滑清理与备份恢复路径重映射），不新增任何第三方 Cargo crate，仅开启已有 `windows 0.58` 的 `Win32_System_JobObjects` 特性。
+
 ## 0.5.0
 
 - 新增流式 ZIP / Argon2id + XChaCha20-Poly1305 加密备份，64 KiB 分帧、完整性终止帧及临时文件清理。

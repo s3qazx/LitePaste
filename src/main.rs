@@ -59,7 +59,7 @@ fn start_thumbnail_worker(storage: Storage, weak: slint::Weak<AppWindow>, visibl
         while let Ok(item) = rx.recv() {
             let generation = storage.generation();
             let current = storage.get_by_id(item.id).ok().flatten();
-            let path = current.as_ref().and_then(|current| storage.ensure_thumb_for_item(current));
+            let path = current.as_ref().filter(|item| can_show_thumbnail(item)).and_then(|item| storage.ensure_thumb_for_item(item));
             let icon = current.as_ref().and_then(|current| storage.ensure_app_icon(&current.source_exe));
             let weak = weak.clone();
             let visible = visible.clone();
@@ -212,19 +212,15 @@ fn extract_match_snippet(content: &str, ocr_text: &str, keyword: &str) -> Option
 }
 
 /// 检测文件类记录引用的本地路径是否已全部失效（跳过 UNC 网络路径防止阻塞 UI）
-fn check_files_missing(content: &str) -> bool {
-    let mut has_any = false;
-    for raw in content.lines() {
-        let p = raw.trim();
-        if p.is_empty() {
-            continue;
-        }
-        has_any = true;
-        if p.starts_with(r"\\") || Path::new(p).exists() {
-            return false;
-        }
+fn file_status(content:&str)->(bool,bool) {
+    let (mut has_any,mut any_present_or_unc,mut reveal)=(false,false,false);
+    for value in content.lines().map(str::trim).filter(|p|!p.is_empty()) {
+        has_any=true;
+        if value.starts_with(r"\\") || value.starts_with("//") {any_present_or_unc=true;continue;}
+        let path=Path::new(value);
+        if path.exists(){any_present_or_unc=true;if path.is_absolute(){reveal=true;break;}}
     }
-    has_any
+    (has_any && !any_present_or_unc,reveal)
 }
 
 fn compute_ext_action(item: &ClipItem) -> &'static str {
@@ -283,6 +279,12 @@ fn bind_group_callbacks(app: &AppWindow, storage: &Storage, settings: &Arc<Mutex
 }
 
 /// 将存储层 ClipItem 映射为 Slint UI 卡片模型（带缩略图内存缓存、搜索词高亮、色块与失效检测）
+fn can_show_thumbnail(item: &ClipItem) -> bool {
+    if item.kind=="image" {return true;}
+    let mut paths=item.content.lines().map(str::trim).filter(|p|!p.is_empty());
+    item.kind=="files" && paths.next().is_some_and(|p|!p.starts_with(r"\\") && !p.starts_with("//") && clipboard::is_image_file_path(p)) && paths.next().is_none()
+}
+
 fn to_card_data(item: &ClipItem, keyword: &str) -> ClipCardData {
     let mut meta = match item.kind.as_str() {
         "image" => format!("图片 · {}×{}",item.width,item.height),
@@ -295,7 +297,8 @@ fn to_card_data(item: &ClipItem, keyword: &str) -> ClipCardData {
     if !item.source_exe.is_empty() && cached_icon.is_none() { queue_thumbnail(item); }
     let app_icon = cached_icon.flatten();
 
-    let (has_thumb, thumb) = if item.kind == "image" || item.kind == "files" {
+    let (file_missing,reveal)=if item.kind=="files" {file_status(&item.content)} else {(false,false)};
+    let (has_thumb, thumb) = if !file_missing && can_show_thumbnail(item) {
         let cached = THUMB_CACHE.with(|c| c.borrow().get(&item.id).cloned());
         if let Some(img) = cached {
             (true, img)
@@ -324,11 +327,6 @@ fn to_card_data(item: &ClipItem, keyword: &str) -> ClipCardData {
         (false, Color::from_argb_u8(0, 0, 0, 0))
     };
 
-    let file_missing = if item.kind == "files" {
-        check_files_missing(&item.content)
-    } else {
-        false
-    };
 
     let ocr_flat: String = item
         .ocr_text
@@ -374,8 +372,35 @@ fn to_card_data(item: &ClipItem, keyword: &str) -> ClipCardData {
         time_text: SharedString::from(format_relative_time(item.updated_at)),
         is_sensitive:item.is_sensitive,
         pinned: item.pinned,
-        top_pinned:item.top_pinned, group_id:item.group_id as i32, group_name:item.group_name.clone().into(), ext_action:compute_ext_action(item).into(),
+        top_pinned:item.top_pinned, group_id:item.group_id as i32, group_name:item.group_name.clone().into(), ext_action:if item.kind=="files" {if reveal {"reveal_file"}else{""}} else {compute_ext_action(item)}.into(),
     }
+}
+
+static OCR_ERRORS: std::sync::OnceLock<Mutex<std::collections::HashMap<(u64, i64), String>>> =
+    std::sync::OnceLock::new();
+static OCR_PENDING_MANUAL: std::sync::OnceLock<Mutex<std::collections::HashMap<(u64, i64), u64>>> =
+    std::sync::OnceLock::new();
+static OCR_REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn ocr_errors_map() -> &'static Mutex<std::collections::HashMap<(u64, i64), String>> {
+    OCR_ERRORS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn ocr_pending_manual_map() -> &'static Mutex<std::collections::HashMap<(u64, i64), u64>> {
+    OCR_PENDING_MANUAL.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn clear_ocr_runtime_maps() {
+    if let Ok(mut errs) = ocr_errors_map().lock() {
+        errs.clear();
+    }
+    if let Ok(mut pending) = ocr_pending_manual_map().lock() {
+        pending.clear();
+    }
+}
+
+fn app_config_dir_or_fallback() -> std::path::PathBuf {
+    Storage::app_config_dir().unwrap_or_else(|_| std::env::temp_dir().join("LitePaste-config"))
 }
 
 /// 将 AppSettings 同步到 Slint UI 属性
@@ -397,6 +422,14 @@ fn sync_settings_to_ui(win: &AppWindow, s: &AppSettings) {
     win.set_set_show_all(s.show_all_on_show);
     win.set_set_auto_paste(SharedString::from(s.auto_paste.as_str()));
     win.set_set_enable_ocr(s.enable_ocr);
+    win.set_set_ocr_backend(s.ocr_backend.as_str().into());
+    win.set_set_ocr_model_dir(s.ocr_model_dir.as_str().into());
+    win.set_set_ocr_rapidocr_exe(s.ocr_rapidocr_exe.as_str().into());
+    win.set_set_ocr_vision_url(s.ocr_vision_url.as_str().into());
+    win.set_set_ocr_vision_model(s.ocr_vision_model.as_str().into());
+    win.set_set_ocr_vision_prompt(s.ocr_vision_prompt.as_str().into());
+    win.set_set_ocr_vision_auto(s.ocr_vision_auto);
+    win.set_set_ocr_has_api_key(secrets::has_ocr_api_key(&app_config_dir_or_fallback()));
     win.set_set_wake_hotkey(s.wake_hotkey.as_str().into());win.set_set_settings_hotkey(s.settings_hotkey.as_str().into());
     win.set_set_copy_sound(s.copy_sound);win.set_set_run_admin(s.run_as_admin);win.set_set_auto_update(s.auto_check_update);
     win.set_is_admin(win_hooks::is_current_process_elevated());win.set_version_label(concat!("v",env!("CARGO_PKG_VERSION")).into());
@@ -483,6 +516,7 @@ fn hide_and_trim(
     win.set_group_bar_open(false);
     win.set_note_editing(false);
     win.set_settings_open(false);
+    win.set_set_ocr_vision_key_input("".into());
     win.set_preview_image(Image::default());
     is_visible.store(false, Ordering::SeqCst);
     win_hooks::set_panel_visible(false);
@@ -694,6 +728,43 @@ fn bind_delete_callbacks(app: &AppWindow, storage: &Storage, settings: &Arc<Mute
     });
 }
 
+fn populate_preview(win:&AppWindow,st:&Storage,item:&ClipItem){
+    win.set_note_editing(false);
+    win.set_preview_note(item.note.clone().into());
+    win.set_preview_id(item.id as i32);
+    win.set_preview_kind(SharedString::from(item.kind.as_str()));
+    win.set_preview_meta(SharedString::from(format_item_meta(item)));
+    let (html,rtf)=st.get_rich_payload(item.id).unwrap_or_default();
+    win.set_preview_source_mode(false);
+    win.set_preview_rich_source(String::from_utf8_lossy(if !html.is_empty() {&html} else {&rtf}).as_ref().into());
+    win.set_preview_body(if !html.is_empty() {content::format_html_readable(&html).into()} else {item.content.as_str().into()});
+    let gen = st.generation();
+    win.set_preview_ocr(SharedString::from(item.ocr_text.as_str()));
+    let is_busy = ocr_pending_manual_map()
+        .lock()
+        .ok()
+        .is_some_and(|m| m.contains_key(&(gen, item.id)));
+    win.set_preview_ocr_busy(is_busy);
+    let err_status = if is_busy {
+        "正在使用当前引擎识别文字…".to_string()
+    } else {
+        ocr_errors_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(gen, item.id)).cloned())
+            .unwrap_or_default()
+    };
+    win.set_preview_ocr_status(SharedString::from(err_status.as_str()));
+    let image=Storage::resolve_image_source_path(item).and_then(|path| {
+        Image::load_from_path(&path).ok().or_else(|| {
+            let rgba=image::ImageReader::open(&path).ok()?.with_guessed_format().ok()?.decode().ok()?.into_rgba8();
+            Some(Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(),rgba.width(),rgba.height())))
+        })
+    });
+    win.set_preview_has_image(image.is_some());
+    win.set_preview_image(image.unwrap_or_default());
+    win.set_preview_open(true);
+}
 fn bind_card_geometry(app: &AppWindow) {
     let geometry_weak = app.as_weak();
     app.on_card_geometry(move |index, x, y, width, height| {
@@ -713,6 +784,11 @@ fn bind_card_geometry(app: &AppWindow) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 0. 外置离线 OCR Worker 子进程模式：在单实例与 UI 初始化前拦截，保证零窗口与零句柄污染
+    if std::env::args().nth(1).as_deref() == Some("--ocr-worker") {
+        return ocr::worker::run_stdio_worker();
+    }
+
     // 1. 单实例保护：若已有实例在后台运行，直接唤醒已有窗口并退出
     let Some(_instance_guard) = win_hooks::acquire_single_instance() else {
         return Ok(());
@@ -762,25 +838,188 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let prev_hwnd = Arc::new(AtomicIsize::new(0));
     let is_visible = Arc::new(AtomicBool::new(true));
+    {let weak=app_weak.clone();let st=storage.clone();let visible=is_visible.clone();
+        storage.spawn_phase_b_worker(move |generation,pairs|{let weak=weak.clone();let st=st.clone();let visible=visible.clone();
+            let _=slint::invoke_from_event_loop(move ||{if st.generation()!=generation{return;}
+                for &(loser,winner) in &pairs {remove_thumb_cache(loser);remove_thumb_cache(winner);}
+                if let Some(win)=weak.upgrade(){let winner_for=|id:i64|pairs.iter().find(|&&(loser,winner)|loser==id || winner==id).map(|pair|pair.1);
+                    if visible.load(Ordering::Relaxed){let selected=win.get_items().row_data(win.get_selected_index() as usize).map(|card|winner_for(card.id as i64).unwrap_or(card.id as i64));
+                        refresh_ui_list(&win,&st);let model=win.get_items();if let Some(index)=(0..model.row_count()).find(|&i|model.row_data(i).is_some_and(|card|Some(card.id as i64)==selected)){win.set_selected_index(index as i32);}}
+                    if win.get_preview_open(){if let Some(id)=winner_for(win.get_preview_id() as i64){if let Ok(Some(item))=st.get_by_id(id){populate_preview(&win,&st,&item);}}}
+                }
+            });
+        });
+    }
     start_thumbnail_worker(storage.clone(), app_weak.clone(), is_visible.clone());
     let pin_window = Arc::new(AtomicBool::new(false));
     let last_show_ms = Arc::new(AtomicI64::new(Local::now().timestamp_millis()));
 
-    // 2. 启动离线 OCR 后台工作线程（识别完自动回写 SQLite 并刷新界面）
+    // 2. 启动三引擎 OCR 后台调度线程（外置离线 Worker 空闲 30s 自动退出，识别完回写 SQLite 并联动凭据扫描）
+    let ocr_config_dir = app_config_dir_or_fallback();
     let ocr_storage = storage.clone();
+    let ocr_cfg_state = settings.clone();
     let ocr_weak = app_weak.clone();
     let ocr_vis = is_visible.clone();
-    let ocr_tx = ocr::spawn_ocr_worker(move |clip_id, generation, text| {
-        if ocr_storage.update_ocr_current(clip_id, &text, generation).is_ok() && ocr_vis.load(Ordering::Relaxed) {
-            let st = ocr_storage.clone();
-            let weak = ocr_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(win) = weak.upgrade() {
-                    refresh_ui_list(&win, &st);
+    let ocr_tx = ocr::spawn_ocr_supervisor(
+        ocr::OcrConfig::from_settings(&initial_settings, ocr_config_dir.clone()),
+        move |event| match event {
+            ocr::OcrEvent::ClipSucceeded {
+                clip_id,
+                generation,
+                text,
+                engine_label,
+                manual,
+                request_id,
+            } => {
+                // 无论写库是否成功，先检查并清理当前匹配的手动重识任务，防止按钮永久卡死“识别中”
+                let still_has_newer_manual = if manual {
+                    ocr_pending_manual_map()
+                        .lock()
+                        .ok()
+                        .map(|mut m| {
+                            if m.get(&(generation, clip_id)) == Some(&request_id) {
+                                m.remove(&(generation, clip_id));
+                                false
+                            } else {
+                                m.contains_key(&(generation, clip_id))
+                            }
+                        })
+                        .unwrap_or(false)
+                } else {
+                    ocr_pending_manual_map()
+                        .lock()
+                        .ok()
+                        .is_some_and(|m| m.contains_key(&(generation, clip_id)))
+                };
+                if !manual && still_has_newer_manual {
+                    // 用户已针对该图发起手动重识，旧自动任务不覆盖最新状态
+                    return;
                 }
-            });
-        }
-    });
+                if let Ok(mut errs) = ocr_errors_map().lock() {
+                    errs.remove(&(generation, clip_id));
+                }
+                let mark_sensitive = ocr_cfg_state
+                    .lock()
+                    .map(|s| s.secret_policy != "off")
+                    .unwrap_or(true)
+                    && secrets::contains_secret(&text);
+                let write_res =
+                    ocr_storage.update_ocr_with_sensitivity(clip_id, &text, generation, mark_sensitive);
+                let should_notify_ui = ocr_vis.load(Ordering::Relaxed) || manual;
+                if should_notify_ui {
+                    let st = ocr_storage.clone();
+                    let weak = ocr_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = weak.upgrade() {
+                            match write_res {
+                                Ok(()) => {
+                                    refresh_ui_list(&win, &st);
+                                    if win.get_preview_open()
+                                        && win.get_preview_id() == clip_id as i32
+                                        && !still_has_newer_manual
+                                    {
+                                        win.set_preview_ocr(SharedString::from(text.as_str()));
+                                        win.set_preview_ocr_busy(false);
+                                        let status = if text.is_empty() {
+                                            format!("未检出文字（{engine_label}）")
+                                        } else {
+                                            format!("已识别（{engine_label}）")
+                                        };
+                                        win.set_preview_ocr_status(status.as_str().into());
+                                        if manual {
+                                            win.set_status_hint(status.into());
+                                        }
+                                    } else if manual {
+                                        win.set_status_hint(
+                                            format!("已重新识别（{engine_label}）").into(),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    if win.get_preview_open()
+                                        && win.get_preview_id() == clip_id as i32
+                                        && !still_has_newer_manual
+                                    {
+                                        win.set_preview_ocr_busy(false);
+                                        win.set_preview_ocr_status(format!("保存结果失败：{e}").into());
+                                    }
+                                    if manual {
+                                        win.set_status_hint(format!("保存识别结果失败：{e}").into());
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            ocr::OcrEvent::ClipFailed {
+                clip_id,
+                generation,
+                error,
+                manual,
+                request_id,
+            } => {
+                let still_has_newer_manual = if manual {
+                    ocr_pending_manual_map()
+                        .lock()
+                        .ok()
+                        .map(|mut m| {
+                            if m.get(&(generation, clip_id)) == Some(&request_id) {
+                                m.remove(&(generation, clip_id));
+                                false
+                            } else {
+                                m.contains_key(&(generation, clip_id))
+                            }
+                        })
+                        .unwrap_or(false)
+                } else {
+                    ocr_pending_manual_map()
+                        .lock()
+                        .ok()
+                        .is_some_and(|m| m.contains_key(&(generation, clip_id)))
+                };
+                if !manual && still_has_newer_manual {
+                    return;
+                }
+                let same_gen = ocr_storage.generation() == generation;
+                let msg = format!("识别失败：{error}");
+                if same_gen {
+                    if let Ok(mut errs) = ocr_errors_map().lock() {
+                        errs.insert((generation, clip_id), msg.clone());
+                    }
+                }
+                if ocr_vis.load(Ordering::Relaxed) || manual {
+                    let weak = ocr_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = weak.upgrade() {
+                            if win.get_preview_open()
+                                && win.get_preview_id() == clip_id as i32
+                                && !still_has_newer_manual
+                            {
+                                win.set_preview_ocr_busy(false);
+                                if same_gen {
+                                    win.set_preview_ocr_status(msg.as_str().into());
+                                }
+                            }
+                            if manual && same_gen {
+                                win.set_status_hint(msg.into());
+                            }
+                        }
+                    });
+                }
+            }
+            ocr::OcrEvent::SelfTestFinished { summary } => {
+                let weak = ocr_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak.upgrade() {
+                        win.set_ocr_test_busy(false);
+                        win.set_ocr_test_status(summary.as_str().into());
+                        win.set_status_hint(summary.into());
+                    }
+                });
+            }
+        },
+    );
 
     refresh_ui_list(&app, &storage);
 
@@ -1116,16 +1355,257 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let st = storage.clone();
         let cfg = settings.clone();
         let weak = app_weak.clone();
+        let ocr_ctrl = ocr_tx.clone();
+        let cfg_dir = ocr_config_dir.clone();
         app.on_toggle_enable_ocr(move || {
             if let Ok(mut s) = cfg.lock() {
                 s.enable_ocr = !s.enable_ocr;
                 let _ = st.save_settings(&s);
+                ocr_ctrl.update_config(ocr::OcrConfig::from_settings(&s, cfg_dir.clone()));
                 if let Some(win) = weak.upgrade() {
                     win.set_set_enable_ocr(s.enable_ocr);
-    win.set_set_wake_hotkey(s.wake_hotkey.as_str().into());win.set_set_settings_hotkey(s.settings_hotkey.as_str().into());
-    win.set_set_copy_sound(s.copy_sound);win.set_set_run_admin(s.run_as_admin);win.set_set_auto_update(s.auto_check_update);
-    win.set_is_admin(win_hooks::is_current_process_elevated());win.set_version_label(concat!("v",env!("CARGO_PKG_VERSION")).into());
                 }
+            }
+        });
+    }
+    // 自定义 OCR 引擎配置、DPAPI 密钥存取、自检与预览页重识回调
+    {
+        let st = storage.clone();
+        let cfg = settings.clone();
+        let weak = app_weak.clone();
+        let ocr_ctrl = ocr_tx.clone();
+        let cfg_dir = ocr_config_dir.clone();
+        app.on_change_ocr_backend(move |backend| {
+            let next_backend = match backend.as_str() {
+                "win_native" | "openai_vision" => backend.to_string(),
+                _ => "local_onnx".to_string(),
+            };
+            if let Ok(mut s) = cfg.lock() {
+                s.ocr_backend = next_backend.clone();
+                let _ = st.save_settings(&s);
+                ocr_ctrl.update_config(ocr::OcrConfig::from_settings(&s, cfg_dir.clone()));
+            }
+            if let Some(win) = weak.upgrade() {
+                win.set_set_ocr_backend(next_backend.into());
+                win.set_ocr_test_status("".into());
+            }
+        });
+    }
+    {
+        let st = storage.clone();
+        let cfg = settings.clone();
+        let weak = app_weak.clone();
+        let vis = is_visible.clone();
+        let last_show = last_show_ms.clone();
+        let ocr_ctrl = ocr_tx.clone();
+        let cfg_dir = ocr_config_dir.clone();
+        app.on_pick_ocr_model_dir(move || {
+            let Some(win) = weak.upgrade() else { return; };
+            vis.store(false, Ordering::Relaxed);
+            win_hooks::set_panel_visible(false);
+            let _ = win.hide();
+            let picked = clipboard::choose_ocr_model_directory();
+            last_show.store(Local::now().timestamp_millis(), Ordering::Relaxed);
+            let _ = win.show();
+            vis.store(true, Ordering::Relaxed);
+            win_hooks::set_panel_visible(true);
+            let show_tb = cfg.lock().map(|s| s.show_taskbar_icon).unwrap_or(false);
+            win_hooks::style_and_focus_ui_window(show_tb, true);
+            match picked {
+                Ok(Some(path)) => match ocr::model_dir::resolve_model_dir(&path) {
+                    Ok(_) => {
+                        let text = path.to_string_lossy().to_string();
+                        if let Ok(mut s) = cfg.lock() {
+                            s.ocr_model_dir = text.clone();
+                            let _ = st.save_settings(&s);
+                            ocr_ctrl.update_config(ocr::OcrConfig::from_settings(&s, cfg_dir.clone()));
+                        }
+                        win.set_set_ocr_model_dir(text.into());
+                        win.set_ocr_test_status("".into());
+                        win.set_status_hint("已切换自定义 ONNX 模型目录".into());
+                    }
+                    Err(e) => {
+                        win.set_ocr_test_status(format!("校验失败：{e}").into());
+                        win.set_status_hint(e.into());
+                    }
+                },
+                Ok(None) => {}
+                Err(e) => win.set_status_hint(e.into()),
+            }
+        });
+    }
+    {
+        let st = storage.clone();
+        let cfg = settings.clone();
+        let weak = app_weak.clone();
+        let ocr_ctrl = ocr_tx.clone();
+        let cfg_dir = ocr_config_dir.clone();
+        app.on_reset_ocr_model_dir(move || {
+            if let Ok(mut s) = cfg.lock() {
+                s.ocr_model_dir.clear();
+                let _ = st.save_settings(&s);
+                ocr_ctrl.update_config(ocr::OcrConfig::from_settings(&s, cfg_dir.clone()));
+            }
+            if let Some(win) = weak.upgrade() {
+                win.set_set_ocr_model_dir("".into());
+                win.set_ocr_test_status("".into());
+                win.set_status_hint("✓ 已恢复随包默认 PP-OCRv5 模型目录".into());
+            }
+        });
+    }
+    {
+        let st = storage.clone();
+        let cfg = settings.clone();
+        let weak = app_weak.clone();
+        let vis = is_visible.clone();
+        let last_show = last_show_ms.clone();
+        let ocr_ctrl = ocr_tx.clone();
+        let cfg_dir = ocr_config_dir.clone();
+        app.on_pick_ocr_rapidocr_exe(move || {
+            let Some(win) = weak.upgrade() else { return; };
+            vis.store(false, Ordering::Relaxed);
+            win_hooks::set_panel_visible(false);
+            let _ = win.hide();
+            let picked = clipboard::choose_rapidocr_executable();
+            last_show.store(Local::now().timestamp_millis(), Ordering::Relaxed);
+            let _ = win.show();
+            vis.store(true, Ordering::Relaxed);
+            win_hooks::set_panel_visible(true);
+            let show_tb = cfg.lock().map(|s| s.show_taskbar_icon).unwrap_or(false);
+            win_hooks::style_and_focus_ui_window(show_tb, true);
+            match picked {
+                Ok(Some(path)) => {
+                    let text = path.to_string_lossy().to_string();
+                    if text.starts_with(r"\\") || text.starts_with("//") {
+                        win.set_status_hint("安全限制：外部引擎禁止选择网络 UNC 路径".into());
+                        return;
+                    }
+                    if let Ok(mut s) = cfg.lock() {
+                        s.ocr_rapidocr_exe = text.clone();
+                        let _ = st.save_settings(&s);
+                        ocr_ctrl.update_config(ocr::OcrConfig::from_settings(&s, cfg_dir.clone()));
+                    }
+                    win.set_set_ocr_rapidocr_exe(text.into());
+                    win.set_ocr_test_status("".into());
+                    win.set_status_hint("已配置外部 RapidOCR-json.exe".into());
+                }
+                Ok(None) => {}
+                Err(e) => win.set_status_hint(e.into()),
+            }
+        });
+    }
+    {
+        let st = storage.clone();
+        let cfg = settings.clone();
+        let weak = app_weak.clone();
+        let ocr_ctrl = ocr_tx.clone();
+        let cfg_dir = ocr_config_dir.clone();
+        app.on_clear_ocr_rapidocr_exe(move || {
+            if let Ok(mut s) = cfg.lock() {
+                s.ocr_rapidocr_exe.clear();
+                let _ = st.save_settings(&s);
+                ocr_ctrl.update_config(ocr::OcrConfig::from_settings(&s, cfg_dir.clone()));
+            }
+            if let Some(win) = weak.upgrade() {
+                win.set_set_ocr_rapidocr_exe("".into());
+                win.set_ocr_test_status("".into());
+                win.set_status_hint("✓ 已切回内置 --ocr-worker".into());
+            }
+        });
+    }
+    {
+        let st = storage.clone();
+        let cfg = settings.clone();
+        let ocr_ctrl = ocr_tx.clone();
+        let cfg_dir = ocr_config_dir.clone();
+        app.on_save_ocr_vision(move |url, model, prompt, auto| {
+            if let Ok(mut s) = cfg.lock() {
+                s.ocr_vision_url = url.trim().to_string();
+                s.ocr_vision_model = model.trim().to_string();
+                s.ocr_vision_prompt = prompt.trim().to_string();
+                s.ocr_vision_auto = auto;
+                let _ = st.save_settings(&s);
+                ocr_ctrl.update_config(ocr::OcrConfig::from_settings(&s, cfg_dir.clone()));
+            }
+        });
+    }
+    {
+        let weak = app_weak.clone();
+        let cfg_dir = ocr_config_dir.clone();
+        app.on_save_ocr_api_key(move |key| {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                if let Some(win) = weak.upgrade() {
+                    win.set_status_hint("请先输入 API Key，或点击“清除”移除已有密钥".into());
+                }
+                return;
+            }
+            let res = secrets::save_ocr_api_key(&cfg_dir, trimmed);
+            if let Some(win) = weak.upgrade() {
+                win.set_set_ocr_vision_key_input("".into());
+                win.set_set_ocr_has_api_key(secrets::has_ocr_api_key(&cfg_dir));
+                win.set_status_hint(match res {
+                    Ok(()) => "✓ API Key 已通过 Windows DPAPI 本机加密保存".into(),
+                    Err(e) => e.into(),
+                });
+            }
+        });
+    }
+    {
+        let weak = app_weak.clone();
+        let cfg_dir = ocr_config_dir.clone();
+        app.on_clear_ocr_api_key(move || {
+            let res = secrets::save_ocr_api_key(&cfg_dir, "");
+            if let Some(win) = weak.upgrade() {
+                win.set_set_ocr_vision_key_input("".into());
+                win.set_set_ocr_has_api_key(secrets::has_ocr_api_key(&cfg_dir));
+                win.set_status_hint(match res {
+                    Ok(()) => "✓ 已清除本机加密保存的 OCR API Key".into(),
+                    Err(e) => e.into(),
+                });
+            }
+        });
+    }
+    {
+        let weak = app_weak.clone();
+        let ocr_ctrl = ocr_tx.clone();
+        app.on_run_ocr_self_test(move || {
+            if let Some(win) = weak.upgrade() {
+                win.set_ocr_test_busy(true);
+                win.set_ocr_test_status("正在执行 OCR 引擎自检…".into());
+            }
+            ocr_ctrl.run_self_test();
+        });
+    }
+    {
+        let st = storage.clone();
+        let weak = app_weak.clone();
+        let ocr_ctrl = ocr_tx.clone();
+        app.on_retry_preview_ocr(move |id| {
+            let Some(win) = weak.upgrade() else { return; };
+            let gen = st.generation();
+            if ocr_pending_manual_map()
+                .lock()
+                .ok()
+                .is_some_and(|m| m.contains_key(&(gen, id as i64)))
+            {
+                return;
+            }
+            match st.get_by_id(id as i64) {
+                Ok(Some(item)) if item.kind == "image" => {
+                    if let Some(path) = Storage::resolve_image_source_path(&item) {
+                        let req_id = OCR_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut pending) = ocr_pending_manual_map().lock() {
+                            pending.insert((gen, item.id), req_id);
+                        }
+                        win.set_preview_ocr_busy(true);
+                        win.set_preview_ocr_status("正在使用当前引擎识别文字…".into());
+                        ocr_ctrl.submit_manual(item.id, gen, path, req_id);
+                    } else {
+                        win.set_preview_ocr_status("识别失败：找不到原图文件".into());
+                    }
+                }
+                _ => win.set_preview_ocr_status("识别失败：记录不存在".into()),
             }
         });
     }
@@ -1215,19 +1695,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let save=save_hotkeys.clone();let weak=app_weak.clone();app.on_disable_settings_hotkey(move ||{if let Some(win)=weak.upgrade(){save(win.get_set_wake_hotkey().to_string(),String::new());}});
     }
     {
-        let busy=Arc::new(AtomicBool::new(false));let st=storage.clone();let cfg=settings.clone();let weak=app_weak.clone();let vis=is_visible.clone();let last_show=last_show_ms.clone();let blur=blur_auto_hide.clone();
+        let busy=Arc::new(AtomicBool::new(false));let st=storage.clone();let cfg=settings.clone();let weak=app_weak.clone();let vis=is_visible.clone();let last_show=last_show_ms.clone();let blur=blur_auto_hide.clone();let ocr_ctrl=ocr_tx.clone();let cfg_dir=ocr_config_dir.clone();
         app.on_backup_action(move |action| {
             if busy.swap(true,Ordering::AcqRel){return;}let Some(win)=weak.upgrade() else {busy.store(false,Ordering::Release);return;};
             let password=zeroize::Zeroizing::new(win.get_backup_password().to_string());win.set_backup_password("".into());
             vis.store(false,Ordering::Relaxed);win_hooks::set_panel_visible(false);let _=win.hide();
             let selected=if action=="relocate"{clipboard::choose_data_directory()}else{clipboard::choose_backup_path(action=="export",!password.is_empty())};
-            last_show.store(Local::now().timestamp_millis(),Ordering::Relaxed);let _=win.show();vis.store(true,Ordering::Relaxed);win_hooks::set_panel_visible(true);win_hooks::focus_search_window();
+            last_show.store(Local::now().timestamp_millis(),Ordering::Relaxed);let _=win.show();vis.store(true,Ordering::Relaxed);win_hooks::set_panel_visible(true);let show_tb=cfg.lock().map(|s|s.show_taskbar_icon).unwrap_or(false);win_hooks::style_and_focus_ui_window(show_tb,true);
             let path=match selected {Ok(Some(path))=>path,Ok(None)=>{busy.store(false,Ordering::Release);return;},Err(e)=>{win.set_status_hint(e.into());busy.store(false,Ordering::Release);return;}};
             win.set_backup_busy(true);let paused=win_hooks::is_capture_paused();win_hooks::set_capture_paused(true);
-            let st=st.clone();let cfg=cfg.clone();let weak=weak.clone();let busy=busy.clone();let blur=blur.clone();
+            let st=st.clone();let cfg=cfg.clone();let weak=weak.clone();let busy=busy.clone();let blur=blur.clone();let ocr_ctrl=ocr_ctrl.clone();let cfg_dir=cfg_dir.clone();
             std::thread::spawn(move || {let result=match action.as_str(){"export"=>backup::export(&st,&path,password),"merge"=>backup::restore(&st,&path,password,backup::RestoreMode::Merge),"overwrite"=>backup::restore(&st,&path,password,backup::RestoreMode::Overwrite),"relocate"=>backup::relocate_data_dir(&st,&path),_=>Err("未知备份操作".into())};
                 win_hooks::set_capture_paused(paused);busy.store(false,Ordering::Release);
-                let _=slint::invoke_from_event_loop(move || {if let Some(win)=weak.upgrade(){win.set_backup_busy(false);match result {Ok(())=>{let next=st.load_settings();if let Ok(mut s)=cfg.lock(){*s=next.clone();}blur.store(next.blur_auto_hide,Ordering::Relaxed);sync_settings_to_ui(&win,&next);clear_thumb_cache();refresh_ui_list(&win,&st);win.set_data_dir_path(st.data_dir().to_string_lossy().as_ref().into());win.set_status_hint("✓ 备份操作已完成".into());if let Err(e)=win_hooks::apply_global_hotkeys(&next.wake_hotkey,&next.settings_hotkey){win.set_status_hint(e.into());}},Err(e)=>win.set_status_hint(e.into())}}});
+                let _=slint::invoke_from_event_loop(move || {if let Some(win)=weak.upgrade(){win.set_backup_busy(false);match result {Ok(())=>{let next=st.load_settings();if let Ok(mut s)=cfg.lock(){*s=next.clone();}blur.store(next.blur_auto_hide,Ordering::Relaxed);clear_ocr_runtime_maps();ocr_ctrl.update_config(ocr::OcrConfig::from_settings(&next,cfg_dir.clone()));sync_settings_to_ui(&win,&next);clear_thumb_cache();refresh_ui_list(&win,&st);win.set_data_dir_path(st.data_dir().to_string_lossy().as_ref().into());win.set_status_hint("备份操作已完成".into());if let Err(e)=win_hooks::apply_global_hotkeys(&next.wake_hotkey,&next.settings_hotkey){win.set_status_hint(e.into());}},Err(e)=>win.set_status_hint(e.into())}}});
             });
         });
     }
@@ -1243,6 +1723,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let st=storage.clone(); let weak=app_weak.clone(); let cfg=settings.clone(); let pinned=pin_window.clone(); let vis=is_visible.clone();
         app.on_start_card_drag(move |id| {
             let Ok(Some(item))=st.get_by_id(id as i64) else { return; };
+            if item.kind=="image" {clipboard::record_image_writeback(&item.hash,cfg.lock().map(|s|s.auto_sort_on_paste).unwrap_or(false));}
             let result=drag_out::start_drag_item(&item,&st);
             if let Some(win)=weak.upgrade() { match result {
                 Ok(true)=>{ let settings=cfg.lock().map(|s|s.clone()).unwrap_or_default(); let _=st.record_item_use(id as i64,settings.auto_sort_on_paste); refresh_ui_list(&win,&st);
@@ -1293,9 +1774,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 9. 回填剪贴板辅助闭包（支持“仅复制”和“回填 + 自动粘贴”）
-    let write_item_to_clip = |item: &ClipItem, st: &Storage| -> bool {
+    let write_item_to_clip = |item: &ClipItem, st: &Storage, auto_sort:bool| -> bool {
         match item.kind.as_str() {
-            "image" => clipboard::write_image_file_to_clipboard(Path::new(&item.image_path)).is_ok(),
+            "image" => {let ok=clipboard::write_image_file_to_clipboard(Path::new(&item.image_path)).is_ok();if ok {clipboard::record_image_writeback(&item.hash,auto_sort);}ok},
             "files" => {
                 let paths: Vec<String> = item
                     .content
@@ -1319,7 +1800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Ok(Some(item)) = st.get_by_id(id) else {
                 return;
             };
-            if write_item_to_clip(&item,&st) {
+            if write_item_to_clip(&item,&st,cfg.lock().map(|s|s.auto_sort_on_paste).unwrap_or(false)) {
                 let auto_sort = cfg.lock().map(|s| s.auto_sort_on_paste).unwrap_or(false);
                 let _ = st.record_item_use(id,auto_sort);
                 if let Some(win)=weak.upgrade() { refresh_ui_list(&win,&st); }
@@ -1368,7 +1849,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cfg = settings.clone();
         app.on_copy_only_item(move |id| {
             if let Ok(Some(item)) = st.get_by_id(id as i64) {
-                if write_item_to_clip(&item,&st) {
+                if write_item_to_clip(&item,&st,cfg.lock().map(|s|s.auto_sort_on_paste).unwrap_or(false)) {
                     let _ = st.record_item_use(id as i64,cfg.lock().map(|s| s.auto_sort_on_paste).unwrap_or(false));
                     if let Some(win)=weak.upgrade() { refresh_ui_list(&win,&st); }
                     if let Some(win) = weak.upgrade() {
@@ -1424,33 +1905,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
             if let Some(win) = weak.upgrade() {
-                win.set_note_editing(false);
-                win.set_preview_note(item.note.clone().into());
-                win.set_preview_id(item.id as i32);
-                win.set_preview_kind(SharedString::from(item.kind.as_str()));
-                win.set_preview_meta(SharedString::from(format_item_meta(&item)));
-                let (html,rtf)=st.get_rich_payload(id).unwrap_or_default();
-                win.set_preview_source_mode(false);
-                win.set_preview_rich_source(String::from_utf8_lossy(if !html.is_empty() {&html} else {&rtf}).as_ref().into());
-                win.set_preview_body(if !html.is_empty() {content::format_html_readable(&html).into()} else {item.content.as_str().into()});
-                win.set_preview_ocr(SharedString::from(item.ocr_text.as_str()));
-                if let Some(img_path) = Storage::resolve_image_source_path(&item) {
-                    match Image::load_from_path(&img_path) {
-                        Ok(img) => {
-                            win.set_preview_kind(SharedString::from("image"));
-                            win.set_preview_has_image(true);
-                            win.set_preview_image(img);
-                        }
-                        Err(_) => {
-                            win.set_preview_has_image(false);
-                            win.set_preview_image(Image::default());
-                        }
-                    }
-                } else {
-                    win.set_preview_has_image(false);
-                    win.set_preview_image(Image::default());
-                }
-                win.set_preview_open(true);
+                populate_preview(&win,&st,&item);
                 win_hooks::focus_search_window();
                 win.invoke_focus_root();
             }
@@ -1594,7 +2049,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if win_hooks::is_capture_paused() { let _=clipboard::take_ignore_next_update(); return; }
                 let capture_settings=cfg.lock().map(|s|s.clone()).unwrap_or_default();
                 let generation = st.generation();
-                if let Some(snap) = clipboard::read_clipboard_snapshot(&capture_settings.excluded_apps) {
+                if let Some(snap) = clipboard::read_clipboard_snapshot(&capture_settings.excluded_apps,Some(&st.data_dir().join("images"))) {
                     let (enable_ocr, max_h, days) = cfg
                         .lock()
                         .map(|s| (s.enable_ocr, s.max_history, s.retention_days))
@@ -1610,19 +2065,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         clipboard::ClipboardSnapshot::Image {
                             rgba,
-                            raw_png,
-                            width,
-                            height,
-                            source_app,
-                            source_exe,
-                        } => match st.upsert_image_with_exe(&rgba, raw_png.as_deref(), width, height, &source_app, &source_exe) {
-                            Ok((id, img_path, need_ocr)) => {
+                            raw_original, is_animated:_,hash,trust,width,height,source_app,source_exe,
+                        } => match st.upsert_image_snapshot(&rgba,raw_original.as_ref().map(|(b,ext)|(b.as_slice(),*ext)),width,height,&hash,&source_app,&source_exe,trust) {
+                            Ok(storage::UpsertImageOutcome::AbsorbedSilent{id})=>{debug_assert!(id>0); false},
+                            Ok(storage::UpsertImageOutcome::Inserted{id,image_path:img_path,need_ocr}|storage::UpsertImageOutcome::UpdatedVisible{id,image_path:img_path,need_ocr}) => {
                                 if need_ocr && enable_ocr {
-                                    let _ = ocr_sender.send(ocr::OcrJob {
-                                        generation,
-                                        clip_id: id,
-                                        image_path: img_path,
-                                    });
+                                    ocr_sender.submit_auto(id, generation, img_path);
                                 }
                                 true
                             }
@@ -1767,6 +2215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
             WinEvent::ExitRequested => {
+                ocr_sender.shutdown();
                 win_hooks::request_shutdown();
                 let _ = slint::quit_event_loop();
             }
@@ -1835,6 +2284,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = slint::run_event_loop_until_quit();
     }
 
+    ocr_tx.shutdown();
     win_hooks::shutdown_win_service();
     Ok(())
 }
@@ -1854,6 +2304,46 @@ fn bind_note_save(app: &AppWindow, storage: &Storage) {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    fn sample_file_cards(store:&Storage) -> (ClipItem,ClipItem,ClipItem) {
+        let root=store.data_dir();let path=root.join("design_mockup_v2.png");
+        let design=image::RgbaImage::from_fn(180,90,|x,y|image::Rgba(if x/30+y/30<4 {[39,91,151,255]} else {[249,160,86,255]}));
+        design.save(&path).unwrap();
+        let insert=|names:&[&str]| {
+            let paths:Vec<_>=names.iter().map(|name|root.join(name).to_string_lossy().into_owned()).collect();
+            let id=store.upsert_files(&paths,"UI-B 示例").unwrap();store.get_by_id(id).unwrap().unwrap()
+        };
+        let missing=insert(&["missing_doc.pdf"]);
+        for name in ["README.md","archive.zip"] {std::fs::write(root.join(name),b"fixture").unwrap();}
+        let multi=insert(&["README.md","archive.zip"]);let single=insert(&["design_mockup_v2.png"]);
+        store.ensure_thumb_for_item(&single).unwrap();(store.get_by_id(single.id).unwrap().unwrap(),multi,missing)
+    }
+
+    #[test]
+    fn file_cards_only_show_live_single_image_thumbnails() {
+        let store=storage::tests::fixture();let (single,mut multi,mut missing)=sample_file_cards(&store);
+        for remote in [r"\\offline-host\share\photo.png","//offline-host/share/photo.png"] {let mut unc=single.clone();unc.content=remote.into();assert!(Storage::resolve_image_source_path(&unc).is_none());let card=to_card_data(&unc,"");assert!(!card.has_thumb && !card.file_missing);}
+        for prefix in [r"\\offline-server\share\a.txt","//offline-server/share/a.txt","target"] {
+            let mut mixed=multi.clone();mixed.content=format!("{prefix}\n{}",single.content);let card=to_card_data(&mixed,"");
+            assert!(!card.file_missing);assert_eq!(card.ext_action.as_str(),"reveal_file");
+        }
+        multi.thumb_path=single.thumb_path.clone();missing.thumb_path=single.thumb_path.clone();
+        for (item,thumb,gone,preview) in [(&single,true,false,"design_mockup_v2.png"),(&multi,false,false,"README.md\narchive.zip"),(&missing,false,true,"missing_doc.pdf")] {
+            let card=to_card_data(item,"");assert_eq!(card.kind.as_str(),"files");assert_eq!(card.preview.as_str(),preview);assert_eq!((card.has_thumb,card.file_missing),(thumb,gone));
+        }
+    }
+
+    fn snapshot_file_comparison(app:&AppWindow,store:&Storage) {
+        let save=|name| {let _=app.window().take_snapshot().unwrap();let shot=app.window().take_snapshot().unwrap();image::save_buffer(name,shot.as_bytes(),shot.width(),shot.height(),image::ColorType::Rgba8).unwrap();};
+        store.upsert_text("设计稿已更新，请核对配色。","UI-B 示例").unwrap();
+        let (single,_,_)=sample_file_cards(store);
+        let gradient=image::RgbaImage::from_fn(240,120,|x,y|image::Rgba([x as u8,(40+y) as u8,(235-x/2) as u8,255]));
+        let (id,_,_)=store.upsert_image(gradient.as_raw(),None,240,120,"UI-B 示例").unwrap();store.update_ocr_text(id,"彩色渐变截图").unwrap();
+        app.set_active_source_app("UI-B 示例".into());refresh_ui_list(app,store);save("target/uib-cards-comparison.png");
+        let model=app.get_items();assert_eq!(model.row_count(),5);let card=model.iter().find(|row|row.id==single.id as i32).unwrap();assert!(card.has_thumb && !card.file_missing);
+        populate_preview(app,store,&single);assert!(app.get_preview_open() && app.get_preview_kind()=="files" && app.get_preview_has_image());assert!(app.get_preview_body().contains(&single.content));
+        save("target/uib-files-detail-preview.png");app.set_preview_open(false);app.set_active_source_app("".into());
+    }
 
     #[test]
     fn external_action_url_whitelist() {
@@ -2059,6 +2549,7 @@ mod ui_tests {
             app.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
             app.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
             assert!(!app.get_preview_open());
+            snapshot_file_comparison(&app,&store);
             let (id, _, _) = store.upsert_image(&[40, 100, 120, 255], None, 1, 1, "thumb-test").unwrap();
             let item = store.get_by_id(id).unwrap().unwrap();
             std::fs::remove_file(&item.thumb_path).unwrap();
@@ -2069,6 +2560,72 @@ mod ui_tests {
             queue_thumbnail(&item);
             finish_thumbnail_test(app.as_weak(), id, 250);
         }));
+        app.run().unwrap();
+    }
+
+    #[test]
+    #[ignore = "需要桌面会话，生成自定义 OCR 设置与图片预览重识栏截图"]
+    fn render_ocr_views() {
+        let store = crate::storage::tests::fixture();
+        let (img_id, _, _) = store
+            .upsert_image(&vec![240u8; 200 * 120 * 4], None, 200, 120, "OCR 预览示例")
+            .unwrap();
+        store
+            .update_ocr_text(img_id, "LitePaste 自定义 OCR 引擎 2026\nfn main() -> Result<(), String>")
+            .unwrap();
+        let item = store.get_by_id(img_id).unwrap().unwrap();
+        let app = AppWindow::new().unwrap();
+        app.invoke_apply_theme(true);
+        app.set_set_enable_ocr(true);
+        app.set_set_ocr_backend("openai_vision".into());
+        app.set_set_ocr_vision_url("http://127.0.0.1:11434/v1/chat/completions".into());
+        app.set_set_ocr_vision_model("glm-ocr".into());
+        app.set_set_ocr_has_api_key(true);
+        app.set_ocr_test_status("自检通过：本地高精 (ORT 1.22.0)（82 ms）：LITEPASTE 2026".into());
+        app.set_settings_open(true);
+        app.set_settings_tab("clipboard".into());
+        app.window().set_size(slint::LogicalSize::new(440.0, 660.0));
+        let weak = app.as_weak();
+        let st_clone = store.clone();
+        slint::Timer::single_shot(Duration::from_millis(220), move || {
+            let app = weak.upgrade().unwrap();
+            app.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(220.0, 400.0),
+                delta_x: 0.0,
+                delta_y: -5000.0,
+            });
+            let weak2 = app.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(160), move || {
+                let app = weak2.upgrade().unwrap();
+                let shot = app.window().take_snapshot().unwrap();
+                image::save_buffer(
+                    "target/ocr-vision-settings-dark-440.png",
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+
+                app.set_settings_open(false);
+                populate_preview(&app, &st_clone, &item);
+                app.set_preview_ocr_status("已识别（本地高精 ORT 1.22.0）".into());
+                let weak3 = app.as_weak();
+                slint::Timer::single_shot(Duration::from_millis(180), move || {
+                    let app = weak3.upgrade().unwrap();
+                    let shot = app.window().take_snapshot().unwrap();
+                    image::save_buffer(
+                        "target/ocr-image-preview-dark-440.png",
+                        shot.as_bytes(),
+                        shot.width(),
+                        shot.height(),
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap();
+                    slint::quit_event_loop().unwrap();
+                });
+            });
+        });
         app.run().unwrap();
     }
 

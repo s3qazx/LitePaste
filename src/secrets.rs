@@ -1,3 +1,142 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+const OCR_KEY_FILE: &str = "ocr_api_key.dpapi";
+
+fn ocr_key_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(OCR_KEY_FILE)
+}
+
+/// 检查本机是否已加密保存 OCR Vision API Key
+pub fn has_ocr_api_key(config_dir: &Path) -> bool {
+    ocr_key_path(config_dir).is_file()
+}
+
+/// 使用 Windows DPAPI（绑定当前登录用户）加密保存 OCR Vision API Key，绝不写入 SQLite 或明文备份。
+/// 传入空字符串时删除已保存密钥；拒绝任何控制字符以防 HTTP Header 注入。
+pub fn save_ocr_api_key(config_dir: &Path, plain: &str) -> Result<(), String> {
+    let path = ocr_key_path(config_dir);
+    let trimmed = plain.trim();
+    if trimmed.is_empty() {
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("清除 OCR API Key 失败: {e}"))?;
+        }
+        return Ok(());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("API Key 包含非法控制字符或换行，请重新复制单行密钥".into());
+    }
+    fs::create_dir_all(config_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let encrypted = dpapi_protect(trimmed.as_bytes())?;
+    let tmp = config_dir.join(format!(".{OCR_KEY_FILE}.{}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("创建加密凭据临时文件失败: {e}"))?;
+        f.write_all(&encrypted).map_err(|e| format!("写入加密凭据失败: {e}"))?;
+        f.sync_all().map_err(|e| format!("落盘加密凭据失败: {e}"))?;
+    }
+    atomic_replace_file(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("原子保存 OCR API Key 失败: {e}")
+    })
+}
+
+fn atomic_replace_file(src: &Path, dest: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let a: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let b: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        MoveFileExW(
+            windows::core::PCWSTR(a.as_ptr()),
+            windows::core::PCWSTR(b.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// 读取并解密本机 DPAPI 保存的 OCR Vision API Key（未配置时返回空串）
+pub fn load_ocr_api_key(config_dir: &Path) -> Result<Zeroizing<String>, String> {
+    let path = ocr_key_path(config_dir);
+    if !path.is_file() {
+        return Ok(Zeroizing::new(String::new()));
+    }
+    let encrypted = fs::read(&path).map_err(|e| format!("读取加密 OCR API Key 失败: {e}"))?;
+    if encrypted.is_empty() {
+        return Ok(Zeroizing::new(String::new()));
+    }
+    let decrypted = dpapi_unprotect(&encrypted)?;
+    let text = std::str::from_utf8(decrypted.as_slice())
+        .map_err(|_| "已保存的 OCR API Key 内容无效，请重新输入".to_string())?;
+    if text.chars().any(|c| c.is_control()) {
+        return Err("已保存的 OCR API Key 含非法控制字符，请清除后重新保存".into());
+    }
+    Ok(Zeroizing::new(text.to_owned()))
+}
+
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let mut input_buf = Zeroizing::new(plain.to_vec());
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(input_buf.len()).map_err(|_| "API Key 过长")?,
+        pbData: input_buf.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(
+            &in_blob,
+            windows::core::w!("LitePaste OCR Vision API Key"),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| format!("DPAPI 加密失败: {e}"))?;
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(out_blob.pbData.cast()));
+        Ok(slice)
+    }
+}
+
+fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let mut input_buf = cipher.to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(input_buf.len()).map_err(|_| "加密数据过长")?,
+        pbData: input_buf.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| format!("DPAPI 解密失败: {e}"))?;
+        let data = Zeroizing::new(
+            std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec(),
+        );
+        std::ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
+        let _ = LocalFree(HLOCAL(out_blob.pbData.cast()));
+        Ok(data)
+    }
+}
+
 /// 高置信凭据扫描：只检查 ASCII token，原文不复制、不写日志。
 pub fn contains_secret(text: &str) -> bool {
     if text.lines().any(|line| line.find("-----BEGIN ").is_some_and(|p| line[p+11..].contains("PRIVATE KEY-----"))) { return true; }
@@ -59,5 +198,24 @@ mod tests {
         for s in [format!("ghp_{}","a".repeat(36)),format!("github_pat_{}","b".repeat(40)),format!("sk-proj-{}","A-".repeat(16)),format!("xoxb-{}","1".repeat(20)),format!("Access_Token_{}","z".repeat(24)),"-----BEGIN OPENSSH PRIVATE KEY-----".into(),"AKIA1234567890ABCDEF".into(),"eyJabcde.abcdefgh.abcdefgh".into(),format!("{{\"client-secret\": \"{}\"}}","a".repeat(24)),format!("API_KEY='{}'","x".repeat(24))] { assert!(contains_secret(&s),"{s}"); }
         for s in ["普通文本", "验证码 123456", "api_key=short", "xAKIA1234567890ABCDEF", "AKIA1234567890ABCDEFG", "eyJabcde.abcdefgh.short", "-----BEGIN PUBLIC KEY-----"] { assert!(!contains_secret(s),"{s}"); }
         assert!(!contains_secret(&format!("prefixghp_{}","a".repeat(36))));
+    }
+
+    #[test]
+    fn dpapi_ocr_api_key_roundtrip_and_clear() {
+        let dir = std::env::temp_dir().join(format!("litepaste-dpapi-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!has_ocr_api_key(&dir));
+        assert!(load_ocr_api_key(&dir).unwrap().is_empty());
+
+        save_ocr_api_key(&dir, "  sk-test-secret-key-1234567890  ").unwrap();
+        assert!(has_ocr_api_key(&dir));
+        let raw_on_disk = fs::read(ocr_key_path(&dir)).unwrap();
+        assert!(!raw_on_disk.windows(7).any(|w| w == b"sk-test"));
+        assert_eq!(load_ocr_api_key(&dir).unwrap().as_str(), "sk-test-secret-key-1234567890");
+
+        save_ocr_api_key(&dir, "   ").unwrap();
+        assert!(!has_ocr_api_key(&dir));
+        assert!(load_ocr_api_key(&dir).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
