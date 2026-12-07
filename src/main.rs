@@ -2550,6 +2550,7 @@ mod ui_tests {
             app.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
             assert!(!app.get_preview_open());
             snapshot_file_comparison(&app,&store);
+            snapshot_ocr_views(&app, &store);
             let (id, _, _) = store.upsert_image(&[40, 100, 120, 255], None, 1, 1, "thumb-test").unwrap();
             let item = store.get_by_id(id).unwrap().unwrap();
             std::fs::remove_file(&item.thumb_path).unwrap();
@@ -2563,10 +2564,8 @@ mod ui_tests {
         app.run().unwrap();
     }
 
-    #[test]
-    #[ignore = "需要桌面会话，生成自定义 OCR 设置与图片预览重识栏截图"]
-    fn render_ocr_views() {
-        let store = crate::storage::tests::fixture();
+    /// 在同一 Slint 平台线程内截取 Vision 设置页与图片预览 OCR 重识栏快照，避免多线程二次初始化 Slint 平台报错
+    fn snapshot_ocr_views(app: &AppWindow, store: &Storage) {
         let (img_id, _, _) = store
             .upsert_image(&vec![240u8; 200 * 120 * 4], None, 200, 120, "OCR 预览示例")
             .unwrap();
@@ -2574,7 +2573,6 @@ mod ui_tests {
             .update_ocr_text(img_id, "LitePaste 自定义 OCR 引擎 2026\nfn main() -> Result<(), String>")
             .unwrap();
         let item = store.get_by_id(img_id).unwrap().unwrap();
-        let app = AppWindow::new().unwrap();
         app.invoke_apply_theme(true);
         app.set_set_enable_ocr(true);
         app.set_set_ocr_backend("openai_vision".into());
@@ -2584,49 +2582,35 @@ mod ui_tests {
         app.set_ocr_test_status("自检通过：本地高精 (ORT 1.22.0)（82 ms）：LITEPASTE 2026".into());
         app.set_settings_open(true);
         app.set_settings_tab("clipboard".into());
-        app.window().set_size(slint::LogicalSize::new(440.0, 660.0));
-        let weak = app.as_weak();
-        let st_clone = store.clone();
-        slint::Timer::single_shot(Duration::from_millis(220), move || {
-            let app = weak.upgrade().unwrap();
-            app.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
-                position: slint::LogicalPosition::new(220.0, 400.0),
-                delta_x: 0.0,
-                delta_y: -5000.0,
-            });
-            let weak2 = app.as_weak();
-            slint::Timer::single_shot(Duration::from_millis(160), move || {
-                let app = weak2.upgrade().unwrap();
-                let shot = app.window().take_snapshot().unwrap();
-                image::save_buffer(
-                    "target/ocr-vision-settings-dark-440.png",
-                    shot.as_bytes(),
-                    shot.width(),
-                    shot.height(),
-                    image::ColorType::Rgba8,
-                )
-                .unwrap();
-
-                app.set_settings_open(false);
-                populate_preview(&app, &st_clone, &item);
-                app.set_preview_ocr_status("已识别（本地高精 ORT 1.22.0）".into());
-                let weak3 = app.as_weak();
-                slint::Timer::single_shot(Duration::from_millis(180), move || {
-                    let app = weak3.upgrade().unwrap();
-                    let shot = app.window().take_snapshot().unwrap();
-                    image::save_buffer(
-                        "target/ocr-image-preview-dark-440.png",
-                        shot.as_bytes(),
-                        shot.width(),
-                        shot.height(),
-                        image::ColorType::Rgba8,
-                    )
-                    .unwrap();
-                    slint::quit_event_loop().unwrap();
-                });
-            });
+        app.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(220.0, 400.0),
+            delta_x: 0.0,
+            delta_y: -5000.0,
         });
-        app.run().unwrap();
+        let shot = app.window().take_snapshot().unwrap();
+        image::save_buffer(
+            "target/ocr-vision-settings-dark-440.png",
+            shot.as_bytes(),
+            shot.width(),
+            shot.height(),
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+
+        app.set_settings_open(false);
+        populate_preview(app, store, &item);
+        app.set_preview_ocr_status("已识别（本地高精 ORT 1.22.0）".into());
+        let shot = app.window().take_snapshot().unwrap();
+        image::save_buffer(
+            "target/ocr-image-preview-dark-440.png",
+            shot.as_bytes(),
+            shot.width(),
+            shot.height(),
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+        app.set_preview_open(false);
+        app.set_set_ocr_backend("local_onnx".into());
     }
 
     fn capture_hig_views(weak: slint::Weak<AppWindow>, index: usize, done: Box<dyn FnOnce()>) {

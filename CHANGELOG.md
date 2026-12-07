@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.6.1
+
+- 修复桌面回归测试 `render_ocr_views` 跨线程二次初始化 Slint 平台的问题（合并回单线程 `render_load_more` 并在 CI 上传 `ocr-*.png` 验证截图）；包含 `0.6.0` 全部自定义三引擎 OCR 与图片去重改动。
+
 ## 0.6.0
 
 - 新增混合三引擎自定义 OCR 体系：默认随包附带官方 `onnxruntime.dll 1.22.0` 与 `PP-OCRv5 Mobile` 模型（缺失或异常时无缝回退 Windows 原生 OCR），同时支持 OpenAI 兼容 Vision 接口（本地 Ollama / LM Studio 与云端多模态模型）。
