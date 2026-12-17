@@ -242,17 +242,7 @@ where
                         match run_png_ocr(&cfg, &png, &mut win_engine, &mut local_worker) {
                             Ok((text, engine_label)) => {
                                 let ms = started.elapsed().as_millis();
-                                let preview: String = text
-                                    .replace(['\r', '\n'], " ")
-                                    .trim()
-                                    .chars()
-                                    .take(40)
-                                    .collect();
-                                let summary = if preview.is_empty() {
-                                    format!("自检通过：{engine_label}（{ms} ms，测试图未检出文字）")
-                                } else {
-                                    format!("自检通过：{engine_label}（{ms} ms）：{preview}")
-                                };
+                                let summary = self_test_summary(&text, &engine_label, ms);
                                 on_event(OcrEvent::SelfTestFinished { summary });
                             }
                             Err(e) => {
@@ -318,6 +308,20 @@ fn run_clip_ocr(
     }
 }
 
+const FALLBACK: &str = "自检降级（随包 ONNX 不可用，已回退 Windows 原生 OCR）";
+
+fn self_test_summary(text: &str, engine: &str, ms: u128) -> String {
+    let degraded = engine == FALLBACK;
+    if !text.to_ascii_uppercase().contains("LITEPASTE") && !text.contains("2026") {
+        let warning = "自检异常：引擎响应正常但未检出预期测试文字";
+        return if degraded { format!("{FALLBACK}，{warning}") } else { warning.into() };
+    }
+    if degraded {
+        return format!("{FALLBACK}（{ms} ms）");
+    }
+    format!("自检通过：{engine}（{ms} ms）")
+}
+
 fn run_png_ocr(
     cfg: &OcrConfig,
     png: &[u8],
@@ -350,7 +354,7 @@ fn run_png_ocr(
                 }
                 let eng = ensure_win_engine(win_engine).map_err(|_| local_err)?;
                 let text = win_native::recognize_png_bytes(png, eng)?;
-                Ok((text, "Windows 原生（随包 ONNX 未部署，已回退）".into()))
+                Ok((text, FALLBACK.into()))
             }
         },
     }
@@ -396,7 +400,8 @@ fn ensure_local_worker<'a>(
 }
 
 fn build_vision_config(cfg: &OcrConfig) -> Result<vision::VisionConfig, String> {
-    let key = secrets::load_ocr_api_key(&cfg.config_dir)?;
+    let origin = vision::endpoint_origin(&cfg.vision_url)?;
+    let key = secrets::load_ocr_api_key_for_origin(&cfg.config_dir, &origin)?;
     Ok(vision::VisionConfig {
         endpoint: cfg.vision_url.clone(),
         model: cfg.vision_model.clone(),
@@ -491,5 +496,17 @@ mod tests {
         let res = run_png_ocr(&cfg, &png, &mut win_eng, &mut worker);
         assert!(res.is_err());
         assert!(win_eng.is_none(), "Vision 失败时绝不能初始化或回退至 Windows 原生 OCR");
+    }
+
+    #[test]
+    fn self_test_requires_known_text_and_reports_fallback() {
+        for text in ["", "   ", "unrelated"] {
+            assert!(self_test_summary(text, "Vision", 5).starts_with("自检异常"));
+        }
+        for text in ["litepaste", "2026"] {
+            assert!(self_test_summary(text, "Vision", 5).starts_with("自检通过"));
+            assert!(self_test_summary(text, FALLBACK, 5).starts_with("自检降级"));
+        }
+        assert!(self_test_summary("", FALLBACK, 5).contains("自检异常"));
     }
 }

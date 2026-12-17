@@ -72,12 +72,55 @@ fn recognize_chunk(engine: &OcrEngine, png: &[u8]) -> windows::core::Result<Vec<
     let lines = result.Lines()?;
     let mut output = Vec::new();
     for i in 0..lines.Size()? {
-        let text = lines.GetAt(i)?.Text()?.to_string_lossy();
+        let raw = lines.GetAt(i)?.Text()?.to_string_lossy();
+        let text = normalize_cjk_ocr_spaces(&raw);
         if !text.trim().is_empty() {
             output.push(text);
         }
     }
     Ok(output)
+}
+
+pub(crate) fn is_cjk_script(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3100}'..='\u{312F}'
+            | '\u{31A0}'..='\u{31BF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}'
+            | '\u{30000}'..='\u{323AF}'
+    )
+}
+
+fn is_cjk_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3001}'..='\u{303F}'
+            | '\u{FF01}'..='\u{FF0F}'
+            | '\u{FF1A}'..='\u{FF20}'
+            | '\u{FF3B}'..='\u{FF40}'
+            | '\u{FF5B}'..='\u{FF60}'
+            | '\u{FFE0}'..='\u{FFE6}'
+    )
+}
+
+/// 只去掉两侧均为 CJK 的单空格，保留缩进、表格和混排边界。
+pub(crate) fn normalize_cjk_ocr_spaces(text: &str) -> String {
+    let cjk = |ch| is_cjk_script(ch) || is_cjk_punct(ch);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut prev_cjk = false;
+    while let Some(ch) = chars.next() {
+        if !(ch == ' ' && prev_cjk && chars.peek().copied().is_some_and(cjk)) {
+            out.push(ch);
+        }
+        prev_cjk = cjk(ch);
+    }
+    out
 }
 
 pub(crate) fn chunk_ranges(height: u32, limit: u32) -> Vec<(u32, u32)> {
@@ -120,5 +163,38 @@ mod tests {
         let mut lines = vec!["a".into(), "b".into(), "c".into()];
         append_lines(&mut lines, vec!["b".into(), "c".into(), "d".into(), "a".into()]);
         assert_eq!(lines, ["a", "b", "c", "d", "a"]);
+    }
+
+    #[test]
+    fn normalize_cjk_ocr_spaces_strips_cjk_gaps_and_keeps_latin_spaces() {
+        assert_eq!(
+            normalize_cjk_ocr_spaces("晚 夏 小 梦 一 《 姐 姐 ， 我 也 要 一 起 当 女 仆 吗 ？ （ 江 渝 白"),
+            "晚夏小梦一《姐姐，我也要一起当女仆吗？（江渝白"
+        );
+        assert_eq!(
+            normalize_cjk_ocr_spaces("自 动 确 认 收 货 还 剩 6 天 22 小 时\n14 ： 25"),
+            "自动确认收货还剩 6 天 22 小时\n14 ： 25"
+        );
+        assert_eq!(
+            normalize_cjk_ocr_spaces("看 看 你 在 Twitter 上 收 到 的 通 知"),
+            "看看你在 Twitter 上收到的通知"
+        );
+        assert_eq!(
+            normalize_cjk_ocr_spaces("Failed to fetch\nfunction main() {\n  const x = 1;"),
+            "Failed to fetch\nfunction main() {\n  const x = 1;"
+        );
+        assert_eq!(
+            normalize_cjk_ocr_spaces("LITEPASTE 2026\nOCR: 晚 夏\n一  二"),
+            "LITEPASTE 2026\nOCR: 晚夏\n一  二"
+        );
+    }
+
+    #[test]
+    fn mixed_scripts_and_alignment_are_lossless() {
+        for s in ["오늘 날씨가 좋다", "第 1 章", "A ， B", "  字  字   字\t字\r\n    字", "字 / 字 . 字"] {
+            assert_eq!(normalize_cjk_ocr_spaces(s), s);
+        }
+        assert_eq!(normalize_cjk_ocr_spaces(r"C:\项目 1\新 建.txt"), r"C:\项目 1\新建.txt");
+        assert_eq!(normalize_cjk_ocr_spaces("あ ア ㄅ 漢 ， 字"), "あアㄅ漢，字");
     }
 }

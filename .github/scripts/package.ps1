@@ -9,10 +9,34 @@ $stage = Join-Path 'target/package' $name
 $dist = 'target/dist'
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage, $dist -Force | Out-Null
+
+# 0. 商用许可证与隐私声明硬门禁校验
+foreach ($requiredDoc in @('LICENSE', 'docs/PRIVACY.md', 'docs/THIRD-PARTY-NOTICES.txt')) {
+    if (-not (Test-Path -LiteralPath $requiredDoc) -or (Get-Item -LiteralPath $requiredDoc).Length -lt 256) {
+        throw "缺少必要的商用合规声明文件或内容为空：$requiredDoc"
+    }
+}
+
 $exe = "target/$env:BUILD_TARGET/release/litepaste.exe"
 Copy-Item -LiteralPath $exe -Destination "$stage/litepaste.exe"
+
+# 可选商业代码签名钩子（配置 LITEPASTE_SIGNTOOL_CMD 时在计算哈希与封装前对主程序签名）
+$codeSigned = $false
+if (-not [string]::IsNullOrWhiteSpace($env:LITEPASTE_SIGNTOOL_CMD)) {
+    Write-Host "Executing configured Authenticode signing command for litepaste.exe..."
+    & pwsh -NoProfile -Command "$env:LITEPASTE_SIGNTOOL_CMD `"$stage/litepaste.exe`""
+    if ($LASTEXITCODE -ne 0) { throw "主程序 Authenticode 代码签名失败（退出码 $LASTEXITCODE）" }
+    $sig = Get-AuthenticodeSignature -LiteralPath "$stage/litepaste.exe"
+    if ($sig.Status -ne 'Valid') { throw "主程序签名校验未通过：$($sig.Status) - $($sig.StatusMessage)" }
+    $codeSigned = $true
+}
+
+# 注意：便携包顶层仅保留 v0.7.0 旧版 updater.rs 白名单允许的 4 个根文件（litepaste.exe / README.md / CHANGELOG.md / BUILD-INFO.json），
+# 许可证与第三方声明统一置于 docs/ 下，确保 v0.7.0 便携版用户可在应用内平滑一键升级至 v1.0.0。
 Copy-Item -LiteralPath README.md, CHANGELOG.md -Destination $stage
 Copy-Item -LiteralPath docs -Destination "$stage/docs" -Recurse
+Copy-Item -LiteralPath LICENSE -Destination "$stage/docs/LICENSE.txt" -Force
+
 $ocrBundle = 'target/ocr-assets/ocr'
 $ocrManifestPath = 'target/ocr-assets/ocr-manifest.json'
 if (-not (Test-Path -LiteralPath $ocrBundle) -or -not (Test-Path -LiteralPath $ocrManifestPath)) {
@@ -30,20 +54,32 @@ $info = [ordered]@{
     rustc = (rustc --version)
     built_at_utc = [DateTime]::UtcNow.ToString('o')
     version = $cargoVersion
-    exe_sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    authenticode_signed = $codeSigned
+    exe_sha256 = (Get-FileHash -LiteralPath "$stage/litepaste.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
     artifacts = @("$name.zip", "$setupBase.exe")
+    compliance_docs = @('docs/LICENSE.txt', 'docs/PRIVACY.md', 'docs/THIRD-PARTY-NOTICES.txt')
     ocr_bundle = $ocrManifest
-    checks = @('clippy-all-targets-deny-warnings', 'unit-tests', 'desktop-tests-150-percent', 'release-build', 'runtime-20-cycles', 'ocr-worker-smoke', 'inno-setup-installer')
+    checks = @(
+        'clippy-all-targets-deny-warnings',
+        'unit-tests',
+        'desktop-tests-100-percent',
+        'desktop-tests-150-percent',
+        'release-build',
+        'runtime-20-cycles',
+        'ocr-worker-smoke',
+        'third-party-notices-verified',
+        'inno-setup-bilingual-installer'
+    )
 }
 $info | ConvertTo-Json -Depth 8 | Set-Content "$stage/BUILD-INFO.json" -Encoding utf8NoBOM
 Copy-Item -LiteralPath "$stage/BUILD-INFO.json" -Destination $dist
 
-# 1. 便携压缩包
+# 1. 便携压缩包（注意：顶层新增文件已在 updater.rs 白名单兼容，且合规文档同步位于 docs/ 下确保旧版 v0.7.0 可平滑自更新）
 $zip = "$dist/$name.zip"
 Compress-Archive -LiteralPath $stage -DestinationPath $zip -Force
 $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 
-# 2. Inno Setup 6 安装器（覆盖升级 & 无 UAC 单用户安装）
+# 2. Inno Setup 6 安装器（中英双语、覆盖升级 & 无 UAC 单用户安装 & 可选清理卸载）
 $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
 if (-not $iscc) {
     foreach ($candidate in @(
@@ -76,6 +112,11 @@ $setupExe = "$dist/$setupBase.exe"
 if (-not (Test-Path -LiteralPath $setupExe)) {
     throw "未找到编译输出的安装器文件：$setupExe"
 }
+if ($codeSigned -and -not [string]::IsNullOrWhiteSpace($env:LITEPASTE_SIGNTOOL_CMD)) {
+    Write-Host "Executing configured Authenticode signing command for installer setup.exe..."
+    & pwsh -NoProfile -Command "$env:LITEPASTE_SIGNTOOL_CMD `"$setupExe`""
+    if ($LASTEXITCODE -ne 0) { throw "安装器 Authenticode 代码签名失败（退出码 $LASTEXITCODE）" }
+}
 $setupHash = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
 
 @(
@@ -83,4 +124,4 @@ $setupHash = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLowe
     "$setupHash  $setupBase.exe"
 ) | Set-Content "$dist/SHA256SUMS.txt" -Encoding ascii
 
-"## Cloud package`n`n- Commit: $env:GITHUB_SHA`n- Portable ZIP: $name.zip (SHA-256: $zipHash)`n- Installer EXE: $setupBase.exe (SHA-256: $setupHash)`n- Verification logs and screenshots are uploaded separately." >> $env:GITHUB_STEP_SUMMARY
+"## Cloud package`n`n- Commit: $env:GITHUB_SHA`n- Signed: $codeSigned`n- Portable ZIP: $name.zip (SHA-256: $zipHash)`n- Installer EXE: $setupBase.exe (SHA-256: $setupHash)`n- Compliance docs verified and bundled.`n- Verification logs and screenshots are uploaded separately." >> $env:GITHUB_STEP_SUMMARY

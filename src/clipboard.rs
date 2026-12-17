@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use sha2::{Digest, Sha256};
 use std::thread;
@@ -23,11 +24,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DROPFILES};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId,
+    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
 };
 
 /// 内部回填剪贴板时的防自触发标记
 static WRITEBACK: Mutex<WritebackGuard> = Mutex::new(WritebackGuard { entries: Vec::new(), image_echoes: Vec::new() });
+static LAST_WRITEBACK_SEQ: AtomicU32 = AtomicU32::new(0);
+
+#[allow(dead_code)] // 供诊断读取，自动粘贴直接携带本次写入返回的序列号。
+pub fn last_writeback_sequence() -> u32 {
+    LAST_WRITEBACK_SEQ.load(Ordering::Acquire)
+}
+
 type FormatFingerprint = (u32, usize, [u8; 32]);
 
 #[derive(Default)]
@@ -51,12 +59,15 @@ impl WritebackGuard {
         self.entries.retain(|e| now.duration_since(e.2) < Duration::from_secs(2));
         self.entries.push((seq, fingerprints, now));
     }
-    fn matches(&mut self, seq: u32, now: Instant) -> bool {
+    fn expected(&mut self, seq: u32, now: Instant) -> Option<Vec<FormatFingerprint>> {
         self.entries.retain(|e| now.duration_since(e.2) < Duration::from_secs(2));
-        // 序列号必须一致；同内容的外部复制不能被指纹误吞。
-        self.entries.iter().any(|e| e.0 == seq && !e.1.is_empty())
+        self.entries.iter().rev().find(|e| seq != 0 && e.0 == seq && !e.1.is_empty()).map(|e| e.1.clone())
     }
 }
+fn expected_writeback(state: &Mutex<WritebackGuard>, seq: u32) -> Option<Vec<FormatFingerprint>> {
+    state.lock().ok()?.expected(seq, Instant::now())
+}
+
 struct ClipboardOpenGuard;
 impl Drop for ClipboardOpenGuard { fn drop(&mut self) { unsafe { let _ = CloseClipboard(); } } }
 pub(crate) struct GlobalMemGuard(HGLOBAL);
@@ -112,11 +123,8 @@ pub enum ClipboardSnapshot {
 }
 
 pub fn take_ignore_next_update() -> bool {
-    let mut state = WRITEBACK.lock().unwrap();
     let seq = unsafe { GetClipboardSequenceNumber() };
-    if !state.matches(seq, Instant::now()) { return false; }
-    let Some(entry) = state.entries.iter().find(|e| e.0 == seq) else { return false; };
-    let expected = entry.1.clone();
+    let Some(expected) = expected_writeback(&WRITEBACK, seq) else { return false; };
     let copies = {
         let Some(_guard) = open_clipboard_with_retry(HWND::default()) else { return false; };
         if unsafe { GetClipboardSequenceNumber() } != seq { return false; }
@@ -221,7 +229,14 @@ pub fn is_image_file_path(path: &str) -> bool {
 
 /// 判断路径是否来自微信/微信输入法/SyncClipboard 等临时剪贴板图片目录
 pub(crate) fn is_ephemeral_clipboard_image(path: &str) -> bool {
-    if !is_image_file_path(path) { return false; }
+    let stripped = path.strip_prefix(r"\\?\").unwrap_or(path);
+    if stripped.starts_with(r"\\")
+        || stripped.starts_with("//")
+        || stripped.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("unc\\") || p.eq_ignore_ascii_case("unc/"))
+        || !is_image_file_path(path)
+    {
+        return false;
+    }
     let lower = path.replace('/', "\\").to_lowercase();
     let temp = std::env::temp_dir().to_string_lossy().replace('/', "\\").to_lowercase();
     let temp_prefix = format!("{}\\", temp.trim_end_matches('\\'));
@@ -433,24 +448,26 @@ fn read_dib_rgba(b:&[u8])->Option<(Vec<u8>,u32,u32)> {
     if n == 4 && rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) { for p in rgba.as_chunks_mut::<4>().0 { p[3]=255; } }
     Some((rgba,w as u32,h as u32))
 }
-fn write_formats(formats: Vec<(u32, Vec<u8>)>) -> Result<(), String> {
+fn write_formats(formats: Vec<(u32, Vec<u8>)>) -> Result<u32, String> {
     let fingerprints = formats.iter().map(|(f,b)| (*f, b.len(), Sha256::digest(b).into())).collect();
     let prepared: Vec<_> = formats.iter().map(|(f,b)| GlobalMemGuard::new(b).map(|m| (*f,m))).collect::<Result<_,_>>()?;
-    let mut state = WRITEBACK.lock().unwrap();
-    let owner = unsafe { FindWindowW(w!("LitePasteHiddenHostClass"), None) }
+    let host_class = crate::win_hooks::host_class_name();
+    let owner = unsafe { FindWindowW(&host_class, None) }
         .map_err(|e| format!("获取剪贴板宿主失败: {e}"))?;
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)); }
     if pid != std::process::id() { return Err("剪贴板宿主不属于当前进程".into()); }
-    let guard = open_clipboard_with_retry(owner).ok_or("无法打开剪贴板")?;
-    unsafe { EmptyClipboard().map_err(|e| e.to_string())?; }
-    let result = (|| { for (f,mem) in prepared {
-        unsafe { SetClipboardData(f, HANDLE(mem.0.0)).map_err(|e| e.to_string())?; }
+    let guard = open_clipboard_with_retry(owner).ok_or("无法打开剪贴板，可能被其他程序占用，请稍后重试")?;
+    unsafe { EmptyClipboard().map_err(|e| format!("清空剪贴板失败：{e}"))?; }
+    for (format, mem) in prepared {
+        unsafe { SetClipboardData(format, HANDLE(mem.0.0)).map_err(|e| format!("写入剪贴板格式 {format} 失败：{e}"))?; }
         mem.into_raw();
-    } Ok(()) })();
-    state.record(unsafe { GetClipboardSequenceNumber() }, fingerprints, Instant::now());
+    }
+    let seq = unsafe { GetClipboardSequenceNumber() };
     drop(guard);
-    result
+    WRITEBACK.lock().unwrap().record(seq, fingerprints, Instant::now());
+    LAST_WRITEBACK_SEQ.store(seq, Ordering::Release);
+    Ok(seq)
 }
 pub fn strip_html_to_text(raw: &[u8]) -> String { crate::content::format_html_readable(raw) }
 
@@ -472,15 +489,15 @@ pub fn rich_text_formats(plain: &str, html: Option<&[u8]>, rtf: Option<&[u8]>) -
     }
     formats
 }
-pub fn write_rich_text_to_clipboard(plain: &str, html: Option<&[u8]>, rtf: Option<&[u8]>) -> Result<(),String> {
+pub fn write_rich_text_to_clipboard(plain: &str, html: Option<&[u8]>, rtf: Option<&[u8]>) -> Result<u32,String> {
     write_formats(rich_text_formats(plain,html,rtf))
 }
-pub fn write_text_to_clipboard(text: &str) -> Result<(), String> {
+pub fn write_text_to_clipboard(text: &str) -> Result<u32, String> {
     let bytes = text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
     write_formats(vec![(CF_UNICODETEXT.0 as u32, bytes)])
 }
 pub fn image_formats(path: &Path) -> Result<Vec<(u32,Vec<u8>)>, String> {
-    let bytes = read_image_bytes(path).map_err(|e| e.to_string())?;
+    let bytes = read_image_bytes(path).map_err(|e| format!("无法读取原图：{e}"))?;
     let ClipboardSnapshot::Image { rgba, width:w, height:h, raw_original, is_animated, .. } = image_snapshot(&bytes, String::new(), String::new(), SourceTrust::Authoritative).ok_or("无效或过大的图片")? else { unreachable!() };
     let mut dib = vec![0u8;40+rgba.len()];
     let header = BITMAPINFOHEADER { biSize:40, biWidth:w as i32, biHeight:h as i32, biPlanes:1, biBitCount:32, biCompression:BI_RGB.0, biSizeImage:rgba.len() as u32, ..Default::default() };
@@ -494,8 +511,8 @@ pub fn image_formats(path: &Path) -> Result<Vec<(u32,Vec<u8>)>, String> {
     if let Some((png,"png"))=raw_original { let f=unsafe { RegisterClipboardFormatW(w!("PNG")) }; if f == 0 { return Err("注册 PNG 格式失败".into()); } formats.push((f,png)); }
     Ok(formats)
 }
-pub fn write_image_file_to_clipboard(path: &Path) -> Result<(),String> { write_formats(image_formats(path)?) }
-pub fn write_files_to_clipboard(paths: &[String]) -> Result<(),String> { write_formats(vec![(CF_HDROP.0 as u32,hdrop_bytes(paths))]) }
+pub fn write_image_file_to_clipboard(path: &Path) -> Result<u32,String> { write_formats(image_formats(path)?) }
+pub fn write_files_to_clipboard(paths: &[String]) -> Result<u32,String> { write_formats(vec![(CF_HDROP.0 as u32,hdrop_bytes(paths))]) }
 pub fn hdrop_bytes(paths: &[String]) -> Vec<u8> {
     let mut bytes=vec![0;std::mem::size_of::<DROPFILES>()];
     let header=DROPFILES { pFiles:bytes.len() as u32, fWide:true.into(), ..Default::default() };
@@ -524,13 +541,23 @@ pub(crate) fn process_elevated(pid: u32) -> windows::core::Result<bool> {
     }
 }
 
+fn validate_paste_target(pid: u32, current_pid: u32, focused: bool, expected_seq: Option<u32>, seq: u32) -> Result<(), String> {
+    if pid == 0 || pid != current_pid || !focused {
+        return Err("目标窗口已改变，已取消自动发送".into());
+    }
+    if expected_seq.is_some_and(|expected| expected == 0 || seq == 0 || expected != seq) {
+        return Err("剪贴板在粘贴前已被其他程序更新，已取消自动发送".into());
+    }
+    Ok(())
+}
+
 /// 在后台恢复焦点；完成后报告实际发送结果，由 UI 决定是否隐藏。
-pub fn restore_focus_and_paste(target_raw: isize, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+pub fn restore_focus_and_paste(target_raw: isize, expected_seq: Option<u32>, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(HWND(target_raw as *mut _), Some(&mut pid)); }
     thread::spawn(move || {
         let result = (|| unsafe {
             let target = HWND(target_raw as *mut _);
-            let mut pid = 0;
-            GetWindowThreadProcessId(target, Some(&mut pid));
             let manual = "已写入剪贴板，请手动 Ctrl+V";
             let own_elevated = process_elevated(std::process::id()).map_err(|_| manual.to_string())?;
             match process_elevated(pid) {
@@ -560,6 +587,11 @@ pub fn restore_focus_and_paste(target_raw: isize, done: impl FnOnce(Result<(), S
                 }
             }
             inputs.extend([key_event(VK_CONTROL, false), key_event(VK_V, false), key_event(VK_V, true), key_event(VK_CONTROL, true)]);
+            let mut current_pid = 0;
+            if IsWindow(target).as_bool() {
+                GetWindowThreadProcessId(target, Some(&mut current_pid));
+            }
+            validate_paste_target(pid, current_pid, GetForegroundWindow() == target, expected_seq, GetClipboardSequenceNumber())?;
             if SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) != inputs.len() as u32 { return Err(manual.into()); }
             Ok(())
         })();
@@ -910,9 +942,34 @@ mod tests {
     fn writeback_duplicate_external_and_expiry() {
         let now=Instant::now(); let mut guard=WritebackGuard::default();
         guard.record(10,vec![(13,2,[1;32])],now);
-        assert!(guard.matches(10,now)); assert!(guard.matches(10,now));
-        assert!(!guard.matches(11,now));
-        assert!(!guard.matches(10,now+Duration::from_secs(2)));
+        assert!(guard.expected(10,now).is_some());
+        assert!(guard.expected(11,now).is_none());
+        let state = Mutex::new(guard);
+        let expected = expected_writeback(&state, 10).unwrap();
+        // 模拟延迟渲染时另一写入已开始，旧指纹仍可独立使用。
+        state.try_lock().unwrap().record(11, vec![(13,2,[2;32])], now);
+        assert_eq!(expected, [(13,2,[1;32])]);
+        assert!(state.lock().unwrap().expected(10,now+Duration::from_secs(2)).is_none());
+    }
+
+    #[test]
+    fn missing_image_reports_reason_before_opening_clipboard() {
+        let missing = Path::new("");
+        assert!(image_formats(missing).unwrap_err().contains("无法读取原图"));
+    }
+
+    #[test]
+    fn automatic_paste_requires_original_window_and_sequence() {
+        for expected in [None, Some(12)] {
+            assert!(validate_paste_target(1, 1, true, expected, 12).is_ok());
+        }
+        assert!(validate_paste_target(1, 1, true, Some(0), 12).is_err());
+        assert!(validate_paste_target(1, 1, true, Some(12), 0).is_err());
+        for (pid, focused) in [(0,true),(2,true),(1,false)] {
+            assert!(validate_paste_target(1, pid, focused, Some(12), 12).is_err());
+        }
+        assert_eq!(validate_paste_target(1, 1, true, Some(12), 13).unwrap_err(),
+            "剪贴板在粘贴前已被其他程序更新，已取消自动发送");
     }
     #[test]
     fn v4_masks_and_24bit_padding() {
@@ -952,6 +1009,9 @@ mod tests {
         let path = std::env::temp_dir().join("clip_xxx.png");
         assert!(is_ephemeral_clipboard_image(&path.to_string_lossy()));
         assert!(!is_ephemeral_clipboard_image("C:\\Pictures\\clip.png"));
+        assert!(!is_ephemeral_clipboard_image(r"\\attacker\share\ClipboardTmp\clip.png"));
+        assert!(!is_ephemeral_clipboard_image("//attacker/share/ClipboardTmp/clip.png"));
+        assert!(!is_ephemeral_clipboard_image(r"\\?\UNC\attacker\share\ClipboardTmp\clip.png"));
     }
 
     #[test]

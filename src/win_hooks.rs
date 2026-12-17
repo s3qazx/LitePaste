@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+use std::time::Duration;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
@@ -14,7 +16,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromPoint,
+    ClientToScreen, CreateBitmap, CreateDIBSection, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromPoint,
     ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
@@ -32,12 +34,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_MODIFY, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
-    IsWindow, GetClassNameW, GetForegroundWindow, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongW, GetWindowRect,
+    GetGUIThreadInfo, GUITHREADINFO, WM_POWERBROADCAST, IsWindow, GetClassNameW, GetForegroundWindow, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsWindowVisible, LoadIconW, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetTimer, KillTimer, SetForegroundWindow, SetWindowLongW, SetWindowPos, SetWindowsHookExW,
     TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
@@ -92,14 +94,52 @@ pub fn format_hotkey(key:u32,modifiers:u32)->String {
     let mut parts=Vec::new();for (bit,name) in [(2,"Ctrl"),(1,"Alt"),(4,"Shift"),(8,"Win")] {if modifiers & bit != 0 {parts.push(name.to_string());}}
     parts.push(match key {32=>"Space".into(),112..=123=>format!("F{}",key-111),48..=57|65..=90=>char::from_u32(key).unwrap().to_string(),_=>return String::new()});parts.join("+")
 }
-struct HotkeyRequest {wake:String,settings:String,result:Result<(),String>}
-pub fn apply_global_hotkeys(wake:&str,settings:&str)->Result<(),String> {
-    let parsed=parse_hotkey(wake)?;if !settings.is_empty()&&parse_hotkey(settings)?==parsed{return Err("两个全局热键不能相同".into());}
-    let mut request=HotkeyRequest{wake:format_hotkey(parsed.key,parsed.modifiers),settings:if settings.is_empty(){String::new()}else{let h=parse_hotkey(settings)?;format_hotkey(h.key,h.modifiers)},result:Err("热键宿主尚未就绪".into())};
-    let mut host=HIDDEN_HWND.load(Ordering::Acquire);for _ in 0..100 {if host!=0{break;}thread::sleep(std::time::Duration::from_millis(10));host=HIDDEN_HWND.load(Ordering::Acquire);}
-    if host!=0 {unsafe {windows::Win32::UI::WindowsAndMessaging::SendMessageW(HWND(host as *mut _),WM_APP_REBIND_HOTKEYS,WPARAM(0),LPARAM(&mut request as *mut _ as isize));}}
-    request.result
+type HotkeyRequest = (String, String, mpsc::SyncSender<Result<(), String>>);
+static HOTKEY_REQUESTS: Mutex<VecDeque<HotkeyRequest>> = Mutex::new(VecDeque::new());
+
+fn take_hotkey_request() -> Option<HotkeyRequest> {
+    HOTKEY_REQUESTS.lock().ok()?.pop_front()
 }
+
+pub fn apply_global_hotkeys(wake: &str, settings: &str) -> Result<(), String> {
+    let parsed = parse_hotkey(wake)?;
+    let wake = format_hotkey(parsed.key, parsed.modifiers);
+    let settings = if settings.is_empty() {
+        String::new()
+    } else {
+        let h = parse_hotkey(settings)?;
+        if h == parsed { return Err("两个全局热键不能相同".into()); }
+        format_hotkey(h.key, h.modifiers)
+    };
+    let mut host = HIDDEN_HWND.load(Ordering::Acquire);
+    for _ in 0..100 {
+        if host != 0 { break; }
+        thread::sleep(Duration::from_millis(10));
+        host = HIDDEN_HWND.load(Ordering::Acquire);
+    }
+    if host == 0 { return Err("热键宿主尚未就绪".into()); }
+    let (tx, rx) = mpsc::sync_channel(1);
+    {
+        let mut queue = HOTKEY_REQUESTS.lock().map_err(|e| e.to_string())?;
+        queue.push_back((wake.clone(), settings.clone(), tx));
+        if let Err(e) = unsafe { PostMessageW(HWND(host as *mut _), WM_APP_REBIND_HOTKEYS, WPARAM(0), LPARAM(0)) } {
+            queue.pop_back();
+            return Err(format!("通知热键宿主失败：{e}"));
+        }
+    }
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(result) => result,
+        Err(_) => {
+            // UI 串行保存。宿主阻塞时撤销仍未处理的请求，避免恢复后应用过期配置。
+            let mut queue = HOTKEY_REQUESTS.lock().map_err(|e| e.to_string())?;
+            if let Some(i) = queue.iter().position(|r| r.0 == wake && r.1 == settings) {
+                queue.remove(i);
+            }
+            Err("热键宿主未及时响应".into())
+        }
+    }
+}
+
 unsafe fn rebind_hotkeys(hwnd:HWND,wake:&str,settings:&str)->Result<(),String> {
     let mut config=HOTKEY_CONFIG.get_or_init(||Mutex::new(("Win+V".into(),"Alt+X".into()))).lock().map_err(|e|e.to_string())?;
     let register=|wake:&str,settings:&str|->Result<(),String>{for (id,raw) in [(HOTKEY_WAKE,wake),(HOTKEY_ALT_X,settings)] {if raw.is_empty() || (id==HOTKEY_WAKE && raw=="Win+V"){continue;}let h=parse_hotkey(raw)?;RegisterHotKey(hwnd,id,HOT_KEY_MODIFIERS(h.modifiers|MOD_NOREPEAT.0),h.key).map_err(|_|"热键已被其他程序占用".to_string())?;}Ok(())};
@@ -118,14 +158,13 @@ const MENU_AUTOSTART: usize = 2004;
 const MENU_CLEAR: usize = 2005;
 const MENU_EXIT: usize = 2006;
 const MENU_PAUSE_CAPTURE: usize = 2007;
+const MENU_ABOUT: usize = 2008;
 static CAPTURE_PAUSED: AtomicBool = AtomicBool::new(false);
 pub fn is_capture_paused() -> bool { CAPTURE_PAUSED.load(Ordering::Relaxed) }
 pub fn set_capture_paused(paused: bool) {
     CAPTURE_PAUSED.store(paused, Ordering::Relaxed);
     unsafe {
-        let hwnd=HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _);
-        let data=build_tray_data(hwnd,HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut _));
-        let _=Shell_NotifyIconW(windows::Win32::UI::Shell::NIM_MODIFY,&data);
+        refresh_tray(HWND(HIDDEN_HWND.load(Ordering::Acquire) as *mut _));
     }
     emit(WinEvent::CapturePausedChanged(paused));
 }
@@ -157,6 +196,7 @@ pub enum WinEvent {
         cursor_x: i32,
         cursor_y: i32,
     },
+    OpenAbout { cursor_x: i32, cursor_y: i32 },
     ImportEcoPaste,
     ClearUnpinned,
     ExitRequested,
@@ -276,10 +316,31 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// 尝试获取单实例锁；若已有实例运行，则唤醒已有实例窗口并返回 None
-pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
-    let guard=acquire_named_instance(w!("Local\\LitePaste_SingleInstance_Mutex_v1"),std::env::args().any(|a|a=="--wait-prev"));
-    if guard.is_none() {unsafe {if let Ok(hwnd)=FindWindowW(w!("LitePasteHiddenHostClass"),None){let _=PostMessageW(hwnd,WM_APP_WAKE,WPARAM(last_external_hwnd() as usize),LPARAM(0));}}}
+static INSTANCE_ID: OnceLock<String> = OnceLock::new();
+
+fn instance_name(base: &str, tag: Option<&str>) -> windows::core::HSTRING {
+    match tag {
+        Some(tag) => format!("{base}_{tag}").into(),
+        None => base.into(),
+    }
+}
+
+pub fn host_class_name() -> windows::core::HSTRING {
+    instance_name("LitePasteHiddenHostClass", INSTANCE_ID.get().map(String::as_str))
+}
+
+/// 仅唤醒同一标签的宿主，默认名称保持兼容。
+pub fn acquire_single_instance(tag: Option<&str>, wait: bool) -> Option<SingleInstanceGuard> {
+    if let Some(tag) = tag { INSTANCE_ID.set(tag.into()).ok()?; }
+    let name = instance_name(r"Local\LitePaste_SingleInstance_Mutex_v1", tag);
+    let guard = acquire_named_instance(PCWSTR(name.as_ptr()), wait);
+    if guard.is_none() {
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(&host_class_name(), None) {
+                let _ = PostMessageW(hwnd, WM_APP_WAKE, WPARAM(last_external_hwnd() as usize), LPARAM(0));
+            }
+        }
+    }
     guard
 }
 fn acquire_named_instance(name:PCWSTR,wait:bool)->Option<SingleInstanceGuard> {
@@ -443,6 +504,30 @@ pub fn cursor_position() -> (i32, i32) {
     let mut point = POINT::default();
     unsafe { let _ = GetCursorPos(&mut point); }
     (point.x, point.y)
+}
+
+fn caret_anchor(pt: POINT) -> Option<(i32, i32)> {
+    if !(-31999..=100_000).contains(&pt.x) || !(-31999..=100_000).contains(&pt.y) {
+        return None;
+    }
+    Some((pt.x, pt.y + 8))
+}
+
+pub fn caret_screen_position(target_hwnd: isize) -> Option<(i32, i32)> {
+    unsafe {
+        let tid = GetWindowThreadProcessId(HWND(target_hwnd as *mut _), None);
+        if tid == 0 { return None; }
+        let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(tid, &mut info).ok()?;
+        let rect = info.rcCaret;
+        if info.hwndCaret.0.is_null() || rect == RECT::default() { return None; }
+        let mut pt = POINT { x: rect.left, y: rect.bottom };
+        ClientToScreen(info.hwndCaret, &mut pt).ok().ok()?;
+        if MonitorFromPoint(pt, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL).0.is_null() {
+            return None;
+        }
+        caret_anchor(pt)
+    }
 }
 
 pub fn monitor_work_area(x: i32, y: i32) -> (RECT, f32) {
@@ -778,10 +863,57 @@ pub fn toggle_autostart() -> Result<bool, String> {
     }
 }
 
+static KEYBOARD_HOOK: AtomicIsize = AtomicIsize::new(0);
+static KEYBOARD_HOOK_OK: AtomicBool = AtomicBool::new(false);
+static CLIPBOARD_LISTENER_OK: AtomicBool = AtomicBool::new(false);
+static TRAY_ICON_OK: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug)]
+pub struct WinHooksHealth {
+    pub host_alive: bool,
+    pub keyboard_hook: bool,
+    pub clipboard_listener: bool,
+    pub tray_icon: bool,
+    pub wake_hotkey: String,
+    pub settings_hotkey: String,
+}
+
+pub fn health_snapshot() -> WinHooksHealth {
+    let (wake_hotkey, settings_hotkey) = HOTKEY_CONFIG.get()
+        .and_then(|config| config.lock().ok().map(|pair| pair.clone())).unwrap_or_default();
+    WinHooksHealth {
+        host_alive: HIDDEN_HWND.load(Ordering::Acquire) != 0,
+        keyboard_hook: KEYBOARD_HOOK_OK.load(Ordering::Relaxed),
+        clipboard_listener: CLIPBOARD_LISTENER_OK.load(Ordering::Relaxed),
+        tray_icon: TRAY_ICON_OK.load(Ordering::Relaxed),
+        wake_hotkey, settings_hotkey,
+    }
+}
+
+unsafe fn ensure_keyboard_hook() {
+    if KEYBOARD_HOOK.load(Ordering::Relaxed) != 0 { return; }
+    let module = GetModuleHandleW(None).unwrap_or_default();
+    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), HINSTANCE(module.0), 0)
+        .unwrap_or_default();
+    KEYBOARD_HOOK.store(hook.0 as isize, Ordering::Relaxed);
+    KEYBOARD_HOOK_OK.store(!hook.0.is_null(), Ordering::Relaxed);
+}
+
+unsafe fn refresh_tray(hwnd: HWND) {
+    let icon = HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut _);
+    if hwnd.0.is_null() || icon.0.is_null() { return; }
+    let health = health_snapshot();
+    let data = build_tray_data(hwnd, icon, &health.wake_hotkey);
+    let ok = (health.tray_icon && Shell_NotifyIconW(NIM_MODIFY, &data).as_bool())
+        || Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+    TRAY_ICON_OK.store(ok, Ordering::Relaxed);
+}
+
 unsafe fn run_win32_loop() {
     let hmodule = GetModuleHandleW(None).unwrap_or_default();
     let hinstance = HINSTANCE(hmodule.0);
-    let class_name = w!("LitePasteHiddenHostClass");
+    let class = host_class_name();
+    let class_name = PCWSTR(class.as_ptr());
 
     let wc = WNDCLASSW {
         lpfnWndProc: Some(wnd_proc),
@@ -812,19 +944,19 @@ unsafe fn run_win32_loop() {
     TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
     // 1. 注册系统剪贴板监听
-    let _ = AddClipboardFormatListener(hwnd);
+    CLIPBOARD_LISTENER_OK.store(AddClipboardFormatListener(hwnd).is_ok(), Ordering::Relaxed);
 
     // 2. 注册偏好设置全局快捷键 Alt + X（呼出统一由 Win + V 负责）
-    let _ = RegisterHotKey(
+    let settings_registered = RegisterHotKey(
         hwnd,
         HOTKEY_ALT_X,
         HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0),
         b'X' as u32,
-    );
+    ).is_ok();
+    let _ = HOTKEY_CONFIG.set(Mutex::new(("Win+V".into(), if settings_registered { "Alt+X".into() } else { String::new() })));
 
     // 3. 安装低级键盘钩子接管 Win + V
-    let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0)
-        .unwrap_or_default();
+    ensure_keyboard_hook();
 
     sync_mouse_hook();
 
@@ -842,8 +974,8 @@ unsafe fn run_win32_loop() {
     // 5. 添加自定义图标的系统托盘
     let (tray_icon, own_icon) = create_custom_tray_icon();
     TRAY_ICON.store(tray_icon.0 as isize, Ordering::Relaxed);
-    let nid = build_tray_data(hwnd, tray_icon);
-    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    let nid = build_tray_data(hwnd, tray_icon, &health_snapshot().wake_hotkey);
+    TRAY_ICON_OK.store(Shell_NotifyIconW(NIM_ADD, &nid).as_bool(), Ordering::Relaxed);
 
     // 6. 运行标准 Win32 消息泵
     let mut msg = MSG::default();
@@ -861,6 +993,10 @@ unsafe fn run_win32_loop() {
         let _ = UnhookWinEvent(fg_hook);
     }
     clear_mouse_hook();
+    let hook = HHOOK(KEYBOARD_HOOK.swap(0, Ordering::Relaxed) as *mut _);
+    KEYBOARD_HOOK_OK.store(false, Ordering::Relaxed);
+    CLIPBOARD_LISTENER_OK.store(false, Ordering::Relaxed);
+    TRAY_ICON_OK.store(false, Ordering::Relaxed);
     if !hook.0.is_null() {
         let _ = UnhookWindowsHookEx(hook);
     }
@@ -871,9 +1007,14 @@ unsafe fn run_win32_loop() {
     TRAY_ICON.store(0, Ordering::Relaxed);
 }
 
-unsafe fn build_tray_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+fn hotkey_label(label: &str, key: &str) -> String {
+    if key.is_empty() { label.into() } else { format!("{label} ({key})") }
+}
+
+fn build_tray_data(hwnd: HWND, icon: HICON, wake_hotkey: &str) -> NOTIFYICONDATAW {
     let mut tip = [0u16; 128];
-    let text = if is_capture_paused() { "LitePaste · 已暂停监听 (Win+V)" } else { "LitePaste 轻量剪贴板 (Win+V)" };
+    let title = if is_capture_paused() { "LitePaste · 已暂停监听" } else { "LitePaste 轻量剪贴板" };
+    let text = hotkey_label(title, wake_hotkey);
     for (i, ch) in text.encode_utf16().take(127).enumerate() {
         tip[i] = ch;
     }
@@ -999,13 +1140,30 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
-    if taskbar_created != 0 && msg == taskbar_created {
-        let icon = HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut _);
-        let _ = Shell_NotifyIconW(NIM_ADD, &build_tray_data(hwnd, icon));
-        return LRESULT(0);
+    if msg == WM_POWERBROADCAST || (taskbar_created != 0 && msg == taskbar_created) {
+        V_CONSUMED.store(false, Ordering::Relaxed);
+        let health = health_snapshot();
+        if !health.host_alive { return LRESULT(0); }
+        if !health.keyboard_hook { ensure_keyboard_hook(); }
+        if !health.clipboard_listener {
+            CLIPBOARD_LISTENER_OK.store(AddClipboardFormatListener(hwnd).is_ok(), Ordering::Relaxed);
+        }
+        refresh_tray(hwnd);
+        return LRESULT((msg == WM_POWERBROADCAST) as isize);
     }
     match msg {
-        WM_APP_REBIND_HOTKEYS => { if let Some(request)=(lparam.0 as *mut HotkeyRequest).as_mut() {request.result=rebind_hotkeys(hwnd,&request.wake,&request.settings);}LRESULT(0) }
+        WM_APP_REBIND_HOTKEYS => {
+            if let Some((wake, settings, reply)) = take_hotkey_request() {
+                let old = health_snapshot();
+                let result = rebind_hotkeys(hwnd, &wake, &settings);
+                let changed = result.is_ok();
+                if reply.send(result).is_err() && changed {
+                    let _ = rebind_hotkeys(hwnd, &old.wake_hotkey, &old.settings_hotkey);
+                }
+                refresh_tray(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_APP_RECORD_HOTKEY => {emit(WinEvent::RecordHotkey(wparam.0 as u32));LRESULT(0)}
         WM_APP_SYNC_MOUSE_HOOK => { sync_mouse_hook(); LRESULT(0) }
         windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE => { emit(WinEvent::SystemThemeChanged(is_system_dark_mode())); LRESULT(0) }
@@ -1095,6 +1253,10 @@ unsafe extern "system" fn wnd_proc(
                         cursor_y: pt.y,
                     });
                 }
+                MENU_ABOUT => {
+                    let (cursor_x, cursor_y) = cursor_position();
+                    emit(WinEvent::OpenAbout { cursor_x, cursor_y });
+                }
                 MENU_PAUSE_CAPTURE => set_capture_paused(!is_capture_paused()),
                 MENU_IMPORT => emit(WinEvent::ImportEcoPaste),
                 MENU_AUTOSTART => {
@@ -1133,9 +1295,13 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         MF_STRING | MF_UNCHECKED
     };
 
-    let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("打开 LitePaste (Win+V)"));
+    let health = health_snapshot();
+    let open = windows::core::HSTRING::from(hotkey_label("打开 LitePaste", &health.wake_hotkey));
+    let settings = windows::core::HSTRING::from(hotkey_label("偏好设置", &health.settings_hotkey));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, &open);
     let _ = AppendMenuW(menu, if is_capture_paused() { MF_STRING | MF_CHECKED } else { MF_STRING }, MENU_PAUSE_CAPTURE, if is_capture_paused() { w!("暂停剪贴板监听（点击恢复）") } else { w!("暂停剪贴板监听") });
-    let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("偏好设置 (Alt+X)"));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, &settings);
+    let _ = AppendMenuW(menu, MF_STRING, MENU_ABOUT, w!("关于 LitePaste…"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_IMPORT, w!("导入 EcoPaste 历史记录"));
     let _ = AppendMenuW(menu, auto_flags, MENU_AUTOSTART, w!("开机静默自启 (--hidden)"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -1179,6 +1345,46 @@ pub fn restart_as_admin()->Result<(),String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebind_messages_only_take_local_requests() {
+        assert!(take_hotkey_request().is_none());
+        // 直接调用本进程的窗口过程，不创建窗口，也不向任何宿主投递消息。
+        let result = unsafe { wnd_proc(HWND::default(), WM_APP_REBIND_HOTKEYS, WPARAM(123), LPARAM(-1)) };
+        assert_eq!(result.0, 0);
+        for key in ["F2", "F3"] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            HOTKEY_REQUESTS.lock().unwrap().push_back((key.into(), String::new(), tx));
+            let (wake, settings, reply) = take_hotkey_request().unwrap();
+            assert_eq!(wake, key);
+            assert!(settings.is_empty() && HOTKEY_REQUESTS.try_lock().is_ok());
+            reply.send(Ok(())).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_millis(50)), Ok(Ok(())));
+        }
+        assert!(take_hotkey_request().is_none());
+    }
+
+    #[test]
+    fn tray_labels_health_and_multi_monitor_caret() {
+        let health = health_snapshot();
+        assert!(!health.host_alive && !health.keyboard_hook && !health.clipboard_listener && !health.tray_icon);
+        assert_eq!(hotkey_label("偏好设置", ""), "偏好设置");
+        assert_eq!(hotkey_label("打开", "Ctrl+V"), "打开 (Ctrl+V)");
+        assert_eq!(caret_anchor(POINT { x: -1900, y: -45 }), Some((-1900, -37)));
+        assert_eq!(caret_anchor(POINT { x: -32000, y: 0 }), None);
+        assert_eq!(caret_anchor(POINT { x: 0, y: i32::MAX }), None);
+    }
+
+    #[test]
+    fn instance_names_preserve_default_namespace() {
+        let mutex = r"Local\LitePaste_SingleInstance_Mutex_v1";
+        let class = "LitePasteHiddenHostClass";
+        assert_eq!(instance_name(mutex, None).to_string_lossy(), mutex);
+        assert_eq!(host_class_name().to_string_lossy(), class);
+        for base in [mutex, class] {
+            assert_eq!(instance_name(base, Some("QA-1")).to_string_lossy(), format!("{base}_QA-1"));
+        }
+    }
 
     #[test]
     fn hotkey_validation_and_instance_handoff() {

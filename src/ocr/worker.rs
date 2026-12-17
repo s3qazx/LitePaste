@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -111,6 +111,16 @@ fn write_json_line(out: &mut io::Stdout, val: serde_json::Value) -> io::Result<(
     let s = serde_json::to_string(&val).unwrap_or_else(|_| r#"{"ok":false,"err":"序列化失败"}"#.into());
     writeln!(out, "{s}")?;
     out.flush()
+}
+
+const MAX_WORKER_LINE: u64 = 2 * 1024 * 1024;
+
+fn read_worker_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<usize> {
+    let n = reader.take(MAX_WORKER_LINE + 1).read_until(b'\n', buf)?;
+    if n as u64 > MAX_WORKER_LINE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "OCR Worker 单行响应超过 2 MiB"));
+    }
+    Ok(n)
 }
 
 struct JobGuard(HANDLE);
@@ -293,7 +303,7 @@ impl ManagedWorker {
         }
         let stdin = child.stdin.take().ok_or("无法接管 Worker stdin")?;
         let stdout = child.stdout.take().ok_or("无法接管 Worker stdout")?;
-        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(2);
         thread::Builder::new()
             .name("litepaste-ocr-pipe".into())
             .spawn(move || {
@@ -302,7 +312,7 @@ impl ManagedWorker {
                 loop {
                     buf.clear();
                     // 使用按字节读取 + from_utf8_lossy，避免外部 exe 打印 GBK/非 UTF-8 杂音导致管道中断
-                    match reader.read_until(b'\n', &mut buf) {
+                    match read_worker_line(&mut reader, &mut buf) {
                         Ok(0) => {
                             let _ = tx.send(Err("子进程已退出".into()));
                             break;
@@ -547,5 +557,15 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         assert!(exited, "JobObject 句柄关闭后子进程必须立即终止，绝不能遗留孤儿进程");
+    }
+
+    #[test]
+    fn worker_line_limit_stops_unterminated_output() {
+        let mut buf = Vec::new();
+        let mut lines = &b"{}\nnext\n"[..];
+        assert_eq!(read_worker_line(&mut lines, &mut buf).unwrap(), 3);
+        buf.clear();
+        assert!(read_worker_line(&mut BufReader::new(io::repeat(b'x')), &mut buf).is_err());
+        assert_eq!(buf.len() as u64, MAX_WORKER_LINE + 1);
     }
 }

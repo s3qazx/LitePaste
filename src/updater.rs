@@ -8,7 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use windows::core::{w, PCWSTR};
+use windows::core::{s, w, GUID, PCWSTR};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Storage::FileSystem::{
@@ -19,6 +20,9 @@ use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCES
 const MAX_API_BYTES: usize = 256 * 1024;
 const MAX_SUMS_BYTES: usize = 64 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 160 * 1024 * 1024;
+const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_UNPACK_BYTES: u64 = 320 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 256;
 const MAX_REDIRECT_HOPS: usize = 5;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -512,7 +516,7 @@ where
                     let _ = fs::remove_file(&setup_path);
                     return Err("安装器 SHA-256 校验不匹配，已删除文件并中止更新".into());
                 }
-                verify_pe_header(&setup_path)?;
+                verify_update_binary(&setup_path, requires_signature(&current_exe)?)?;
                 on_status("校验通过，正在启动安装器覆盖升级…".into());
                 Ok(PreparedUpdate::Installer {
                     setup_exe: setup_path,
@@ -565,6 +569,8 @@ where
 pub fn spawn_prepared_update(prepared: PreparedUpdate) -> Result<(), String> {
     match prepared {
         PreparedUpdate::Installer { setup_exe } => {
+            let current = std::env::current_exe().map_err(|e| e.to_string())?;
+            verify_update_binary(&setup_exe, requires_signature(&current)?)?;
             Command::new(&setup_exe)
                 .args([
                     "/SILENT",
@@ -626,7 +632,9 @@ pub fn run_apply_update_cli(args: &[String]) -> Result<(), Box<dyn std::error::E
     let staged_dir = PathBuf::from(arg_val("--staged").ok_or("缺少 --staged")?);
     let tag = arg_val("--tag").unwrap_or_default();
 
-    wait_for_pid_exit(parent_pid, Duration::from_secs(12));
+    if !wait_for_pid_exit(parent_pid, Duration::from_secs(12)) {
+        return Err("无法确认旧版进程已退出，已取消覆盖更新".into());
+    }
     // 给 OS 极短时间释放刚退出进程的句柄（含 onnxruntime.dll）
     thread::sleep(Duration::from_millis(200));
 
@@ -674,10 +682,15 @@ pub fn cleanup_stale_update_temp_dirs() {
     let Ok(entries) = fs::read_dir(&temp) else {
         return;
     };
-    let my_pid_prefix = format!("litepaste-update-{}-", std::process::id());
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("litepaste-update-") && !name.starts_with(&my_pid_prefix) {
+        let Some((pid, stamp)) = name.strip_prefix("litepaste-update-").and_then(|s| s.split_once('-')) else { continue; };
+        let Ok(pid) = pid.parse::<u32>() else { continue; };
+        if pid == 0 || pid == std::process::id() || stamp.parse::<u128>().is_err() { continue; }
+        if entry.metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink()
+            && m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(600)))
+            && wait_for_pid_exit(pid, Duration::ZERO)
+        {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -685,97 +698,130 @@ pub fn cleanup_stale_update_temp_dirs() {
 
 /// 便携目录原地覆盖（可单测）：先备份 `.old` 再替换，任何关键步骤失败则全量回滚，并保留用户自定义模型子目录
 pub(crate) fn apply_portable_swap(target_dir: &Path, staged_dir: &Path) -> Result<(), String> {
-    let staged_exe = staged_dir.join("litepaste.exe");
-    verify_pe_header(&staged_exe)?;
+    swap_with_model_copy(target_dir, staged_dir, preserve_custom_ocr_models)
+}
 
+fn swap_with_model_copy(
+    target_dir: &Path,
+    staged_dir: &Path,
+    preserve: impl FnOnce(&Path, &Path) -> Result<usize, String>,
+) -> Result<(), String> {
+    let staged_exe = staged_dir.join("litepaste.exe");
     let target_exe = target_dir.join("litepaste.exe");
+    let temp_exe = target_dir.join("litepaste.exe.staged_new");
     let backup_exe = target_dir.join("litepaste.exe.old");
     let target_ocr = target_dir.join("ocr");
     let backup_ocr = target_dir.join("ocr.old");
     let staged_ocr = staged_dir.join("ocr");
-
+    let exists = |p: &Path| p.try_exists().map_err(|e| e.to_string());
+    if exists(&backup_exe)? || exists(&backup_ocr)? || exists(&temp_exe)? {
+        return Err("发现尚未处理的更新备份或暂存文件，已停止覆盖".into());
+    }
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    let require_signed = requires_signature(&target_exe)? || requires_signature(&current)?;
+    let update_ocr = exists(&staged_ocr)?;
     let mut exe_backed_up = false;
     let mut ocr_backed_up = false;
-
+    let mut ocr_started = false;
+    // 独占创建同目录暂存文件，避免两个更新器互相覆盖。
+    File::create_new(&temp_exe).map_err(|e| format!("创建暂存程序失败：{e}"))?;
     let result: Result<(), String> = (|| {
-        // 1. 重命名旧主程序（带短暂重试防杀软/文件锁瞬时占用）
-        if target_exe.exists() {
-            retry_fs_op(|| atomic_replace(&target_exe, &backup_exe))?;
-            exe_backed_up = true;
-        }
-        // 2. 放入新主程序
-        copy_file_flush(&staged_exe, &target_exe)?;
+        copy_file_flush(&staged_exe, &temp_exe)?;
+        verify_update_binary(&temp_exe, require_signed)?;
+        retry_fs_op(|| fs::rename(&target_exe, &backup_exe).map_err(|e| e.to_string()))?;
+        exe_backed_up = true;
+        retry_fs_op(|| atomic_replace(&temp_exe, &target_exe))?;
 
-        // 3. 覆盖随包 ocr/ 目录，同时保留用户自行放进 ocr/models/ 的自定义子目录
-        if staged_ocr.is_dir() {
-            if target_ocr.exists() {
-                if backup_ocr.exists() {
-                    let _ = fs::remove_dir_all(&backup_ocr);
-                }
+        if update_ocr {
+            if exists(&target_ocr)? {
                 retry_fs_op(|| fs::rename(&target_ocr, &backup_ocr).map_err(|e| e.to_string()))?;
                 ocr_backed_up = true;
             }
+            ocr_started = true;
             copy_dir_recursive(&staged_ocr, &target_ocr)?;
+            verify_runtime(&target_ocr)?;
             if ocr_backed_up {
-                preserve_custom_ocr_models(&backup_ocr, &target_ocr);
+                preserve(&backup_ocr, &target_ocr)?;
             }
-        }
-
-        // 4. 顺手同步文档与溯源清单（非关键文件，失败不回滚主程序）
-        for file in ["README.md", "CHANGELOG.md", "BUILD-INFO.json"] {
-            let src = staged_dir.join(file);
-            if src.is_file() {
-                let _ = copy_file_flush(&src, &target_dir.join(file));
-            }
-        }
-        let staged_docs = staged_dir.join("docs");
-        if staged_docs.is_dir() {
-            let _ = copy_dir_recursive(&staged_docs, &target_dir.join("docs"));
         }
         Ok(())
     })();
 
-    if let Err(err) = result {
-        // 自动回滚
-        if exe_backed_up && backup_exe.is_file() {
-            let _ = retry_fs_op(|| atomic_replace(&backup_exe, &target_exe));
+    if let Err(mut err) = result {
+        let _ = fs::remove_file(&temp_exe);
+        if ocr_started {
+            let restore = (|| -> Result<(), String> {
+                if exists(&target_ocr)? {
+                    retry_fs_op(|| fs::remove_dir_all(&target_ocr).map_err(|e| e.to_string()))?;
+                }
+                if ocr_backed_up {
+                    retry_fs_op(|| fs::rename(&backup_ocr, &target_ocr).map_err(|e| e.to_string()))?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = restore { err.push_str(&format!("；OCR 回滚失败：{e}")); }
         }
-        if ocr_backed_up && backup_ocr.is_dir() {
-            let _ = fs::remove_dir_all(&target_ocr);
-            let _ = retry_fs_op(|| fs::rename(&backup_ocr, &target_ocr).map_err(|e| e.to_string()));
+        if exe_backed_up {
+            if let Err(e) = retry_fs_op(|| atomic_replace(&backup_exe, &target_exe)) {
+                err.push_str(&format!("；主程序回滚失败：{e}"));
+            }
         }
         return Err(err);
     }
 
     let _ = fs::remove_file(&backup_exe);
-    if backup_ocr.exists() {
-        let _ = fs::remove_dir_all(&backup_ocr);
+    if ocr_backed_up { let _ = fs::remove_dir_all(&backup_ocr); }
+    // 文档不参与程序与模型的事务。
+    for file in ["README.md", "CHANGELOG.md", "BUILD-INFO.json", "LICENSE", "THIRD-PARTY-NOTICES.txt"] {
+        let src = staged_dir.join(file);
+        if src.is_file() { let _ = copy_file_flush(&src, &target_dir.join(file)); }
     }
+    let docs = staged_dir.join("docs");
+    if docs.is_dir() { let _ = copy_dir_recursive(&docs, &target_dir.join("docs")); }
     Ok(())
 }
 
-/// 升级覆盖随包 `ocr/` 时，自动将用户自行添加到旧 `ocr/models/` 下的非默认模型子目录保留回新目录
-fn preserve_custom_ocr_models(old_ocr: &Path, new_ocr: &Path) {
+fn model_totals(path: &Path) -> io::Result<(u64, u64)> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_file() { return Ok((1, meta.len())); }
+    if !meta.is_dir() { return Err(io::Error::other("模型目录包含不支持的链接或特殊文件")); }
+    let mut totals = (0, 0);
+    for entry in fs::read_dir(path)? {
+        let (count, bytes) = model_totals(&entry?.path())?;
+        totals.0 += count;
+        totals.1 += bytes;
+    }
+    Ok(totals)
+}
+
+fn preserve_custom_ocr_models(old_ocr: &Path, new_ocr: &Path) -> Result<usize, String> {
     let old_models = old_ocr.join("models");
     let new_models = new_ocr.join("models");
-    let Ok(entries) = fs::read_dir(&old_models) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let dest = new_models.join(&name);
-        if dest.exists() {
-            // 默认随包目录（如 ppocr-v5-mobile）使用新版覆盖，不从旧版回拷
-            continue;
-        }
-        if let Ok(ft) = entry.file_type() {
-            if ft.is_dir() {
-                let _ = copy_dir_recursive(&entry.path(), &dest);
-            } else if ft.is_file() {
-                let _ = copy_file_flush(&entry.path(), &dest);
+    if !old_models.try_exists().map_err(|e| e.to_string())? { return Ok(0); }
+    let mut preserved = 0;
+    for entry in fs::read_dir(&old_models).map_err(|e| format!("读取旧模型目录失败：{e}"))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let src = entry.path();
+        let dest = new_models.join(entry.file_name());
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if dest.try_exists().map_err(|e| e.to_string())? {
+            if ft.is_dir() && dest.is_dir() && entry.file_name().eq_ignore_ascii_case("ppocr-v5-mobile") {
+                continue;
             }
+            return Err(format!("新版文件与自定义模型重名：{}", dest.display()));
         }
+        let before = model_totals(&src).map_err(|e| format!("读取模型 {} 失败：{e}", src.display()))?;
+        if ft.is_dir() {
+            copy_dir_recursive(&src, &dest)
+        } else {
+            copy_file_flush(&src, &dest)
+        }.map_err(|e| format!("保留自定义模型 {} 失败：{e}", src.display()))?;
+        if model_totals(&dest).map_err(|e| e.to_string())? != before {
+            return Err(format!("模型文件数或字节数校验失败：{}", dest.display()));
+        }
+        preserved += 1;
     }
+    Ok(preserved)
 }
 
 /// 安全解压官方便携 ZIP（反路径穿越、禁符号链接、仅放行白名单发布文件）
@@ -783,6 +829,8 @@ pub(crate) fn unpack_portable_release_zip(zip_path: &Path, staged_dir: &Path) ->
     let file = File::open(zip_path).map_err(|e| format!("打开更新压缩包失败: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(BufReader::new(file)).map_err(|e| format!("解析更新 ZIP 失败: {e}"))?;
+    if archive.len() > MAX_ZIP_ENTRIES { return Err("更新 ZIP 条目数量超限".into()); }
+    let mut remaining = MAX_UNPACK_BYTES;
     fs::create_dir_all(staged_dir).map_err(|e| e.to_string())?;
 
     for i in 0..archive.len() {
@@ -822,20 +870,41 @@ pub(crate) fn unpack_portable_release_zip(zip_path: &Path, staged_dir: &Path) ->
                 rel_comps.join("/")
             ));
         }
+        let declared = entry.size();
+        let limit = zip_entry_limit(declared, remaining)?;
         let mut dest = staged_dir.to_path_buf();
         for seg in rel_comps {
+            if seg.contains(':') || seg.ends_with(['.', ' ']) {
+                return Err("更新包包含非法 Windows 文件名".into());
+            }
             dest.push(seg);
         }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let mut out = File::create(&dest).map_err(|e| e.to_string())?;
-        io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        let mut out = File::create_new(&dest).map_err(|e| e.to_string())?;
+        let actual = copy_bounded(&mut entry, &mut out, limit)?;
+        if actual != declared { return Err("更新 ZIP 解压大小与声明不一致".into()); }
+        remaining -= actual;
     }
 
-    let exe = staged_dir.join("litepaste.exe");
-    verify_pe_header(&exe)?;
-    Ok(())
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    verify_update_binary(&staged_dir.join("litepaste.exe"), requires_signature(&current)?)?;
+    verify_runtime(&staged_dir.join("ocr"))
+}
+
+fn zip_entry_limit(declared: u64, remaining: u64) -> Result<u64, String> {
+    let limit = MAX_ENTRY_BYTES.min(remaining);
+    if declared > limit { return Err("更新 ZIP 超出解压容量限制".into()); }
+    Ok(limit)
+}
+
+fn copy_bounded(input: &mut impl Read, output: &mut impl Write, limit: u64) -> Result<u64, String> {
+    let count = io::copy(&mut input.take(limit), output).map_err(|e| e.to_string())?;
+    if input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+        return Err("更新 ZIP 超出解压容量限制".into());
+    }
+    Ok(count)
 }
 
 fn is_allowed_release_relpath(parts: &[String]) -> bool {
@@ -845,10 +914,113 @@ fn is_allowed_release_relpath(parts: &[String]) -> bool {
     if parts.len() == 1 {
         return matches!(
             first,
-            "litepaste.exe" | "README.md" | "CHANGELOG.md" | "BUILD-INFO.json"
+            "litepaste.exe" | "README.md" | "CHANGELOG.md" | "BUILD-INFO.json" | "LICENSE" | "THIRD-PARTY-NOTICES.txt"
         );
     }
     matches!(first, "ocr" | "docs")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthenticodeStatus {
+    ValidSigned,
+    Unsigned,
+    InvalidSignature(u32),
+}
+
+// 对齐 wintrust.h 的 WINTRUST_FILE_INFO / WINTRUST_DATA，联合体仅使用 pFile。
+#[repr(C)]
+struct TrustFile {
+    size: u32,
+    path: PCWSTR,
+    file: windows::Win32::Foundation::HANDLE,
+    subject: *mut GUID,
+}
+
+#[repr(C)]
+struct TrustData {
+    size: u32,
+    callback: *mut std::ffi::c_void,
+    sip: *mut std::ffi::c_void,
+    ui: u32,
+    revocation: u32,
+    choice: u32,
+    file: *mut TrustFile,
+    state_action: u32,
+    state: windows::Win32::Foundation::HANDLE,
+    url: *mut u16,
+    flags: u32,
+    context: u32,
+    signature_settings: *mut std::ffi::c_void,
+}
+
+pub fn verify_authenticode(path: &Path) -> AuthenticodeStatus {
+    use windows::Win32::Foundation::{FreeLibrary, HWND};
+    use AuthenticodeStatus::*;
+    type Verify = unsafe extern "system" fn(HWND, *mut GUID, *mut TrustData) -> i32;
+
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut file = TrustFile {
+        size: std::mem::size_of::<TrustFile>() as u32,
+        path: PCWSTR(wide.as_ptr()),
+        file: Default::default(),
+        subject: std::ptr::null_mut(),
+    };
+    let mut action = GUID::from_u128(0x00aac56b_cd44_11d0_8cc2_00c04fc295ee);
+    unsafe {
+        // 其余字段按 WTD_STATEACTION_IGNORE 置零，不申请需手动释放的验证状态。
+        let mut data: TrustData = std::mem::zeroed();
+        data.size = std::mem::size_of::<TrustData>() as u32;
+        data.ui = 2; // WTD_UI_NONE
+        data.choice = 1; // WTD_CHOICE_FILE
+        data.file = &mut file;
+        data.flags = 0x80; // WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+        let module = match LoadLibraryExW(w!("wintrust.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
+            Ok(module) => module,
+            Err(e) => return InvalidSignature(e.code().0 as u32),
+        };
+        let status = match GetProcAddress(module, s!("WinVerifyTrust")) {
+            Some(proc) => {
+                let verify: Verify = std::mem::transmute(proc);
+                match verify(HWND(-1isize as *mut _), &mut action, &mut data) as u32 {
+                    0 => ValidSigned,
+                    0x800b0100 => Unsigned, // TRUST_E_NOSIGNATURE
+                    code => InvalidSignature(code),
+                }
+            }
+            None => InvalidSignature(windows::core::Error::from_win32().code().0 as u32),
+        };
+        let _ = FreeLibrary(module);
+        status
+    }
+}
+
+fn check_signature(status: AuthenticodeStatus, require_signed: bool) -> Result<bool, String> {
+    match status {
+        AuthenticodeStatus::ValidSigned => Ok(true),
+        AuthenticodeStatus::Unsigned if !require_signed => Ok(false),
+        AuthenticodeStatus::Unsigned => Err("已签名版本不可降级为未签名程序".into()),
+        AuthenticodeStatus::InvalidSignature(code) => Err(format!("数字签名验证失败（0x{code:08X}）")),
+    }
+}
+
+fn requires_signature(current: &Path) -> Result<bool, String> {
+    check_signature(verify_authenticode(current), false)
+        .map_err(|e| format!("当前程序 {e}"))
+}
+
+fn verify_update_binary(path: &Path, require_signed: bool) -> Result<(), String> {
+    verify_pe_header(path)?;
+    check_signature(verify_authenticode(path), require_signed)
+        .map_err(|e| format!("{}：{e}", path.display()))?;
+    Ok(())
+}
+
+fn verify_runtime(ocr: &Path) -> Result<(), String> {
+    let dll = ocr.join("onnxruntime.dll");
+    if dll.try_exists().map_err(|e| e.to_string())? {
+        verify_update_binary(&dll, false)?;
+    }
+    Ok(())
 }
 
 fn verify_pe_header(path: &Path) -> Result<(), String> {
@@ -899,7 +1071,7 @@ fn create_update_temp_dir() -> Result<PathBuf, String> {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let dir = base.join(format!("litepaste-update-{}-{ts}", std::process::id()));
-    fs::create_dir_all(&dir).map_err(|e| format!("创建更新临时目录失败: {e}"))?;
+    fs::create_dir(&dir).map_err(|e| format!("创建更新临时目录失败: {e}"))?;
     Ok(dir)
 }
 
@@ -914,12 +1086,16 @@ fn format_download_progress(tag: &str, done: u64, total: u64) -> String {
     }
 }
 
-fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     unsafe {
-        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-            let _ = WaitForSingleObject(handle, ms) == WAIT_OBJECT_0;
-            let _ = CloseHandle(handle);
+        match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(handle) => {
+                let ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+                let exited = WaitForSingleObject(handle, ms) == WAIT_OBJECT_0;
+                let _ = CloseHandle(handle);
+                exited
+            }
+            Err(e) => e.code() == windows::core::HRESULT::from_win32(87), // PID 已不存在
         }
     }
 }
@@ -974,6 +1150,8 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), String> {
             copy_dir_recursive(&entry.path(), &target)?;
         } else if ft.is_file() {
             copy_file_flush(&entry.path(), &target)?;
+        } else {
+            return Err(format!("不支持复制链接或特殊文件：{}", entry.path().display()));
         }
     }
     Ok(())
@@ -1069,13 +1247,128 @@ mod tests {
     }
 
     fn fake_valid_pe(tag: &[u8]) -> Vec<u8> {
-        let mut buf = vec![0u8; 128];
-        buf[0..2].copy_from_slice(b"MZ");
-        buf[60..64].copy_from_slice(&64u32.to_le_bytes());
-        buf[64..68].copy_from_slice(b"PE\0\0");
-        buf[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        // WinTrust 需要完整的 PE32+ 可选头、数据目录与节表，不能仅伪造 MZ/PE 魔数。
+        let mut buf = vec![0u8; 1024];
+        buf[..2].copy_from_slice(b"MZ");
+        buf[60] = 128;
+        buf[128..132].copy_from_slice(b"PE\0\0");
+        buf[132..136].copy_from_slice(&[0x64, 0x86, 1, 0]);
+        buf[148..152].copy_from_slice(&[240, 0, 0x22, 0]);
+        let opt = &mut buf[152..392];
+        opt[..2].copy_from_slice(&0x20bu16.to_le_bytes());
+        for (offset, value) in [(4, 512u32), (16, 4096), (20, 4096), (24, 0x400000),
+            (32, 4096), (36, 512), (40, 6), (48, 6), (56, 8192), (60, 512),
+            (68, 3), (72, 1048576), (80, 4096), (88, 1048576), (96, 4096), (108, 16)] {
+            opt[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+        }
+        buf[392..397].copy_from_slice(b".text");
+        for (offset, value) in [(400, 1u32), (404, 4096), (408, 512), (412, 512), (428, 0x60000020)] {
+            buf[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+        }
+        buf[512] = 0xc3;
         buf.extend_from_slice(tag);
         buf
+    }
+
+    #[test]
+    fn authenticode_signed_unsigned_tampered_and_downgrade() {
+        use AuthenticodeStatus::*;
+        let unsigned = std::env::current_exe().unwrap();
+        assert_eq!(verify_authenticode(&unsigned), Unsigned);
+        let signed = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/kernel32.dll");
+        assert_eq!(verify_authenticode(&signed), ValidSigned);
+        assert!(verify_update_binary(&unsigned, true).is_err());
+        assert!(verify_update_binary(&unsigned, false).is_ok());
+        assert!(verify_update_binary(&signed, true).is_ok());
+        let dir = test_dir("signature");
+        let staged = dir.join("litepaste.exe.staged_new");
+        fs::copy(&signed, &staged).unwrap();
+        assert_eq!(verify_authenticode(&staged), ValidSigned);
+        let dll = dir.join("onnxruntime.dll");
+        let mut bytes = fs::read(signed).unwrap();
+        bytes[0x40] ^= 1; // 仅改隔离副本的 DOS stub，保留 PE 头与证书表。
+        fs::write(&dll, bytes).unwrap();
+        assert!(matches!(verify_authenticode(&dll), InvalidSignature(_)));
+        assert!(verify_runtime(&dir).is_err());
+        assert!(verify_update_binary(&dll, true).is_err());
+        let zip = dir.join("tampered.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&zip).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("litepaste.exe", options).unwrap();
+        writer.write_all(&fake_valid_pe(b"unsigned")).unwrap();
+        writer.start_file("ocr/onnxruntime.dll", options).unwrap();
+        writer.write_all(&fs::read(&dll).unwrap()).unwrap();
+        writer.finish().unwrap();
+        let err = unpack_portable_release_zip(&zip, &dir.join("out")).unwrap_err();
+        assert!(err.contains("onnxruntime.dll") && err.contains("数字签名验证失败"), "{err}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn test_dir(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("litepaste-{label}-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn locked_custom_model_rolls_back_exe_and_ocr() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = test_dir("rollback");
+        let target = base.join("app");
+        let staged = base.join("staged");
+        let custom = target.join("ocr/models/my-model/nested/weights.bin");
+        fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        fs::create_dir_all(staged.join("ocr")).unwrap();
+        fs::write(&custom, b"only copy").unwrap();
+        fs::write(target.join("ocr/old.txt"), b"old").unwrap();
+        fs::write(staged.join("ocr/new.txt"), b"new").unwrap();
+        let old = fake_valid_pe(b"old");
+        fs::write(target.join("litepaste.exe"), &old).unwrap();
+        fs::write(staged.join("litepaste.exe"), fake_valid_pe(b"new")).unwrap();
+        // Windows 会阻止包含打开文件的目录改名。等 ocr.old 就位后再锁住唯一副本。
+        let err = swap_with_model_copy(&target, &staged, |backup, new| {
+            let _locked = File::options().read(true).share_mode(0)
+                .open(backup.join("models/my-model/nested/weights.bin")).unwrap();
+            preserve_custom_ocr_models(backup, new)
+        }).unwrap_err();
+        assert!(err.contains("保留自定义模型"), "{err}");
+        assert_eq!(fs::read(target.join("litepaste.exe")).unwrap(), old);
+        assert_eq!(fs::read(&custom).unwrap(), b"only copy");
+        assert_eq!(fs::read(target.join("ocr/old.txt")).unwrap(), b"old");
+        for name in ["ocr/new.txt", "ocr.old", "litepaste.exe.old", "litepaste.exe.staged_new"] {
+            assert!(!target.join(name).exists(), "{name}");
+        }
+        assert_eq!(model_totals(&target.join("ocr/models")).unwrap(), (1, 9));
+        assert!(!wait_for_pid_exit(std::process::id(), Duration::ZERO));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn zip_budget_rejects_excess_entries_and_stream_overflow() {
+        let mib = 1024 * 1024;
+        assert_eq!(zip_entry_limit(128 * mib, MAX_UNPACK_BYTES), Ok(128 * mib));
+        assert!(zip_entry_limit(128 * mib + 1, MAX_UNPACK_BYTES).is_err());
+        let remaining = MAX_UNPACK_BYTES - 2 * 128 * mib;
+        assert_eq!(zip_entry_limit(64 * mib, remaining), Ok(64 * mib));
+        assert!(zip_entry_limit(64 * mib + 1, remaining).is_err());
+        let base = test_dir("budget");
+        let zip = base.join("large.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&zip).unwrap());
+        for i in 0..257 {
+            writer.start_file(format!("docs/{i}.txt"), zip::write::SimpleFileOptions::default()).unwrap();
+        }
+        writer.finish().unwrap();
+        let err = unpack_portable_release_zip(&zip, &base.join("out")).unwrap_err();
+        assert!(err.contains("条目数量"), "{err}");
+        for name in ["LICENSE", "THIRD-PARTY-NOTICES.txt"] {
+            assert!(is_allowed_release_relpath(&[name.into()]));
+        }
+        let mut out = Vec::new();
+        assert!(copy_bounded(&mut &b"12345"[..], &mut out, 4).is_err());
+        assert_eq!(out, b"1234");
+        assert_eq!(copy_bounded(&mut &b"abc"[..], &mut io::sink(), 3).unwrap(), 3);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -1101,7 +1394,7 @@ mod tests {
             z.start_file("LitePaste-v0.7.0-windows-x64/litepaste.exe", opt).unwrap();
             z.write_all(&new_pe).unwrap();
             z.start_file("LitePaste-v0.7.0-windows-x64/ocr/onnxruntime.dll", opt).unwrap();
-            z.write_all(b"new-ort").unwrap();
+            z.write_all(&fake_valid_pe(b"new-ort")).unwrap();
             z.start_file("LitePaste-v0.7.0-windows-x64/ocr/models/ppocr-v5-mobile/det.onnx", opt).unwrap();
             z.write_all(b"new-det").unwrap();
             z.finish().unwrap();
@@ -1111,7 +1404,7 @@ mod tests {
         apply_portable_swap(&target, &staged).unwrap();
 
         assert_eq!(fs::read(target.join("litepaste.exe")).unwrap(), new_pe);
-        assert_eq!(fs::read(target.join("ocr/onnxruntime.dll")).unwrap(), b"new-ort");
+        assert_eq!(fs::read(target.join("ocr/onnxruntime.dll")).unwrap(), fake_valid_pe(b"new-ort"));
         assert_eq!(
             fs::read(target.join("ocr/models/ppocr-v5-mobile/det.onnx")).unwrap(),
             b"new-det"
@@ -1131,6 +1424,26 @@ mod tests {
         assert_eq!(detect_install_mode_at(&target), InstallMode::Installed);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn custom_model_collision_keeps_both_versions_and_existing_backup() {
+        let base = test_dir("collision");
+        let old = base.join("app/ocr");
+        let new = base.join("staged/ocr");
+        for dir in [&old, &new] { fs::create_dir_all(dir.join("models/custom")).unwrap(); }
+        let file = "models/custom/model.onnx";
+        fs::write(old.join(file), b"user").unwrap();
+        fs::write(new.join(file), b"incoming").unwrap();
+        assert!(preserve_custom_ocr_models(&old, &new).is_err());
+        assert_eq!(fs::read(old.join(file)).unwrap(), b"user");
+        assert_eq!(fs::read(new.join(file)).unwrap(), b"incoming");
+        let backup = base.join("app/ocr.old");
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("saved"), b"saved").unwrap();
+        assert!(apply_portable_swap(&base.join("app"), &base.join("staged")).unwrap_err().contains("备份"));
+        assert_eq!(fs::read(backup.join("saved")).unwrap(), b"saved");
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

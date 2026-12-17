@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, AboutSlint, Palette as WidgetPalette } from "std-widgets.slint";
 
 export struct GroupTabData { id: int, name: string, count: int }
 
@@ -70,6 +70,7 @@ global Palette {
     out property <color> success: dark ? #34D399 : #047857;
     out property <color> match-bg: dark ? #FBBF24 : #FACC15;
     out property <color> match-fg: #14161A;
+    out property <color> warning-text: dark ? #FBBF24 : #A84A08;
     out property <color> star: dark ? #FBBF24 : #D97706;
     out property <color> danger: dark ? #FF7B72 : #C81E1E;
     out property <color> danger-bg: dark ? #31191D : #FEE2E2;
@@ -360,7 +361,7 @@ component SettingSwitch inherits Rectangle {
                     border-radius: 10px;
                     background: #FFFFFF;
                     border-width: root.checked ? 0px : 1px;
-                    border-color: Palette.divider;
+                    border-color: Palette.dark ? Palette.divider : #818C9D;
                     animate x { duration: 150ms; easing: ease-out; }
                 }
             }
@@ -405,6 +406,56 @@ component ResizeGrip inherits Rectangle {
             if (self.pressed) {
                 root.step();
             }
+        }
+    }
+}
+
+component MenuRow inherits Rectangle {
+    in property <string> label;
+    in property <string> shortcut;
+    in property <bool> danger;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.label;
+    height: 28px;
+    border-radius: 6px;
+    background: hit.has-hover ? (root.danger ? Palette.danger-bg : Palette.bg-selected) : transparent;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            color: root.danger ? Palette.danger : Palette.text-primary;
+            font-size: TypeScale.body;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: root.shortcut;
+            color: Palette.text-muted;
+            font-size: TypeScale.sm;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+        }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component FeedbackBar inherits Rectangle {
+    in property <string> message;
+    in property <color> tone;
+    height: 28px;
+    background: Palette.bg-surface;
+    Rectangle { y: 0px; height: 1px; background: Palette.divider; }
+    Flickable {
+        x: 12px; width: parent.width - 24px;
+        content-width: max(self.width, feedback.preferred-width);
+        content-height: self.height;
+        feedback := Text {
+            text: root.message;
+            color: root.tone;
+            font-size: TypeScale.sm;
+            vertical-alignment: center;
         }
     }
 }
@@ -458,7 +509,22 @@ export component AppWindow inherits Window {
         if (mode == "assign" || mode == "app") { root.focus-root(); } else { group-input.focus(); }
     }
 
+    function show-context(idx: int, x: length, y: length) {
+        if (idx < 0 || idx >= root.items.length || root.search-pending) { return; }
+        root.selected-index = idx;
+        root.context-item = root.items[idx];
+        root.context-x = x;
+        root.context-y = y;
+        root.context-open = true;
+    }
+
     public function dispatch-key(key: int, ctrl: bool, shift: bool, alt: bool) -> bool {
+        let pending = root.search-pending;
+        if (root.search-pending) { root.flush-pending-search(); }
+        if (root.context-open) {
+            root.context-open = false;
+            if (key == 27 || key == 93 || (key == 121 && shift)) { return true; }
+        }
         if (key == 27) {
             if (root.confirm-kind != "") { root.confirm-cancel(); }
             else if (root.group-bar-open) { root.group-bar-open = false; root.focus-root(); root.restore-panel-focus-mode(); }
@@ -474,6 +540,15 @@ export component AppWindow inherits Window {
             return true;
         }
         if (root.group-bar-open || root.note-editing || root.settings-open) { return false; }
+        if (!root.preview-open && (key == 93 || (key == 121 && shift))) {
+            let idx = root.selected-index;
+            if (idx >= 0 && idx < root.items.length) {
+                let row = root.items[idx];
+                root.show-context(idx, row.card_x * 1px + 24px,
+                    sv.absolute-position.y + sv.content-y + (row.card_y + row.card_height) * 1px);
+            }
+            return true;
+        }
         let editing = search-input.has-focus;
         let id = root.preview-open ? root.preview-id : (root.items.length > root.selected-index ? root.items[root.selected-index].id : -1);
         if (ctrl && key == 79) { if (id >= 0) { root.trigger-ext-action(id); } return true; }
@@ -492,9 +567,9 @@ export component AppWindow inherits Window {
         if (ctrl && key == 70) { root.focus-search(); search-input.select-all(); return true; }
         if (ctrl && key == 78) { root.open-group-bar("create"); return true; }
         if (ctrl && key == 81) { root.active-range = root.active-range == "all" ? "favorite" : "all"; root.filter-changed(root.active-range,root.active-category); return true; }
-        if (ctrl && key == 67 && (!editing || root.search-text == "")) { if (id >= 0) { root.copy-only-item(id); } return true; }
+        if (ctrl && key == 67 && (pending || !editing || root.search-text == "")) { if (id >= 0) { root.copy-only-item(id); } return true; }
         if (ctrl && key == 90 && !editing) { root.undo-delete(); return true; }
-        if ((key == 46 || (ctrl && key == 8)) && !editing) { root.delete-selected(); return true; }
+        if ((key == 46 || (ctrl && key == 8)) && (pending || !editing)) { root.delete-selected(); return true; }
         if (key == 38 || key == 40) { root.move-selection(key == 38 ? -1 : 1); return true; }
         if ((key == 37 || key == 39) && (!editing || root.search-text == "")) {
             let idx = root.active-category == "text" ? 1 : root.active-category == "image" ? 2 : root.active-category == "files" ? 3 : 0;
@@ -525,6 +600,27 @@ export component AppWindow inherits Window {
     callback toggle-confirm-delete();
     callback edit-note-selected();
     callback save-note(int, string);
+    in-out property <bool> search-pending: false;
+    callback flush-pending-search();
+    in-out property <int> revealed-secret-id: -1;
+    in-out property <bool> context-open: false;
+    private property <length> context-x;
+    private property <length> context-y;
+    private property <ClipCardData> context-item;
+    changed context-open => {
+        if (!root.context-open) { root.context-item = {}; }
+    }
+    in property <string> startup-warning;
+    in property <string> safe-message;
+    in property <string> diag-summary;
+    in property <bool> diag-busy;
+    in-out property <bool> diag-copy-requested;
+    callback refresh-diagnostics(bool);
+    callback open-document(bool);
+    pure callback feedback-level(string) -> int;
+    private property <int> level: root.feedback-level(root.status-hint);
+    private property <color> feedback-color: root.level < 0 ? Palette.danger : root.level > 0 ? Palette.success : Palette.accent-text;
+    private property <string> privacy-text: "剪贴板数据默认仅保存在本机 SQLite 与本地缓存目录；默认离线 OCR 绝不上传图片。仅当你主动配置并启用在线 Vision 接口时，识别图片才会加密发送至你指定的服务端点。";
     in-out property <string> search-text: "";
     in-out property <string> active-range: "all";      // "all" | "favorite"
     in-out property <string> active-category: "";      // "" | "text" | "image" | "files"
@@ -532,7 +628,11 @@ export component AppWindow inherits Window {
     in-out property <int> copied-item-id: -1;
     in-out property <bool> pin-window: false;
     in-out property <bool> settings-open: false;
-    in-out property <string> settings-tab: "clipboard"; // "clipboard" | "history" | "general" | "shortcut"
+    in-out property <string> settings-tab: "clipboard";
+    changed settings-tab => {
+        root.backup-password = "";
+        root.backup-overwrite-confirm = false;
+    }
     in-out property <string> set-theme-mode: "dark";    // "dark" | "light"
     in-out property <bool> set-autostart: false;
     in-out property <bool> set-blur-hide: true;
@@ -597,6 +697,8 @@ export component AppWindow inherits Window {
     // 全文 / 高清大图预览视图状态
     in-out property <bool> preview-open: false;
     in-out property <int> preview-id: 0;
+    in-out property <bool> preview-sensitive: false;
+    private property <bool> preview-revealed: !root.preview-sensitive || root.revealed-secret-id == root.preview-id;
     in-out property <string> preview-kind: "text";
     in-out property <string> preview-meta: "";
     in-out property <string> preview-body: "";
@@ -614,7 +716,7 @@ export component AppWindow inherits Window {
     callback filter-changed(string, string);
     callback paste-item(int);
     callback copy-only-item(int);
-    callback copy-ocr-text(int);
+    callback copy-ocr-text(int, bool);
     callback open-preview(int);
     callback toggle-pin(int);
     callback delete-item(int);
@@ -661,9 +763,30 @@ export component AppWindow inherits Window {
     callback paste-by-slot(int);
     callback preview-selected();
 
-    public function close-subview() {
-        root.begin-hotkey-recording("");
+    public function reset-private-state() {
+        root.revealed-secret-id = -1;
+        root.backup-password = "";
+        root.backup-overwrite-confirm = false;
+        root.context-open = false;
+        root.diag-copy-requested = false;
+    }
+
+    private property <image> empty-image;
+    public function clear-preview-buffers() {
         root.preview-open = false;
+        root.preview-sensitive = false;
+        root.preview-image = root.empty-image;
+        root.preview-body = "";
+        root.preview-rich-source = "";
+        root.preview-has-image = false;
+        root.preview-ocr = "";
+        root.preview-note = "";
+    }
+
+    public function close-subview() {
+        root.reset-private-state();
+        root.clear-preview-buffers();
+        root.begin-hotkey-recording("");
         root.group-bar-open = false;
         root.note-editing = false;
         root.settings-open = false;
@@ -682,6 +805,7 @@ export component AppWindow inherits Window {
 
     public function apply-theme(is-dark: bool) {
         Palette.dark = is-dark;
+        WidgetPalette.color-scheme = is-dark ? ColorScheme.dark : ColorScheme.light;
     }
 
     public function scroll-to-index(idx: int) {
@@ -716,9 +840,12 @@ export component AppWindow inherits Window {
                     else { root.capture-hotkey(event.text,event.modifiers.control,event.modifiers.alt,event.modifiers.shift,event.modifiers.meta); }
                     return accept;
                 }
-                let key = event.text == Key.Return ? 13 : event.text == Key.Escape ? 27 : event.text == Key.Delete ? 46 : event.text == Key.Backspace ? 8 : event.text == Key.Tab ? 9 : event.text == Key.LeftArrow ? 37 : event.text == Key.RightArrow ? 39 : event.text == Key.UpArrow ? 38 : event.text == Key.DownArrow ? 40 : event.text == " " ? 32 : event.text == "," ? 188 :
+                let key = event.text == Key.Menu ? 93 : event.text == Key.F10 ? 121 : event.text == Key.Return ? 13 : event.text == Key.Escape ? 27 : event.text == Key.Delete ? 46 : event.text == Key.Backspace ? 8 : event.text == Key.Tab ? 9 : event.text == Key.LeftArrow ? 37 : event.text == Key.RightArrow ? 39 : event.text == Key.UpArrow ? 38 : event.text == Key.DownArrow ? 40 : event.text == " " ? 32 : event.text == "," ? 188 :
                     (event.text == "c" || event.text == "C") ? 67 : (event.text == "d" || event.text == "D") ? 68 : (event.text == "f" || event.text == "F") ? 70 : (event.text == "k" || event.text == "K") ? 75 : (event.text == "m" || event.text == "M") ? 77 : (event.text == "n" || event.text == "N") ? 78 : (event.text == "o" || event.text == "O") ? 79 : (event.text == "p" || event.text == "P") ? 80 : (event.text == "q" || event.text == "Q") ? 81 : (event.text == "t" || event.text == "T") ? 84 : (event.text == "x" || event.text == "X") ? 88 : (event.text == "z" || event.text == "Z") ? 90 :
                     event.text == "0" ? 48 : event.text == "1" ? 49 : event.text == "2" ? 50 : event.text == "3" ? 51 : event.text == "4" ? 52 : event.text == "5" ? 53 : event.text == "6" ? 54 : event.text == "7" ? 55 : event.text == "8" ? 56 : event.text == "9" ? 57 : 0;
+                // 普通字符和修饰键交给输入法，避免每次击键都强制结束防抖。
+                if (key == 0 || (search-input.has-focus && !event.modifiers.control && !event.modifiers.alt
+                    && (key == 8 || key == 32 || (key >= 48 && key <= 90) || key == 188))) { return reject; }
                 if (root.dispatch-key(key,event.modifiers.control,event.modifiers.shift,event.modifiers.alt)) { return accept; }
                 return reject;
             }
@@ -827,7 +954,7 @@ export component AppWindow inherits Window {
                                 single-line: true;
                                 vertical-alignment: center;
                                 changed has-focus => { if (self.has-focus) { root.activate-search(); } }
-                                edited => { root.search-changed(self.text); }
+                                edited => { root.search-pending = true; root.reset-private-state(); root.search-changed(self.text); }
                                 accepted => { root.dispatch-key(13,false,false,false); }
                             }
 
@@ -839,7 +966,7 @@ export component AppWindow inherits Window {
                                 a11y-label: "清空搜索词";
                                 clicked => {
                                     root.search-text = "";
-                                    root.search-changed("");
+                                    root.search-pending = true; root.search-changed(""); root.flush-pending-search();
                                     search-input.focus();
                                 }
                                 Path {
@@ -861,7 +988,7 @@ export component AppWindow inherits Window {
                             a11y-label: root.capture-paused ? "恢复剪贴板监听" : "暂停剪贴板监听";
                             active: root.capture-paused;
                             clicked => { root.toggle-capture-paused(); }
-                            Text { text: root.capture-paused ? "Ⅱ" : "●"; color: root.capture-paused ? Palette.star : Palette.text-muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+                            Text { text: root.capture-paused ? "Ⅱ" : "●"; color: root.capture-paused ? Palette.warning-text : Palette.text-muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         // 窗口置顶图钉（28×28 桌面标准触控区）
                         pin-btn := IconBtn {
@@ -913,7 +1040,17 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // 非模态破坏性确认横幅（HIG › Alerts & Writing：左取消、右明确动作动词红钮）
+                if root.safe-message != "": Rectangle {
+                    height: 46px;
+                    background: Palette.bg-track;
+                    Text {
+                        x: 14px; width: parent.width - 28px;
+                        text: root.safe-message; wrap: word-wrap;
+                        color: Palette.warning-text; font-size: TypeScale.sm;
+                        vertical-alignment: center;
+                    }
+                }
+
                 Rectangle {
                     height: root.group-bar-open ? 36px : 0px;
                     visible: root.group-bar-open;
@@ -1150,12 +1287,15 @@ export component AppWindow inherits Window {
                                 }
 
                                 Rectangle { width: 1px; height: 14px; y: 8px; background: Palette.divider; }
-                                ScrollView {
-                                    height: 30px; horizontal-stretch: 1;
-                                    HorizontalLayout {
-                                        width: self.preferred-width; height: 26px; spacing: 2px;
-                                        if root.active-group-id != 0: QuietAction { label: "全部组"; clicked => { root.select-group(0); } }
-                                        for g in root.groups: QuietAction { label: g.name + " " + g.count; active: root.active-group-id == g.id; clicked => { root.select-group(g.id); } }
+                                Rectangle {
+                                    height: 30px; horizontal-stretch: 1; clip: true;
+                                    ScrollView {
+                                        width: 100%; height: 30px;
+                                        HorizontalLayout {
+                                            width: self.preferred-width; height: 26px; spacing: 2px;
+                                            if root.active-group-id != 0: QuietAction { label: "全部组"; clicked => { root.select-group(0); } }
+                                            for g in root.groups: QuietAction { label: g.name + " " + g.count; active: root.active-group-id == g.id; clicked => { root.select-group(g.id); } }
+                                        }
                                     }
                                 }
                                 IconBtn { btn-size: 24px; a11y-label: "新建分组 (Ctrl+N)"; Text { text: "+"; color: Palette.text-secondary; horizontal-alignment: center; vertical-alignment: center; } clicked => { root.open-group-bar("create"); } }
@@ -1264,7 +1404,7 @@ export component AppWindow inherits Window {
                                                     root.active-range = "all";
                                                     root.active-category = "";
                                         root.select-group(0); root.select-source-app("");
-                                                    root.search-changed("");
+                                                    root.search-pending = true; root.search-changed(""); root.flush-pending-search();
                                                     root.filter-changed("all", "");
                                                 }
                                             }
@@ -1276,7 +1416,8 @@ export component AppWindow inherits Window {
                                 for item[idx] in root.items: card := Rectangle {
                                     property <bool> row-hovered: card-ta.has-hover || paste-btn.hovered || preview-btn.hovered
                                         || (item.has_ocr && ocr-btn.hovered) || copy-btn.hovered || star-btn.hovered || del-btn.hovered || top-pin-btn.hovered || (item.ext_action != "" && ext-btn.hovered) || (root.groups.length > 0 && assign-btn.hovered);
-                                    property <bool> reveal-content: (item.note == "" && !item.is_sensitive) || card.row-hovered;
+                                    property <bool> reveal-content: item.is_sensitive ? root.revealed-secret-id == item.id
+                                        : item.note == "" || card.row-hovered;
                                     changed width => { root.card-geometry(idx, self.x / 1px, self.y / 1px, self.width / 1px, self.height / 1px); }
                                     changed y => { root.card-geometry(idx, self.x / 1px, self.y / 1px, self.width / 1px, self.height / 1px); }
                                     changed height => { root.card-geometry(idx, self.x / 1px, self.y / 1px, self.width / 1px, self.height / 1px); }
@@ -1302,7 +1443,15 @@ export component AppWindow inherits Window {
                                         property <bool> drag-started: false;
                                         property <bool> left-down: false;
                                         mouse-cursor: pointer;
-                                        pointer-event(event) => { if (event.button == PointerEventButton.left) { self.left-down = event.kind == PointerEventKind.down; if (self.left-down) { self.drag-started = false; } } }
+                                        pointer-event(event) => {
+                                            if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                                                root.show-context(idx, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                            }
+                                            if (event.button == PointerEventButton.left) {
+                                                self.left-down = event.kind == PointerEventKind.down;
+                                                if (self.left-down) { self.drag-started = false; }
+                                            }
+                                        }
                                         moved => {
                                             if (self.pressed && self.left-down && !self.drag-started && (abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px)) {
                                                 self.drag-started = true; root.start-card-drag(item.id); self.left-down = false;
@@ -1341,6 +1490,26 @@ export component AppWindow inherits Window {
                                                 width: 14px;
                                                 height: 14px;
                                                 image-fit: contain;
+                                            }
+
+                                            if item.is_sensitive: Rectangle {
+                                                width: 44px;
+                                                height: 20px;
+                                                border-radius: 10px;
+                                                background: reveal-ta.has-hover ? Palette.bg-hover : Palette.bg-track;
+                                                accessible-role: button;
+                                                accessible-label: card.reveal-content ? "隐藏敏感原文" : "显示敏感原文";
+                                                Text {
+                                                    text: card.reveal-content ? "隐藏" : "显示";
+                                                    font-size: TypeScale.sm;
+                                                    color: Palette.accent-text;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                                reveal-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.revealed-secret-id = card.reveal-content ? -1 : item.id; }
+                                                }
                                             }
 
                                             if item.pinned && root.active-range != "favorite": Text {
@@ -1475,7 +1644,7 @@ export component AppWindow inherits Window {
                                                             btn-size: 20px;
                                                             active: true;
                                                             a11y-label: "复制图中识别文字";
-                                                            clicked => { root.copy-ocr-text(item.id); }
+                                                            clicked => { root.copy-ocr-text(item.id, false); }
                                                             Path {
                                                                 x: (parent.width - self.width) / 2;
                                                                 y: (parent.height - self.height) / 2;
@@ -1583,9 +1752,9 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
-                                        // 备注隐私遮罩（静默态仅显示自定义备注，鼠标移入自动透视原文）
+                                        // 普通备注可悬停透视，敏感项必须主动揭示
                                         if !card.reveal-content: Text {
-                                            text: item.note == "" ? "🔒 敏感凭据（悬停查看）" : "📝 " + item.note;
+                                            text: item.is_sensitive ? "🔒 " + (item.note == "" ? "敏感凭据" : item.note) : "📝 " + item.note;
                                             color: Palette.text-primary;
                                             font-size: TypeScale.body;
                                             font-weight: 500;
@@ -1796,7 +1965,7 @@ export component AppWindow inherits Window {
 
                                 Text {
                                     text: root.status-hint != "" ? root.status-hint : (root.capture-paused ? "⏸ 已暂停剪贴板监听" : ("共 " + root.total-count + " 条"));
-                                    color: root.status-hint != "" ? Palette.accent-text : (root.capture-paused ? Palette.star : Palette.text-muted);
+                                    color: root.status-hint != "" ? root.feedback-color : (root.capture-paused ? Palette.warning-text : Palette.text-muted);
                                     font-size: TypeScale.sm;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -1919,6 +2088,17 @@ export component AppWindow inherits Window {
                                             horizontal-stretch: 1;
                                             clicked => { root.begin-hotkey-recording(""); root.settings-tab = "shortcut"; }
                                         }
+                                        SegmentOption {
+                                            label: "关于";
+                                            active: root.settings-tab == "about";
+                                            horizontal-stretch: 1;
+                                            clicked => {
+                                                root.begin-hotkey-recording("");
+                                                root.settings-tab = "about";
+                                                set-sv.content-y = 0px;
+                                                root.refresh-diagnostics(false);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1934,6 +2114,63 @@ export component AppWindow inherits Window {
                                     padding-bottom: 18px;
                                     spacing: 14px;
                                     alignment: start;
+
+                                    if root.settings-tab == "about": VerticalLayout {
+                                        spacing: 12px;
+                                        SettingGroup {
+                                            VerticalLayout {
+                                                padding: 14px;
+                                                spacing: 10px;
+                                                HorizontalLayout {
+                                                    spacing: 10px;
+                                                    Image { source: root.app-icon; width: 38px; height: 38px; image-fit: contain; }
+                                                    VerticalLayout {
+                                                        spacing: 2px;
+                                                        Text { text: "LitePaste " + root.version-label; font-size: 15px; font-weight: 700; color: Palette.text-primary; }
+                                                        Text { text: "MIT 开源许可 · 允许商用"; color: Palette.text-muted; font-size: TypeScale.sm; }
+                                                    }
+                                                }
+                                                Text { text: root.privacy-text; wrap: word-wrap; color: Palette.text-secondary; font-size: TypeScale.sm; }
+                                                HorizontalLayout {
+                                                    alignment: start;
+                                                    spacing: 6px;
+                                                    QuietAction { label: "查看隐私说明"; active: true; clicked => { root.open-document(false); } }
+                                                    QuietAction { label: "第三方开源声明"; active: true; clicked => { root.open-document(true); } }
+                                                    QuietAction { label: root.update-busy ? "检查中…" : "检查更新"; clicked => { if (!root.update-busy) { root.check-update(); } } }
+                                                }
+                                            }
+                                        }
+                                        SettingGroup {
+                                            VerticalLayout {
+                                                padding: 14px;
+                                                spacing: 9px;
+                                                HorizontalLayout {
+                                                    Text { text: "系统健康与诊断"; font-size: TypeScale.body; font-weight: 600; color: Palette.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                                                    QuietAction { label: root.diag-busy ? "检查中…" : "刷新诊断"; active: true; clicked => { root.refresh-diagnostics(false); } }
+                                                }
+                                                if root.startup-warning != "": Text { text: root.startup-warning; color: Palette.warning-text; wrap: word-wrap; font-size: TypeScale.sm; }
+                                                Text { text: root.diag-summary; color: Palette.text-secondary; wrap: word-wrap; font-size: TypeScale.sm; }
+                                                Rectangle { height: 1px; background: Palette.divider; }
+                                                HorizontalLayout {
+                                                    alignment: start;
+                                                    spacing: 6px;
+                                                    PrimaryAction { label: root.diag-copy-requested ? "正在生成报告…" : "复制脱敏诊断报告"; clicked => { root.refresh-diagnostics(true); } }
+                                                    QuietAction { label: "打开存储目录"; clicked => { root.open-data-dir(); } }
+                                                }
+                                            }
+                                        }
+                                        SettingGroup {
+                                            AboutSlint { height: 116px; }
+                                            Text {
+                                                text: "Copyright © 2026 LitePaste Contributors (s3qazx) · MIT License";
+                                                color: Palette.text-muted;
+                                                horizontal-alignment: center;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                            Rectangle { height: 12px; }
+                                        }
+                                    }
 
                                     // === Tab 1: 剪贴板 ===
                                     if root.settings-tab == "clipboard": VerticalLayout {
@@ -1976,6 +2213,12 @@ export component AppWindow inherits Window {
                                                                 active: root.set-window-position == "remember";
                                                                 horizontal-stretch: 1;
                                                                 clicked => { root.change-window-position("remember"); }
+                                                            }
+                                                            SegmentOption {
+                                                                label: "输入光标";
+                                                                active: root.set-window-position == "caret";
+                                                                horizontal-stretch: 1;
+                                                                clicked => { root.change-window-position("caret"); }
                                                             }
                                                             SegmentOption {
                                                                 label: "跟随鼠标";
@@ -2558,7 +2801,7 @@ export component AppWindow inherits Window {
                                                 font-weight: 600;
                                             }
                                             Text {
-                                                text: "所有文本、图片与备注均仅保存在本机 SQLite 数据库中，自动跳过密码管理器隐私标记内容。";
+                                                text: root.privacy-text;
                                                 color: Palette.text-muted;
                                                 font-size: TypeScale.sm;
                                                 wrap: word-wrap;
@@ -2598,6 +2841,7 @@ export component AppWindow inherits Window {
                                             { k: "Space / Alt+P", d: "打开详情；详情空格返回" },
                                             { k: "Ctrl + Space", d: "打开详情（兼容快捷键）" },
                                             { k: "Ctrl + C", d: "仅复制当前记录" },
+                                            { k: "Shift + F10 / 菜单键", d: "打开记录菜单" },
                                             { k: "Ctrl + O", d: "打开链接、邮件、定位或另存图片" },
                                             { k: "Ctrl + D / T", d: "收藏 / 列表置顶" },
                                             { k: "Ctrl + M", d: "编辑备注" },
@@ -2615,7 +2859,7 @@ export component AppWindow inherits Window {
                                         ]: Rectangle {
                                             height: 44px;
 
-                                            if sidx < 19: Rectangle {
+                                            if sidx < 20: Rectangle {
                                                 x: 14px;
                                                 y: parent.height - 1px;
                                                 width: parent.width - 14px;
@@ -2664,6 +2908,10 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                            }
+                            if root.status-hint != "": FeedbackBar {
+                                message: root.status-hint;
+                                tone: root.feedback-color;
                             }
                         }
                     }
@@ -2715,6 +2963,15 @@ export component AppWindow inherits Window {
                                         horizontal-stretch: 1;
                                     }
 
+                                    if root.preview-sensitive: QuietAction {
+                                        y: 8px;
+                                        label: root.preview-revealed ? "隐藏原文" : "显示原文";
+                                        active: !root.preview-revealed;
+                                        clicked => {
+                                            root.revealed-secret-id = root.preview-revealed ? -1 : root.preview-id;
+                                        }
+                                    }
+
                                     pv-copy-btn := IconBtn {
                                         y: 7px;
                                         btn-size: 28px;
@@ -2759,7 +3016,8 @@ export component AppWindow inherits Window {
                                         y: 8px;
                                         label: "粘贴";
                                         clicked => {
-                                            root.preview-open = false;
+                                            root.reset-private-state();
+                                            root.clear-preview-buffers();
                                             root.paste-item(root.preview-id);
                                         }
                                     }
@@ -2824,7 +3082,30 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            if root.preview-rich-source != "": Rectangle {
+                            if !root.preview-revealed: Rectangle {
+                                vertical-stretch: 1;
+                                background: Palette.bg-canvas;
+                                VerticalLayout {
+                                    padding: 24px;
+                                    alignment: center;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "🔒 敏感凭据原文已遮罩";
+                                        color: Palette.text-primary;
+                                        font-size: TypeScale.body;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: "上方可直接编辑或保存备注；如需核对明文，请点击右上角「显示原文」。";
+                                        color: Palette.text-secondary;
+                                        font-size: TypeScale.sm;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                            if root.preview-revealed && root.preview-rich-source != "": Rectangle {
                                 height: 34px; background: Palette.bg-track;
                                 HorizontalLayout { padding: 3px; spacing: 3px;
                                     SegmentOption { label: "阅读视图"; active: !root.preview-source-mode; clicked => { root.preview-source-mode = false; } }
@@ -2832,7 +3113,7 @@ export component AppWindow inherits Window {
                                     QuietAction { label: "纯文本粘贴"; clicked => { root.paste-plain-item(root.preview-id); } }
                                 }
                             }
-                            if root.preview-has-image: Rectangle {
+                            if root.preview-revealed && root.preview-has-image: Rectangle {
                                 vertical-stretch: 1;
                                 background: Palette.bg-surface;
                                 clip: true;
@@ -2847,7 +3128,7 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            if root.preview-kind == "image": Rectangle {
+                            if root.preview-revealed && root.preview-kind == "image": Rectangle {
                                 height: 38px;
                                 background: Palette.bg-surface;
 
@@ -2876,7 +3157,7 @@ export component AppWindow inherits Window {
                                         if root.preview-ocr != "": QuietAction {
                                             y: 5px;
                                             label: "复制文字";
-                                            clicked => { root.copy-ocr-text(root.preview-id); }
+                                            clicked => { root.copy-ocr-text(root.preview-id, false); }
                                         }
                                         QuietAction {
                                             y: 5px;
@@ -2888,7 +3169,7 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            if root.preview-kind == "image" && root.preview-ocr != "": Rectangle {
+                            if root.preview-revealed && root.preview-kind == "image" && root.preview-ocr != "": Rectangle {
                                 height: 120px;
                                 background: Palette.bg-canvas;
 
@@ -2916,7 +3197,7 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            if root.preview-kind != "image" && root.preview-has-image: Rectangle {
+                            if root.preview-revealed && root.preview-kind != "image" && root.preview-has-image: Rectangle {
                                 height: 76px;
                                 background: Palette.bg-canvas;
                                 VerticalLayout {
@@ -2940,7 +3221,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            if root.preview-kind != "image" && !root.preview-has-image: pv := ScrollView {
+                            if root.preview-revealed && root.preview-kind != "image" && !root.preview-has-image: pv := ScrollView {
                                 vertical-stretch: 1;
                                 VerticalLayout {
                                     width: pv.visible-width;
@@ -2953,8 +3234,65 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                            if root.status-hint != "": FeedbackBar {
+                                message: root.status-hint;
+                                tone: root.feedback-color;
+                            }
                         }
                     }
+                }
+            }
+        }
+
+        if root.context-open: Rectangle {
+            TouchArea { clicked => { root.context-open = false; } }
+            Rectangle {
+                x: clamp(root.context-x, 8px, root.width - self.width - 8px);
+                y: clamp(root.context-y, 8px, root.height - self.height - 8px);
+                width: 244px;
+                height: menu.preferred-height;
+                background: Palette.bg-surface;
+                border-color: Palette.border-outer;
+                border-width: 1px;
+                border-radius: 11px;
+                drop-shadow-color: #00000035;
+                drop-shadow-blur: 14px;
+                drop-shadow-offset-y: 4px;
+                menu := VerticalLayout {
+                    padding: 6px;
+                    MenuRow { label: "粘贴"; shortcut: "Enter";
+                        clicked => { root.context-open = false; root.paste-item(root.context-item.id); } }
+                    MenuRow { label: "纯文本 / 路径粘贴"; shortcut: "Ctrl+Enter";
+                        clicked => { root.context-open = false; root.paste-plain-item(root.context-item.id); } }
+                    MenuRow { label: "仅复制"; shortcut: "Ctrl+C";
+                        clicked => { root.context-open = false; root.copy-only-item(root.context-item.id); } }
+                    if root.context-item.has_ocr: MenuRow { label: "复制图中文字";
+                        clicked => { root.context-open = false; root.copy-ocr-text(root.context-item.id, true); } }
+                    if root.context-item.is_sensitive: MenuRow {
+                        label: root.revealed-secret-id == root.context-item.id ? "隐藏敏感原文" : "显示敏感原文";
+                        clicked => {
+                            root.context-open = false;
+                            root.revealed-secret-id = root.revealed-secret-id == root.context-item.id ? -1 : root.context-item.id;
+                        }
+                    }
+                    MenuRow { label: "预览详情与备注"; shortcut: "Space";
+                        clicked => { root.context-open = false; root.open-preview(root.context-item.id); } }
+                    MenuRow { label: root.context-item.pinned ? "取消收藏" : "加入收藏"; shortcut: "Ctrl+D";
+                        clicked => { root.context-open = false; root.toggle-pin(root.context-item.id); } }
+                    MenuRow { label: root.context-item.top_pinned ? "取消置顶" : "列表置顶"; shortcut: "Ctrl+T";
+                        clicked => { root.context-open = false; root.toggle-top-pin(root.context-item.id); } }
+                    if root.groups.length > 0: MenuRow { label: "归入分组…";
+                        clicked => { root.context-open = false; root.open-assign-group(root.context-item.id); } }
+                    if root.context-item.ext_action != "": MenuRow {
+                        label: root.context-item.ext_action == "save_image" ? "另存图片" :
+                            root.context-item.ext_action == "send_email" ? "发送邮件" :
+                            root.context-item.ext_action == "reveal_file" ? "定位文件" : "打开链接";
+                        shortcut: "Ctrl+O";
+                        clicked => { root.context-open = false; root.trigger-ext-action(root.context-item.id); }
+                    }
+                    Rectangle { height: 9px; Rectangle { y: 4px; height: 1px; background: Palette.divider; } }
+                    MenuRow { label: "删除记录"; shortcut: "Delete"; danger: true;
+                        clicked => { root.context-open = false; root.delete-item(root.context-item.id); } }
                 }
             }
         }

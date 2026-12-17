@@ -1,19 +1,21 @@
-# 发布流程
+# 发布流程（v1.0 商用规范）
 
-1. 更新 `Cargo.toml` / `Cargo.lock` 中的版本及 `CHANGELOG.md`，提交到 `master`。
-2. 等待该提交的 **Windows CI** 成功，查看各检查步骤及日志；不要把 queued / in_progress 当成成功。
-3. 创建与 Cargo 包版本相同的标签并推送，例如：
+1. **版本与合规文档核对**：
+   - 同步更新 `Cargo.toml` / `Cargo.lock` 中的 `version` 以及 `CHANGELOG.md` 顶部对应版本章节。
+   - 确认 `LICENSE`、`docs/PRIVACY.md` 与 `docs/THIRD-PARTY-NOTICES.txt` 完整且非空（`.github/scripts/package.ps1` 会在打包前执行硬门禁检查）。
+   - 提交到 `master` 分支并等待 **Windows CI** 全绿通过（Clippy 零警告、全量单元测试、100% / 150% 双缩放桌面视觉与交互回归、Release 编译、20 轮剪贴板单实例唤醒与 `<35 MiB / <75 MiB` 内存硬门禁、`--diagnose` 冒烟、PP-OCRv5 子进程端到端推理与优雅退出、Inno Setup 6 中英双语安装器构建）。
+
+2. **（可选）商业代码签名配置**：
+   - 如需产出带 Windows Authenticode 数字签名的商业发行版，在 CI 环境注入 `LITEPASTE_SIGNTOOL_CMD`（例如调用 Azure Trusted Signing / 硬件证书 `signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256`）。
+   - `package.ps1` 会在计算 `exe_sha256` 及构建 ZIP / Setup 前对 `litepaste.exe` 签名并验证 `Get-AuthenticodeSignature == Valid`，随后对生成的 `*-setup.exe` 签名并写入最终 `SHA256SUMS.txt`。已签名的客户端在后续应用内更新时会自动启用防无签名降级保护。
+
+3. **打标签并触发云端可追溯发布**：
 
    ```powershell
-   git tag -a v0.1.0 -m "LitePaste v0.1.0"
-   git push origin v0.1.0
+   git tag -a v1.0.0 -m "LitePaste v1.0.0"
+   git push origin v1.0.0
    ```
 
-4. 标签运行会重新检出标签源码、验证并构建，通过后创建草稿 Release，上传云端生成的 ZIP、`BUILD-INFO.json` 与 `SHA256SUMS.txt`，最后发布。
-5. 核对标签运行成功、Release 的源码提交和下载附件中的 `BUILD-INFO.json` 一致，下载 ZIP 并验证 SHA-256。
-
-失败时在 Actions 中查看 `windows-verification-提交SHA` artifact 的日志。修复代码后用新版本标签发布，不覆盖已发布标签或混入本地 EXE。普通分支推送、PR 或手动运行只生成 Actions artifacts，不发布 Release。
-
-工作流使用 GitHub 自带 `GITHUB_TOKEN`；仅发布 job 有 `contents: write` 权限，不需要个人 Token。首次构建会下载依赖，后续运行缓存 Rust 依赖与目标目录。
-
-`.github/scripts/windows-smoke.ps1` 会写测试剪贴板和测试历史，仅允许在 GitHub Actions 的临时 Windows runner 上运行。它检查启动、20 次单实例唤醒、GDI / USER 趋势和 1.5 秒内退出，不替代实际用户的长期使用验证。
+4. **发布后独立核验**：
+   - 标签工作流会自动提取 `CHANGELOG.md` 中当前标签的更新说明创建 GitHub Release，上传便携包 `LitePaste-vX.Y.Z-windows-x64.zip`、中英双语安装器 `LitePaste-vX.Y.Z-windows-x64-setup.exe`、`BUILD-INFO.json` 与 `SHA256SUMS.txt`。
+   - 下载 Release 附件后核对 `SHA256SUMS.txt`、`BUILD-INFO.json` 中的源码提交与合规文档清单，并在干净 Windows 环境抽检覆盖升级与卸载保留/清理分支。

@@ -15,7 +15,7 @@ pub fn has_ocr_api_key(config_dir: &Path) -> bool {
 
 /// 使用 Windows DPAPI（绑定当前登录用户）加密保存 OCR Vision API Key，绝不写入 SQLite 或明文备份。
 /// 传入空字符串时删除已保存密钥；拒绝任何控制字符以防 HTTP Header 注入。
-pub fn save_ocr_api_key(config_dir: &Path, plain: &str) -> Result<(), String> {
+pub fn save_ocr_api_key_for_origin(config_dir: &Path, origin: &str, plain: &str) -> Result<(), String> {
     let path = ocr_key_path(config_dir);
     let trimmed = plain.trim();
     if trimmed.is_empty() {
@@ -24,11 +24,17 @@ pub fn save_ocr_api_key(config_dir: &Path, plain: &str) -> Result<(), String> {
         }
         return Ok(());
     }
+    if origin.is_empty() {
+        return Err(ORIGIN_CHANGED.into());
+    }
     if trimmed.chars().any(|c| c.is_control()) {
         return Err("API Key 包含非法控制字符或换行，请重新复制单行密钥".into());
     }
     fs::create_dir_all(config_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    let encrypted = dpapi_protect(trimmed.as_bytes())?;
+    let mut payload = Zeroizing::new(Vec::new());
+    serde_json::to_writer(&mut *payload, &std::collections::BTreeMap::from([("origin", origin), ("key", trimmed)]))
+        .map_err(|_| "序列化凭据失败")?;
+    let encrypted = dpapi_protect(&payload)?;
     let tmp = config_dir.join(format!(".{OCR_KEY_FILE}.{}.tmp", std::process::id()));
     {
         use std::io::Write;
@@ -59,8 +65,18 @@ fn atomic_replace_file(src: &Path, dest: &Path) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// 读取并解密本机 DPAPI 保存的 OCR Vision API Key（未配置时返回空串）
-pub fn load_ocr_api_key(config_dir: &Path) -> Result<Zeroizing<String>, String> {
+const ORIGIN_CHANGED: &str = "Vision 接口地址已变更，请重新输入并保存 API Key";
+
+pub fn load_ocr_api_key_for_origin(config_dir: &Path, expected_origin: &str) -> Result<Zeroizing<String>, String> {
+    read_key(config_dir, expected_origin, false)
+}
+
+/// 仅在启动时用本机已有配置绑定一次旧凭据。网络请求禁止按请求地址认领旧密钥。
+pub fn bind_legacy_key(config_dir: &Path, origin: &str) -> Result<(), String> {
+    read_key(config_dir, origin, true).map(drop)
+}
+
+fn read_key(config_dir: &Path, expected_origin: &str, allow_legacy: bool) -> Result<Zeroizing<String>, String> {
     let path = ocr_key_path(config_dir);
     if !path.is_file() {
         return Ok(Zeroizing::new(String::new()));
@@ -72,10 +88,26 @@ pub fn load_ocr_api_key(config_dir: &Path) -> Result<Zeroizing<String>, String> 
     let decrypted = dpapi_unprotect(&encrypted)?;
     let text = std::str::from_utf8(decrypted.as_slice())
         .map_err(|_| "已保存的 OCR API Key 内容无效，请重新输入".to_string())?;
-    if text.chars().any(|c| c.is_control()) {
+    let key = if text.starts_with('{') {
+        let mut data: serde_json::Value = serde_json::from_str(text).map_err(|_| ORIGIN_CHANGED)?;
+        let Some(serde_json::Value::String(key)) = data.get_mut("key").map(serde_json::Value::take) else {
+            return Err(ORIGIN_CHANGED.into());
+        };
+        let key = Zeroizing::new(key);
+        if expected_origin.is_empty() || data["origin"].as_str() != Some(expected_origin) {
+            return Err(ORIGIN_CHANGED.into());
+        }
+        key
+    } else if allow_legacy {
+        save_ocr_api_key_for_origin(config_dir, expected_origin, text)?;
+        Zeroizing::new(text.to_owned())
+    } else {
+        return Err(ORIGIN_CHANGED.into());
+    };
+    if key.chars().any(|c| c.is_control()) {
         return Err("已保存的 OCR API Key 含非法控制字符，请清除后重新保存".into());
     }
-    Ok(Zeroizing::new(text.to_owned()))
+    Ok(key)
 }
 
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
@@ -137,6 +169,11 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     }
 }
 
+pub fn contains_secret_in_payload(text: &str, html: Option<&[u8]>, rtf: Option<&[u8]>) -> bool {
+    contains_secret(text) || [html, rtf].into_iter().flatten()
+        .any(|bytes| !bytes.is_empty() && contains_secret(&String::from_utf8_lossy(bytes)))
+}
+
 /// 高置信凭据扫描：只检查 ASCII token，原文不复制、不写日志。
 pub fn contains_secret(text: &str) -> bool {
     if text.lines().any(|line| line.find("-----BEGIN ").is_some_and(|p| line[p+11..].contains("PRIVATE KEY-----"))) { return true; }
@@ -167,6 +204,15 @@ pub fn contains_secret(text: &str) -> bool {
             let n=tail.iter().take_while(|&&c|token(c)||c==b'.').count();
             let mut parts=tail[..n].split(|&c|c==b'.');
             if (0..3).all(|_|parts.next().is_some_and(|p|p.len()>=8)) && parts.next().is_none() { return true; }
+        }
+        if tail.get(..6).is_some_and(|v| v.eq_ignore_ascii_case(b"bearer"))
+            && matches!(tail.get(6), Some(b' ' | b'\t'))
+        {
+            let n = tail[7..].trim_ascii_start().iter().take_while(|&&c| token(c) || b".~+/=".contains(&c)).count();
+            let header = b[..i].trim_ascii_end();
+            if n >= 24 || (n > 0 && header.len() >= 14 && header[header.len()-14..].eq_ignore_ascii_case(b"authorization:")) {
+                return true;
+            }
         }
         for key in ["api_key","secret_key","client_secret","access_token","refresh_token","auth_token","bearer"] {
             if tail.len()<key.len() || !tail[..key.len()].iter().zip(key.bytes()).all(|(&a,c)|a.to_ascii_lowercase()==c || (c==b'_' && a==b'-')) { continue; }
@@ -205,17 +251,41 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("litepaste-dpapi-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         assert!(!has_ocr_api_key(&dir));
-        assert!(load_ocr_api_key(&dir).unwrap().is_empty());
+        assert!(load_ocr_api_key_for_origin(&dir, "https://a:443").unwrap().is_empty());
 
-        save_ocr_api_key(&dir, "  sk-test-secret-key-1234567890  ").unwrap();
+        save_ocr_api_key_for_origin(&dir, "https://a:443", "  sk-test-secret-key-1234567890  ").unwrap();
         assert!(has_ocr_api_key(&dir));
         let raw_on_disk = fs::read(ocr_key_path(&dir)).unwrap();
         assert!(!raw_on_disk.windows(7).any(|w| w == b"sk-test"));
-        assert_eq!(load_ocr_api_key(&dir).unwrap().as_str(), "sk-test-secret-key-1234567890");
+        assert_eq!(load_ocr_api_key_for_origin(&dir, "https://a:443").unwrap().as_str(), "sk-test-secret-key-1234567890");
 
-        save_ocr_api_key(&dir, "   ").unwrap();
+        save_ocr_api_key_for_origin(&dir, "https://a:443", "   ").unwrap();
         assert!(!has_ocr_api_key(&dir));
-        assert!(load_ocr_api_key(&dir).unwrap().is_empty());
+        assert!(load_ocr_api_key_for_origin(&dir, "https://a:443").unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_key_requires_explicit_binding_then_rejects_other_origins() {
+        let dir = crate::storage::tests::fixture().data_dir();
+        fs::write(ocr_key_path(&dir), dpapi_protect(b"legacy").unwrap()).unwrap();
+        let origin = "https://a:443";
+        assert!(load_ocr_api_key_for_origin(&dir, origin).is_err());
+        bind_legacy_key(&dir, origin).unwrap();
+        assert_eq!(load_ocr_api_key_for_origin(&dir, origin).unwrap().as_str(), "legacy");
+        for other in ["https://a:444", "http://a:443", "https://b:443", ""] {
+            assert_eq!(load_ocr_api_key_for_origin(&dir, other).unwrap_err(), ORIGIN_CHANGED);
+            assert!(bind_legacy_key(&dir, other).is_err());
+        }
+    }
+
+    #[test]
+    fn rich_and_bearer_secrets() {
+        assert!(contains_secret("Authorization: Bearer short"));
+        assert!(!contains_secret("Bearer short"));
+        let bytes = b"\xff bEaReR 123456789012345678901234";
+        assert!(contains_secret_in_payload("ok", Some(bytes), None));
+        assert!(contains_secret_in_payload("ok", None, Some(bytes)));
+        assert!(!contains_secret_in_payload("ok", Some(b""), None));
     }
 }

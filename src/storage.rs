@@ -6,6 +6,7 @@ use rusqlite::functions::FunctionFlags;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::collections::{BTreeMap,HashMap};
+use crate::ocr::win_native::{is_cjk_script, normalize_cjk_ocr_spaces};
 use crate::clipboard::{self,ClipboardSnapshot,SourceTrust};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -126,12 +127,15 @@ pub struct ClipItem {
     pub use_count: i64,
     pub rich_flags: i64,
     pub is_sensitive: bool,
+    pub hash_ver: i64,
     pub updated_at: i64,
 }
 
 /// 本地 SQLite + 图片磁盘缓存存储层
 #[derive(Clone)]
 pub struct Storage {
+    warning: Option<String>,
+    degraded: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) root: Arc<RwLock<PathBuf>>,
     pub(crate) file_gate: Arc<Mutex<()>>,
@@ -148,46 +152,46 @@ fn group_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-pub(crate) fn migrate_v06_schema(conn:&Connection)->Result<(),String> {
-    ensure_column(conn,"hash_ver","INTEGER NOT NULL DEFAULT 0").map_err(|e|e.to_string())?;
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_clips_migration ON clips(kind,hash_ver) WHERE hash_ver < 2").map_err(migration_error)
+pub(crate) fn migrate_v06_schema(conn:&Connection)->rusqlite::Result<()> {
+    ensure_column(conn,"hash_ver","INTEGER NOT NULL DEFAULT 0")?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_clips_migration ON clips(kind,hash_ver) WHERE hash_ver < 2")
 }
+
 #[derive(Debug)]
 pub enum UpsertImageOutcome {
     Inserted {id:i64,image_path:PathBuf,need_ocr:bool},
     UpdatedVisible {id:i64,image_path:PathBuf,need_ocr:bool},
     AbsorbedSilent {id:i64},
 }
-pub(crate) fn migrate_v03_schema(conn: &Connection) -> Result<(), String> {
-    let columns = conn.prepare("PRAGMA table_info(clips)").map_err(|e| e.to_string())?
-        .query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+pub(crate) fn migrate_v03_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let columns = conn.prepare("PRAGMA table_info(clips)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     for column in ["top_pinned", "group_id", "use_count"] {
         if !columns.iter().any(|c| c == column) {
-            conn.execute_batch(&format!("ALTER TABLE clips ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))
-                .map_err(|e| e.to_string())?;
+            conn.execute_batch(&format!("ALTER TABLE clips ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))?;
         }
     }
     conn.execute_batch("CREATE TABLE IF NOT EXISTS groups (
         id INTEGER PRIMARY KEY AUTOINCREMENT, eco_id TEXT NOT NULL DEFAULT '',
         name TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_clips_top_updated ON clips(deleted_at, top_pinned DESC, updated_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_clips_group ON clips(group_id);").map_err(|e| e.to_string())
+        CREATE INDEX IF NOT EXISTS idx_clips_group ON clips(group_id);")
 }
 
-pub(crate) fn migrate_v04_schema(conn: &Connection) -> Result<(), String> {
-    let columns = conn.prepare("PRAGMA table_info(clips)").map_err(|e|e.to_string())?
-        .query_map([], |r|r.get::<_,String>(1)).map_err(|e|e.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
+pub(crate) fn migrate_v04_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let columns = conn.prepare("PRAGMA table_info(clips)")?
+        .query_map([], |r|r.get::<_,String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     for column in ["rich_flags", "is_sensitive"] {
         if !columns.iter().any(|c| c == column) {
-            conn.execute_batch(&format!("ALTER TABLE clips ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")).map_err(|e|e.to_string())?;
+            conn.execute_batch(&format!("ALTER TABLE clips ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))?;
         }
     }
     conn.execute_batch("CREATE TABLE IF NOT EXISTS clip_payloads (clip_id INTEGER PRIMARY KEY,
         html_blob BLOB NOT NULL DEFAULT X'', rtf_blob BLOB NOT NULL DEFAULT X'');
         CREATE TRIGGER IF NOT EXISTS clips_payload_delete AFTER DELETE ON clips BEGIN
-            DELETE FROM clip_payloads WHERE clip_id=old.id; END;").map_err(|e|e.to_string())
+            DELETE FROM clip_payloads WHERE clip_id=old.id; END;")
 }
 
 fn migration_error(err:impl std::fmt::Display)->String {err.to_string()}
@@ -202,6 +206,69 @@ fn store_original(root:&Path,snapshot:&ClipboardSnapshot)->Result<PathBuf,String
 }
 fn authoritative(app:&str)->bool { !app.is_empty() && app!="EcoPaste导入" && !app.eq_ignore_ascii_case("litepaste") && !app.eq_ignore_ascii_case("litepaste.exe") && !clipboard::is_clipboard_relay_app(app) }
 type FileHashCache=HashMap<[u8;32],(String,u32,u32,bool)>;
+pub(crate) fn previous_dir(root: &Path) -> PathBuf {
+    let mut name = root.file_name().unwrap_or_default().to_owned();
+    name.push(".bak_prev");
+    root.with_file_name(name)
+}
+
+fn recover_previous(root: &Path) -> Result<(), String> {
+    let previous = previous_dir(root);
+    if !previous.join("litepaste.db").is_file() || root.join("litepaste.db").try_exists().map_err(migration_error)? {
+        return Ok(());
+    }
+    // 保留中断时留下的非数据库文件，绝不递归删除未知目录。
+    if root.exists() {
+        let partial = previous.with_extension(format!("interrupted-{}", Local::now().timestamp_millis()));
+        fs::rename(root, partial).map_err(migration_error)?;
+    }
+    fs::rename(previous, root).map_err(migration_error)
+}
+
+pub(crate) fn configured_root(bootstrap: &Path) -> std::io::Result<Option<PathBuf>> {
+    match fs::read_to_string(bootstrap.join("data_root.txt")) {
+        Ok(raw) => Ok((!raw.trim().is_empty()).then(|| PathBuf::from(raw.trim()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// 只请求创建文件所需的目录访问权，不创建探针或修改时间戳。
+pub(crate) fn writable_root(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS};
+    if !path.is_absolute() || !path.is_dir() || fs::OpenOptions::new()
+        .access_mode(FILE_ADD_FILE.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(path).is_err() {
+        return false;
+    }
+    let db = path.join("litepaste.db");
+    match db.try_exists() {
+        Ok(false) => true,
+        Ok(true) => fs::OpenOptions::new().write(true).open(db).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn quarantine(root: &Path) -> Result<String, String> {
+    let mut stamp = Local::now().timestamp_millis();
+    while ["", "-wal", "-shm"].iter().any(|suffix| root.join(format!("litepaste.db.corrupt-{stamp}{suffix}")).exists()) {
+        stamp += 1;
+    }
+    let name = format!("litepaste.db.corrupt-{stamp}");
+    let mut moved = Vec::new();
+    for suffix in ["-wal", "-shm", ""] {
+        let src = root.join(format!("litepaste.db{suffix}"));
+        let dest = root.join(format!("{name}{suffix}"));
+        if let Err(e) = fs::rename(&src, &dest) {
+            if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound { continue; }
+            for (from, to) in moved.into_iter().rev() { fs::rename(to, from).map_err(migration_error)?; }
+            return Err(e.to_string());
+        }
+        moved.push((src, dest));
+    }
+    Ok(name)
+}
+
 impl Storage {
     /// 检测程序同级目录是否存在 `portable.txt` 或 `portable.flag`（真便携模式：数据与配置均保存在程序目录内）
     pub fn portable_root() -> Option<PathBuf> {
@@ -217,20 +284,97 @@ impl Storage {
     /// 打开或初始化本地数据库与图片缓存目录
     pub fn open() -> Result<Self, String> {
         let base_dir = Self::bootstrap_dir()?;
-        let storage = Self::open_at(Self::resolve_data_root(&base_dir))?;
+        let storage = Self::open_bootstrap(&base_dir)?;
+        crate::backup::retry_cleanup(&storage.data_dir());
         let _ = storage.run_phase_a_fast_clean();
         storage.purge_expired_deleted(300_000, 200)?;
         Ok(storage)
     }
 
+    pub fn legacy_vision_origin(&self) -> Option<String> {
+        if self.is_degraded_fallback() || self.startup_warning().is_some() { return None; }
+        let url: String = self.conn.lock().ok()?.query_row(
+            "SELECT value FROM settings WHERE key='ocr_vision_url'", [], |row| row.get(0)
+        ).ok()?;
+        crate::ocr::vision::endpoint_origin(&url).ok()
+    }
+
+    pub fn startup_warning(&self) -> Option<String> { self.warning.clone() }
+    pub fn is_degraded_fallback(&self) -> bool { self.degraded.load(Ordering::Acquire) }
+    pub(crate) fn clear_degraded_fallback(&self) { self.degraded.store(false, Ordering::Release); }
+
+    fn open_bootstrap(bootstrap: &Path) -> Result<Self, String> {
+        if let Some(root) = Self::resolve_data_root(bootstrap) {
+            if root == bootstrap {
+                return Self::open_at(root);
+            }
+            // 盘符可能在权限检查与实际打开之间失效。
+            if let Ok(store) = Self::open_at(root) {
+                return Ok(store);
+            }
+        }
+        let temp = std::env::temp_dir().join(format!("LitePaste-offline-fallback-{}-{}", std::process::id(), Local::now().timestamp_nanos_opt().unwrap_or_default()));
+        fs::create_dir(&temp).map_err(migration_error)?;
+        let mut store = Self::open_at(temp)?;
+        store.degraded.store(true, Ordering::Release);
+        store.warning = Some("自定义数据目录当前不可用，已进入临时保护模式，请检查磁盘或重新指定目录".into());
+        crate::diagnostics::event("storage", "fallback", "unavailable", 0);
+        Ok(store)
+    }
+
     pub(crate) fn open_at(data_dir: PathBuf) -> Result<Self, String> {
+        recover_previous(&data_dir)?;
         let app_icons_dir = data_dir.join("app_icons");
         fs::create_dir_all(&app_icons_dir).map_err(|e| e.to_string())?;
         let images_dir = data_dir.join("images");
         fs::create_dir_all(&images_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+        if !data_dir.starts_with(std::env::temp_dir()) {
+            let _ = fs::write(data_dir.join(".litepaste-managed-root"), b"LitePaste\n");
+        }
 
         let db_path = data_dir.join("litepaste.db");
-        let conn = Connection::open(&db_path).map_err(|e| format!("打开 SQLite 失败: {e}"))?;
+        let mut warning = None;
+        let conn = match Self::open_connection(&db_path) {
+            Ok(conn) => conn,
+            Err(e) if matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)) => {
+                let name = quarantine(&data_dir)?;
+                crate::diagnostics::event("storage", "quarantine", "corrupt", 1);
+                warning = Some(format!("数据库已损坏，原文件已保全为 {name}，已创建新数据库"));
+                Self::open_connection(&db_path).map_err(migration_error)?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        Ok(Self {
+            warning, degraded: Arc::new(std::sync::atomic::AtomicBool::new(false)), conn: Arc::new(Mutex::new(conn)), root: Arc::new(RwLock::new(data_dir)),
+            file_gate: Arc::new(Mutex::new(())), phase_b_wake: Default::default(), generation: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    pub(crate) fn open_connection(db_path: &Path) -> rusqlite::Result<Connection> {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        if let Ok(meta) = fs::metadata(db_path) {
+            if meta.is_file() && meta.len() > 0 {
+                use std::io::Read;
+                let mut hdr = [0u8; 16];
+                let valid = fs::File::open(db_path)
+                    .and_then(|mut f| f.read_exact(&mut hdr))
+                    .is_ok()
+                    && &hdr == b"SQLite format 3\0";
+                if !valid {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOTADB),
+                        None,
+                    ));
+                }
+            }
+        }
+        let conn = Connection::open(db_path)?;
+        // 校验或迁移失败时保留 WAL，避免关闭最后一个句柄时自动检查点清理。
+        conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        let ok: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if ok != "ok" {
+            return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT), None));
+        }
 
         // 开启 WAL 模式降低读写锁竞争，减少磁盘同步开销
         conn.execute_batch(
@@ -265,16 +409,13 @@ impl Storage {
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );",
-        )
-        .map_err(|e| format!("初始化数据表失败: {e}"))?;
-
-        initialize_search(&conn).map_err(|e| format!("初始化搜索索引失败: {e}"))?;
+        )?;
+        initialize_search(&conn)?;
         migrate_v03_schema(&conn)?;
         migrate_v04_schema(&conn)?;
         migrate_v06_schema(&conn)?;
-
-        let storage = Self { conn: Arc::new(Mutex::new(conn)), root:Arc::new(RwLock::new(data_dir)), file_gate:Arc::new(Mutex::new(())), phase_b_wake:Default::default(), generation:Arc::new(AtomicU64::new(0)) };
-        Ok(storage)
+        conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+        Ok(conn)
     }
 
     pub fn migrate_window_dip(&self, settings: &mut AppSettings, scale: f32) -> Result<(), String> {
@@ -306,15 +447,15 @@ impl Storage {
     pub fn run_phase_a_fast_clean(&self)->Result<usize,String>{
         fn paths_in(content:&str)->impl Iterator<Item=&str> {content.lines().map(str::trim).filter(|p|!p.is_empty())}
         let files=self.file_gate.lock().map_err(migration_error)?;
-        let rows={let conn=self.conn.lock().map_err(migration_error)?;let mut stmt=conn.prepare("SELECT id,content,thumb_path,pinned=0 AND top_pinned=0 AND trim(note)='' AND group_id=0 FROM clips WHERE kind='files' AND hash_ver < 2").map_err(migration_error)?;
-            let rows=stmt.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?))).map_err(migration_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(migration_error)?;
-            if rows.iter().any(|(_,content,_,eligible)|{let mut paths=paths_in(content);*eligible && paths.next().is_some_and(clipboard::is_ephemeral_clipboard_image) && paths.next().is_none()}) || conn.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE kind='image' AND hash_ver=0 AND hash_ver < 2)",[],|r|r.get::<_,bool>(0)).map_err(migration_error)?{self.pre_v06_snapshot(&conn)?;}rows};
+        let rows={let conn=self.conn.lock().map_err(migration_error)?;let mut stmt=conn.prepare("SELECT id,content,thumb_path,pinned=0 AND top_pinned=0 AND trim(note)='' AND group_id=0,hash_ver FROM clips WHERE kind='files' AND hash_ver < 2").map_err(migration_error)?;
+            let rows=stmt.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,i64>(4)?))).map_err(migration_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(migration_error)?;
+            if rows.iter().any(|(_,content,_,eligible,ver)|{let mut paths=paths_in(content);*ver==0 && *eligible && paths.next().is_some_and(clipboard::is_ephemeral_clipboard_image) && paths.next().is_none()}) || conn.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE kind='image' AND hash_ver=0 AND hash_ver < 2)",[],|r|r.get::<_,bool>(0)).map_err(migration_error)?{self.pre_v06_snapshot(&conn)?;}rows};
         if rows.is_empty(){return Ok(0);}
         let root=self.data_dir();let mut plans=Vec::new();
-        for (id,content,thumb,eligible) in rows {let paths:Vec<_>=paths_in(&content).map(str::to_owned).collect();let clean=Self::format_files_preview(&paths);
+        for (id,content,thumb,eligible,ver) in rows {let paths:Vec<_>=paths_in(&content).map(str::to_owned).collect();let clean=Self::format_files_preview(&paths);
             let ephemeral=eligible && paths.len()==1 && clipboard::is_ephemeral_clipboard_image(&paths[0]);
-            let missing=ephemeral && Path::new(&paths[0]).try_exists().ok()==Some(false);
-            let promote=if ephemeral && !missing {
+            let missing=if ver==1 { ephemeral } else { ephemeral && Path::new(&paths[0]).try_exists().ok()==Some(false) };
+            let promote=if ver==0 && ephemeral && !missing {
                 if let Some(snapshot @ ClipboardSnapshot::Image{..})=decode_file(Path::new(&paths[0])) {
                     let path=store_original(&root,&snapshot)?;let ClipboardSnapshot::Image{hash,width,height,..}=snapshot else {unreachable!()};
                     let nearby={let conn=self.conn.lock().map_err(migration_error)?;
@@ -324,17 +465,17 @@ impl Storage {
                     Some((hash,width,height,path,candidates))
                 }else{None}
             }else{None};
-            plans.push((id,clean,thumb,missing,promote));
+            plans.push((id,clean,thumb,missing,promote,ver));
         }
         let mut garbage=Vec::new();let mut changed=0;
         {let mut conn=self.conn.lock().map_err(migration_error)?;let tx=conn.transaction().map_err(migration_error)?;
-        for (id,preview,thumb,missing,promote) in plans {
+        for (id,preview,thumb,missing,promote,ver) in plans {
             let eligible=tx.query_row("SELECT pinned=0 AND top_pinned=0 AND trim(note)='' AND group_id=0 FROM clips WHERE id=?1 AND kind='files' AND hash_ver < 2",[id],|r|r.get::<_,bool>(0)).optional().map_err(migration_error)?;if eligible.is_none(){continue;}
             if missing && eligible==Some(true) {tx.execute("DELETE FROM clips WHERE id=?1",[id]).map_err(migration_error)?;garbage.push(thumb);}
             else if let Some((hash,width,height,path,candidates))=promote.filter(|_|eligible==Some(true)) {
                 tx.execute("UPDATE clips SET kind='image',content=?2,image_path=?2,preview=?3,width=?4,height=?5,char_count=0,hash_ver=2 WHERE id=?1",params![id,path.to_string_lossy(),format!("图片 {width} × {height}"),width,height]).map_err(migration_error)?;
                 Self::merge_images(&tx,&root,&hash,width,height,&candidates,&mut garbage).map_err(migration_error)?;
-            }else{tx.execute("UPDATE clips SET preview=?1,hash_ver=2 WHERE id=?2",params![preview,id]).map_err(migration_error)?;}changed+=1;
+            }else{tx.execute("UPDATE clips SET preview=?1,hash_ver=?2 WHERE id=?3",params![preview,if ver==1 {3} else {2},id]).map_err(migration_error)?;}changed+=1;
         }tx.commit().map_err(migration_error)?;}drop(files);for path in garbage {self.remove_managed_file(&path);}Ok(changed)
     }
     fn merge_images(conn:&Connection,root:&Path,hash:&str,width:u32,height:u32,candidates:&[i64],garbage:&mut Vec<String>)->rusqlite::Result<Vec<(i64,i64)>>{
@@ -380,15 +521,11 @@ impl Storage {
     pub(crate) fn wake_phase_b(&self){if let Some(sender)=self.phase_b_wake.lock().unwrap().as_ref(){let _=sender.try_send(());}}
     pub fn data_dir(&self) -> PathBuf { self.root.read().unwrap().clone() }
     pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
-    pub(crate) fn resolve_data_root(bootstrap: &Path) -> PathBuf {
-        if let Ok(path)=fs::read_to_string(bootstrap.join("data_root.txt")) {
-            let path=PathBuf::from(path.trim());
-            if path.is_absolute() && path.is_dir() {
-                let probe=path.join(format!(".litepaste-access-{}",std::process::id()));
-                if let Ok(file)=fs::OpenOptions::new().write(true).create_new(true).open(&probe) { drop(file);let _=fs::remove_file(probe);return path; }
-            }
-        }
-        bootstrap.to_path_buf()
+    pub(crate) fn resolve_data_root(bootstrap: &Path) -> Option<PathBuf> {
+        let Some(path) = configured_root(bootstrap).ok()? else { return Some(bootstrap.to_path_buf()); };
+        if !path.is_absolute() { return None; }
+        recover_previous(&path).ok()?;
+        writable_root(&path).then_some(path)
     }
     pub(crate) fn bootstrap_dir() -> Result<PathBuf, String> {
         if let Some(root) = Self::portable_root() {
@@ -840,18 +977,69 @@ impl Storage {
 
     /// 后台 OCR 完成后回写识别文本，支持“以文搜图”
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn update_ocr_text(&self, id:i64, text:&str)->Result<(),String> {self.update_ocr_current(id,text,self.generation())}
-    pub fn update_ocr_current(&self, id: i64, ocr_text: &str, generation:u64) -> Result<(), String> {
-        self.update_ocr_with_sensitivity(id, ocr_text, generation, false)
+    pub fn update_ocr_text(&self, id: i64, text: &str) -> Result<(), String> {
+        self.write_ocr(id, text, self.generation(), false)
     }
-    pub fn update_ocr_with_sensitivity(&self, id: i64, ocr_text: &str, generation: u64, mark_sensitive: bool) -> Result<(), String> {
+
+    /// 持久化 OCR 识别结果；当策略为 `skip` 且自动 OCR 在未收藏/未备注的新截图中检出敏感凭据时，彻底移除该记录及托管图片文件并返回 `Ok(true)`。
+    pub fn store_ocr_result(&self, id: i64, text: &mut String, generation: u64, policy: &str, manual: bool) -> Result<bool, String> {
+        let sensitive = policy != "off" && crate::secrets::contains_secret(text);
+        if !manual && sensitive && policy == "skip" {
+            let tombstone_paths = {
+                let conn = self.conn.lock().map_err(|e| e.to_string())?;
+                if self.generation() != generation { return Err("旧数据目录的 OCR 任务已取消".into()); }
+                let row: Option<(String, String, bool)> = conn.query_row(
+                    "SELECT image_path, thumb_path, pinned != 0 OR top_pinned != 0 OR trim(note) != '' OR group_id != 0 FROM clips WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ).optional().map_err(migration_error)?;
+                match row {
+                    Some((img, thumb, false)) => {
+                        // 先打上不可撤销墓碑（deleted_at=1）并清空识别正文，确保界面瞬间隐藏且即使物理删除失败仍留在重试清理队列
+                        conn.execute(
+                            "UPDATE clips SET ocr_text = '', is_sensitive = 1, deleted_at = 1 WHERE id = ?1",
+                            [id],
+                        ).map_err(migration_error)?;
+                        Some((img, thumb))
+                    }
+                    Some((_, _, true)) => {
+                        conn.execute(
+                            "UPDATE clips SET ocr_text = ?1, is_sensitive = 1 WHERE id = ?2",
+                            params![text.trim(), id],
+                        ).map_err(migration_error)?;
+                        None
+                    }
+                    None => {
+                        text.clear();
+                        return Ok(false);
+                    }
+                }
+            };
+            if let Some((img, thumb)) = tombstone_paths {
+                text.clear();
+                let r1 = self.remove_managed_file_checked(&img, Some(id));
+                let r2 = self.remove_managed_file_checked(&thumb, Some(id));
+                if r1.is_ok() && r2.is_ok() {
+                    if let Ok(conn) = self.conn.lock() {
+                        let _ = conn.execute("DELETE FROM clips WHERE id = ?1 AND deleted_at = 1", [id]);
+                    }
+                    return Ok(true);
+                }
+                return Err("敏感截图物理文件当前被占用，记录已隐藏并排入重试清理队列".into());
+            }
+            return Ok(false);
+        }
+        self.write_ocr(id, text, generation, sensitive)?;
+        Ok(false)
+    }
+
+    fn write_ocr(&self, id: i64, ocr_text: &str, generation: u64, mark_sensitive: bool) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         if self.generation()!=generation {return Err("旧数据目录的 OCR 任务已取消".into());}
         conn.execute(
             "UPDATE clips SET ocr_text = ?1, is_sensitive = CASE WHEN ?3 THEN 1 ELSE is_sensitive END WHERE id = ?2",
             params![ocr_text.trim(), id, mark_sensitive],
-        )
-        .map_err(|e| e.to_string())?;
+        ).map_err(migration_error)?;
         Ok(())
     }
 
@@ -895,11 +1083,14 @@ impl Storage {
             values.push(kw.clone().into());
             let n = values.len();
             match_column = format!("match_window_icase(content, ocr_text, note, ?{n})");
-            conditions.push(format!("(contains_icase(content, ?{n}) OR contains_icase(ocr_text, ?{n}) OR contains_icase(source_app, ?{n}) OR contains_icase(note, ?{n}))"));
+            conditions.push(format!("(contains_icase(content, ?{n}) OR contains_ocr_icase(ocr_text, ?{n}) OR contains_icase(source_app, ?{n}) OR contains_icase(note, ?{n}))"));
             if keyword.chars().count() >= 3 && !kw.contains('\0') {
                 // 双引号转义为 FTS 短语，所有符号都按字面值处理。
                 values.push(format!("\"{}\"", keyword.replace('"', "\"\"")).into());
-                conditions.push(format!("clips.id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?{})", values.len()));
+                let indexed = format!("clips.id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?{})", values.len());
+                conditions.push(if kw.chars().any(is_cjk_script) {
+                    format!("({indexed} OR (kind='image' AND ocr_text!='' AND contains_ocr_icase(ocr_text, ?{n})))")
+                } else { indexed });
             }
         }
         let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
@@ -911,7 +1102,7 @@ impl Storage {
             "SELECT clips.id, kind,
              CASE WHEN kind = 'files' OR sub_kind = 'path' THEN substr(content, 1, 32768)
                   WHEN kind = 'text' AND char_count <= 64 THEN substr(content, 1, 64) ELSE '' END,
-             preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, {match_column}, sub_kind, note, source_exe, top_pinned, group_id, COALESCE(g.name,''), use_count, rich_flags, is_sensitive, clips.hash
+             preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, {match_column}, sub_kind, note, source_exe, top_pinned, group_id, COALESCE(g.name,''), use_count, rich_flags, is_sensitive, clips.hash, clips.hash_ver
              FROM clips LEFT JOIN groups g ON g.id=clips.group_id{filter} ORDER BY {order} LIMIT ?{}", values.len());
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
@@ -920,7 +1111,7 @@ impl Storage {
                 rusqlite::params_from_iter(values.iter()),
                 |r| {
                     Ok(ClipItem {
-                        hash:r.get(23)?, rich_flags: r.get(21)?, is_sensitive: r.get(22)?,
+                        hash:r.get(23)?, hash_ver: r.get(24)?, rich_flags: r.get(21)?, is_sensitive: r.get(22)?,
                         top_pinned: r.get(17)?, group_id: r.get(18)?, group_name: r.get(19)?, use_count: r.get(20)?,
                         match_source: r.get(13)?,
                         sub_kind: r.get(14)?, note: r.get(15)?, source_exe: r.get(16)?,
@@ -954,7 +1145,7 @@ impl Storage {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, kind, content, preview, ocr_text, image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, sub_kind, note, source_exe, top_pinned, group_id, COALESCE((SELECT name FROM groups WHERE groups.id = clips.group_id),''), use_count, rich_flags, is_sensitive, hash
+                "SELECT id, kind, content, preview, ocr_text, image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, sub_kind, note, source_exe, top_pinned, group_id, COALESCE((SELECT name FROM groups WHERE groups.id = clips.group_id),''), use_count, rich_flags, is_sensitive, hash, hash_ver
                  FROM clips WHERE id = ?1 AND deleted_at = 0",
             )
             .map_err(|e| e.to_string())?;
@@ -962,7 +1153,7 @@ impl Storage {
         let mut rows = stmt
             .query_map(params![id], |r| {
                 Ok(ClipItem {
-                    hash:r.get(22)?, rich_flags: r.get(20)?, is_sensitive: r.get(21)?,
+                    hash:r.get(22)?, hash_ver: r.get(23)?, rich_flags: r.get(20)?, is_sensitive: r.get(21)?,
                     top_pinned: r.get(16)?, group_id: r.get(17)?, group_name: r.get(18)?, use_count: r.get(19)?,
                     match_source: String::new(),
                     sub_kind: r.get(13)?, note: r.get(14)?, source_exe: r.get(15)?,
@@ -1023,36 +1214,93 @@ impl Storage {
 
     /// 仅删除位于 LitePaste 自身缓存目录下的文件，防止误删从 EcoPaste 引用过来的原图
     fn remove_managed_file(&self, path_str: &str) {
-        let Ok(_files)=self.file_gate.lock() else {return;};
-        if path_str.is_empty() {
-            return;
-        }
-        let root=self.data_dir();let Ok(dir)=root.join("images").canonicalize() else{return;};let candidate=root.join(path_str);let Ok(path)=candidate.canonicalize() else{return;};
-        if !path.starts_with(&dir) || !candidate.parent().and_then(|p|p.canonicalize().ok()).is_some_and(|p|p.starts_with(&dir)) {return;}
-        let Some(target_name)=candidate.file_name().and_then(|name|name.to_str()).map(str::to_lowercase) else{return;};
-        let aliases={
-            let Ok(conn)=self.conn.lock() else{return;};
-            if conn.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE image_path=?1 OR thumb_path=?1)",[path_str],|row|row.get::<_,bool>(0)).unwrap_or(true){return;}
-            let Ok(mut stmt)=conn.prepare("SELECT image_path,thumb_path FROM clips WHERE image_path!='' OR thumb_path!=''") else{return;};
-            let Ok(mut rows)=stmt.query([]) else{return;};let mut aliases=Vec::new();
-            loop {match rows.next(){
-                Ok(Some(row))=>for index in [0,1]{let Ok(value)=row.get::<_,String>(index) else{return;};
-                    if !value.starts_with(r"\\") && !value.starts_with("//") && Path::new(&value).file_name().and_then(|name|name.to_str()).is_some_and(|name|name.to_lowercase()==target_name){aliases.push(value);}
-                },
-                Ok(None)=>break,Err(_)=>return,
-            }}aliases
-        };
-        if !aliases.iter().any(|value|root.join(value).canonicalize().is_ok_and(|p|p==path)){let _=fs::remove_file(candidate);}
+        let _ = self.remove_managed_file_checked(path_str, None);
     }
 
-    /// 提取单张图片文件记录对应的真实磁盘路径（兼容 kind="image" 与单图片文件 kind="files"）
+    fn remove_managed_file_checked(&self, path_str: &str, exclude_id: Option<i64>) -> Result<(), String> {
+        let _files = self.file_gate.lock().map_err(|e| e.to_string())?;
+        if path_str.is_empty() {
+            return Ok(());
+        }
+        let root = self.data_dir();
+        let candidate = root.join(path_str);
+        match candidate.try_exists() {
+            Ok(false) => return Ok(()),
+            Err(e) => return Err(format!("无法确认受管图片状态: {e}")),
+            Ok(true) => {}
+        }
+        let dir = root.join("images").canonicalize().map_err(|e| format!("无法访问受管图片目录: {e}"))?;
+        let path = match candidate.canonicalize() {
+            Ok(p) => p,
+            Err(e) => {
+                return match candidate.try_exists() {
+                    Ok(false) => Ok(()),
+                    _ => Err(format!("无法解析受管图片路径: {e}")),
+                };
+            }
+        };
+        let parent_canon = candidate.parent()
+            .ok_or_else(|| "受管图片路径无父目录".to_string())?
+            .canonicalize()
+            .map_err(|e| format!("无法解析受管父目录: {e}"))?;
+        if !path.starts_with(&dir) || !parent_canon.starts_with(&dir) {
+            return Ok(());
+        }
+        let Some(target_name) = candidate.file_name().and_then(|name| name.to_str()).map(str::to_lowercase) else {
+            return Ok(());
+        };
+        let excluded = exclude_id.unwrap_or(-1);
+        let aliases = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            if conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM clips WHERE id != ?2 AND (image_path=?1 OR thumb_path=?1))",
+                params![path_str, excluded],
+                |row| row.get::<_, bool>(0),
+            ).map_err(|e| e.to_string())? {
+                return Ok(());
+            }
+            let mut stmt = conn.prepare("SELECT image_path,thumb_path FROM clips WHERE id != ?1 AND (image_path!='' OR thumb_path!='')")
+                .map_err(|e| e.to_string())?;
+            let mut rows = stmt.query([excluded]).map_err(|e| e.to_string())?;
+            let mut aliases = Vec::new();
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                for index in [0, 1] {
+                    let value = row.get::<_, String>(index).map_err(|e| e.to_string())?;
+                    if !value.starts_with(r"\\") && !value.starts_with("//")
+                        && Path::new(&value).file_name().and_then(|name| name.to_str()).is_some_and(|name| name.to_lowercase() == target_name)
+                    {
+                        aliases.push(value);
+                    }
+                }
+            }
+            aliases
+        };
+        if aliases.iter().any(|value| root.join(value).canonicalize().is_ok_and(|p| p == path)) {
+            return Ok(());
+        }
+        for attempt in 0..4 {
+            let _ = fs::remove_file(&candidate);
+            if matches!(candidate.try_exists(), Ok(false)) {
+                return Ok(());
+            }
+            if attempt < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        match candidate.try_exists() {
+            Ok(false) => Ok(()),
+            _ => Err("受管图片文件正被占用或无法确认删除状态".into()),
+        }
+    }
+
+    /// 提取单张图片文件记录对应的真实磁盘路径（兼容 kind="image" 与本地单图片文件 kind="files"，拒绝从外部备份导入的 hash_ver=1/3 文件路径自动读取）
     pub fn resolve_image_source_path(item: &ClipItem) -> Option<PathBuf> {
         if item.kind == "image" && !item.image_path.is_empty() {
             let p = PathBuf::from(&item.image_path);
             if p.exists() {
                 return Some(p);
             }
-        } else if item.kind == "files" {
+        } else if item.kind == "files" && !matches!(item.hash_ver, 1 | 3) {
             let mut lines = item.content.lines().filter(|l| !l.trim().is_empty());
             if let (Some(first), None) = (lines.next(), lines.next()) {
                 let first = first.trim();
@@ -1162,12 +1410,32 @@ impl Storage {
     }
 
     pub fn purge_expired_deleted(&self, max_age_ms: i64, max_keep: usize) -> Result<usize, String> {
+        let tombstones: Vec<(i64, String, String)> = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let list = conn.prepare("SELECT id,image_path,thumb_path FROM clips WHERE deleted_at = 1")
+                .map_err(|e| e.to_string())?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
+            list
+        };
+        let mut purged_tombstones = 0usize;
+        for (id, img, thumb) in tombstones {
+            if self.remove_managed_file_checked(&img, Some(id)).is_ok()
+                && self.remove_managed_file_checked(&thumb, Some(id)).is_ok()
+            {
+                if let Ok(conn) = self.conn.lock() {
+                    purged_tombstones += conn.execute("DELETE FROM clips WHERE id = ?1 AND deleted_at = 1", [id]).unwrap_or(0);
+                }
+            }
+        }
         let (paths, removed) = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
             let cutoff = Local::now().timestamp_millis().saturating_sub(max_age_ms);
-            // 容量按完整批次回收；最新超大清空批次保留到过期，避免只恢复半批。
-            let predicate = "deleted_at > 0 AND (deleted_at <= ?1 OR ?2 = 0 OR (deleted_at < (SELECT MAX(deleted_at) FROM clips) AND deleted_at <= COALESCE((SELECT deleted_at FROM clips WHERE deleted_at > 0 ORDER BY deleted_at DESC,id DESC LIMIT 1 OFFSET ?2),0)))";
+            // 容量按完整批次回收；deleted_at = 1 为物理擦除墓碑队列，仅在磁盘文件确认删除后移除。
+            let predicate = "deleted_at > 1 AND (deleted_at <= ?1 OR ?2 = 0 OR (deleted_at < (SELECT MAX(deleted_at) FROM clips WHERE deleted_at > 1) AND deleted_at <= COALESCE((SELECT deleted_at FROM clips WHERE deleted_at > 1 ORDER BY deleted_at DESC,id DESC LIMIT 1 OFFSET ?2),0)))";
             let paths = tx.prepare(&format!("SELECT image_path,thumb_path FROM clips WHERE {predicate}")).map_err(|e| e.to_string())?
                 .query_map(params![cutoff,max_keep as i64], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(|e| e.to_string())?
                 .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
@@ -1176,7 +1444,7 @@ impl Storage {
             (paths, removed)
         };
         for (image,thumb) in paths { self.remove_managed_file(&image); self.remove_managed_file(&thumb); }
-        Ok(removed)
+        Ok(removed + purged_tombstones)
     }
 
     pub fn ensure_app_icon(&self, source_exe: &str) -> Option<PathBuf> {
@@ -1427,20 +1695,27 @@ pub(crate) fn match_range_icase(text: &str, keyword: &str) -> Option<(usize, usi
 }
 
 fn match_window_icase(content: &str, ocr: &str, note: &str, keyword: &str) -> String {
-    for text in [note, content, ocr] {
-        if let Some((start, end)) = match_range_icase(text, keyword) {
-            let left = text[..start].char_indices().rev().nth(47).map_or(0, |x| x.0);
-            let right = text[end..].char_indices().nth(48).map_or(text.len(), |x| end + x.0);
-            return text[left..right].to_string();
-        }
-    }
-    String::new()
+    let window = |text: &str| {
+        let (start, end) = match_range_icase(text, keyword)?;
+        let left = text[..start].char_indices().rev().nth(47).map_or(0, |x| x.0);
+        let right = text[end..].char_indices().nth(48).map_or(text.len(), |x| end + x.0);
+        Some(text[left..right].to_string())
+    };
+    [note, content, ocr].into_iter().find_map(window)
+        .or_else(|| if keyword.chars().any(is_cjk_script) { window(&normalize_cjk_ocr_spaces(ocr)) } else { None })
+        .unwrap_or_default()
 }
 
 fn ensure_column(conn: &Connection, column: &str, declaration: &str) -> rusqlite::Result<()> {
     let columns = conn.prepare("PRAGMA table_info(clips)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
     if !columns.iter().any(|name| name == column) { conn.execute_batch(&format!("ALTER TABLE clips ADD COLUMN {column} {declaration}"))?; }
     Ok(())
+}
+
+pub(crate) fn search_complete(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT count(*)=4 FROM sqlite_master WHERE
+        (type='table' AND name='clips_fts' AND sql LIKE '%USING fts5%') OR
+        (type='trigger' AND tbl_name='clips' AND name IN ('clips_ai','clips_ad','clips_au'))", [], |r| r.get(0))
 }
 
 pub(crate) fn initialize_search(conn: &Connection) -> rusqlite::Result<()> {
@@ -1453,11 +1728,19 @@ pub(crate) fn initialize_search(conn: &Connection) -> rusqlite::Result<()> {
             let needle = ctx.get::<String>(1)?;
             Ok(text.to_lowercase().contains(&needle.to_lowercase()))
         })?;
+    conn.create_scalar_function("contains_ocr_icase", 2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let text = ctx.get_raw(0).as_str()?;
+            let needle = ctx.get_raw(1).as_str()?.to_lowercase();
+            Ok(text.to_lowercase().contains(&needle) || (needle.chars().any(is_cjk_script)
+                && normalize_cjk_ocr_spaces(text).to_lowercase().contains(&needle)))
+        })?;
     conn.create_scalar_function("match_window_icase", 4,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| Ok(match_window_icase(ctx.get_raw(0).as_str()?, ctx.get_raw(1).as_str()?, ctx.get_raw(2).as_str()?, ctx.get_raw(3).as_str()?)))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < 2 {
+    if version < 2 || !search_complete(conn)? {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch("DROP TRIGGER IF EXISTS clips_ai; DROP TRIGGER IF EXISTS clips_ad; DROP TRIGGER IF EXISTS clips_au;
             DROP TABLE IF EXISTS clips_fts;
@@ -1477,8 +1760,9 @@ pub(crate) fn initialize_search(conn: &Connection) -> rusqlite::Result<()> {
             CREATE INDEX idx_clips_kind_page ON clips(deleted_at,kind,updated_at DESC,id DESC);
             CREATE INDEX idx_clips_pinned_page ON clips(deleted_at,pinned,updated_at DESC,id DESC);
             CREATE INDEX IF NOT EXISTS idx_clips_deleted_at ON clips(deleted_at) WHERE deleted_at > 0;
-            INSERT INTO clips_fts(clips_fts) VALUES('rebuild'); PRAGMA user_version = 2;")?;
-        {
+            INSERT INTO clips_fts(clips_fts) VALUES('rebuild');")?;
+        if version < 2 {
+            tx.pragma_update(None, "user_version", 2)?;
             let mut rows = tx.prepare("SELECT id,content FROM clips WHERE kind = 'text' AND sub_kind = ''")?;
             let mut rows = rows.query([])?;
             while let Some(row) = rows.next()? {
@@ -1996,5 +2280,193 @@ pub(crate) mod tests {
         assert_eq!(parse_ecopaste_time("1700000000123"), 1700000000123);
         assert_eq!(parse_ecopaste_time("2023-11-14T22:13:20.123Z"), 1700000000123);
         assert_eq!(parse_ecopaste_time("2023-11-14 22:13:20.123") - parse_ecopaste_time("2023-11-14 22:13:20"), 123);
+    }
+
+    #[test]
+    fn cjk_search_preserves_history_across_reopen() {
+        let store = fixture();
+        let root = store.data_dir();
+        let (id, _, _) = store.upsert_image(&[1,2,3,255], None, 1, 1, "PixPin.exe").unwrap();
+        let raw = "晚 夏 小 梦 一 《 姐 姐 ， Failed to fetch 第 1 章 오늘 날씨가 좋다";
+        store.update_ocr_text(id, raw).unwrap();
+        drop(store);
+        let store = Storage::open_at(root).unwrap();
+        for kw in ["晚夏小梦", "姐姐", "晚 夏", "姐姐， failed"] {
+            let (rows, count) = store.query("all", "image", kw, 80).unwrap();
+            assert_eq!(count, 1);
+            assert!(rows[0].match_source.to_lowercase().contains(kw));
+        }
+        for kw in ["第1章", "오늘날씨가", "晚梦"] {
+            assert_eq!(store.query("all", "", kw, 80).unwrap().1, 0);
+        }
+        assert_eq!(store.get_by_id(id).unwrap().unwrap().ocr_text, raw);
+    }
+
+    #[test]
+    fn missing_fts_objects_rebuild_without_downgrading_schema() {
+        let store = fixture();
+        let id = store.upsert_text("before", "test").unwrap();
+        for object in ["TRIGGER clips_ai", "TRIGGER clips_ad", "TRIGGER clips_au", "TABLE clips_fts"] {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version=9; DROP {object}")).unwrap();
+            assert!(!search_complete(&conn).unwrap());
+            initialize_search(&conn).unwrap();
+            assert!(search_complete(&conn).unwrap());
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 9);
+            drop(conn);
+            store.update_note(id, "restored needle").unwrap();
+            assert_eq!(store.query("all", "", "needle", 5).unwrap().1, 1);
+            store.update_note(id, "").unwrap();
+            assert_eq!(store.query("all", "", "needle", 5).unwrap().1, 0);
+        }
+    }
+
+    #[test]
+    fn recover_interrupted_swap_with_missing_or_partial_root() {
+        for partial in [false, true] {
+            let store = fixture();
+            let root = store.data_dir();
+            store.upsert_text("kept", "test").unwrap();
+            drop(store);
+            fs::rename(&root, previous_dir(&root)).unwrap();
+            if partial { fs::create_dir(&root).unwrap(); }
+            let store = Storage::open_at(root.clone()).unwrap();
+            assert_eq!(store.query("all", "", "kept", 5).unwrap().1, 1);
+            assert!(!previous_dir(&root).exists());
+        }
+    }
+
+    #[test]
+    fn unavailable_custom_root_never_writes_default_database_or_pointer() {
+        let base = fixture().data_dir().join("bootstrap");
+        fs::create_dir(&base).unwrap();
+        let path = base.join("offline");
+        let pointer = base.join("data_root.txt");
+        fs::write(&pointer, path.to_string_lossy().as_bytes()).unwrap();
+        let store = Storage::open_bootstrap(&base).unwrap();
+        let temp = store.data_dir();
+        assert!(store.is_degraded_fallback());
+        assert!(store.startup_warning().unwrap().contains("临时保护模式"));
+        store.upsert_text("only temporary", "test").unwrap();
+        assert!(!base.join("litepaste.db").exists() && !path.exists());
+        assert_eq!(fs::read_to_string(pointer).unwrap(), path.to_string_lossy());
+        drop(store);
+        assert!(temp.starts_with(std::env::temp_dir()));
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn damaged_database_is_preserved_and_replaced_once() {
+        let root = fixture().data_dir();
+        let db = root.join("litepaste.db");
+        for suffix in ["", "-wal", "-shm"] {
+            fs::write(root.join(format!("litepaste.db{suffix}")), b"not sqlite").unwrap();
+        }
+        let store = Storage::open_at(root.clone()).unwrap();
+        let warning = store.startup_warning().unwrap();
+        let name = fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|s| s.starts_with("litepaste.db.corrupt-") && s.ends_with(|ch: char| ch.is_ascii_digit())).unwrap();
+        assert!(warning.contains(&name));
+        for suffix in ["", "-wal", "-shm"] {
+            assert_eq!(fs::read(root.join(format!("{name}{suffix}"))).unwrap(), b"not sqlite");
+        }
+        assert!(db.is_file());
+        store.upsert_text("healthy", "test").unwrap();
+        drop(store);
+        let reopened = Storage::open_at(root).unwrap();
+        assert!(reopened.startup_warning().is_none());
+        assert_eq!(reopened.total_count(), 1);
+    }
+
+    #[test]
+    fn schema_error_does_not_quarantine_healthy_database() {
+        let root = fixture().data_dir().join("bad-schema");
+        fs::create_dir(&root).unwrap();
+        let db = root.join("litepaste.db");
+        Connection::open(&db).unwrap().execute_batch("CREATE TABLE clips(id INTEGER PRIMARY KEY)").unwrap();
+        assert!(Storage::open_at(root.clone()).is_err());
+        assert!(db.is_file());
+        assert!(!fs::read_dir(root).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".corrupt-")));
+    }
+
+    #[test]
+    fn automatic_sensitive_ocr_respects_skip_and_manual_exceptions() {
+        let store = fixture();
+        let secret = "Bearer 123456789012345678901234";
+        // 1. 未收藏且无备注的新截图在 skip 策略下被自动 OCR 检出敏感凭据时，记录与托管图片文件一并彻底清除
+        let (auto_id, auto_img, _) = store.upsert_image(&[2,4,6,255], None, 1, 1, "test").unwrap();
+        let auto_thumb = PathBuf::from(store.get_by_id(auto_id).unwrap().unwrap().thumb_path);
+        assert!(auto_img.is_file() && auto_thumb.is_file());
+        let mut text = secret.to_owned();
+        assert!(store.store_ocr_result(auto_id, &mut text, store.generation(), "skip", false).unwrap());
+        assert!(text.is_empty());
+        assert!(store.get_by_id(auto_id).unwrap().is_none());
+        assert!(!auto_img.exists() && !auto_thumb.exists());
+        assert_eq!(store.query("all", "", "Bearer", 5).unwrap().1, 0);
+
+        // 1b. 若敏感原图文件被外部句柄独占锁定（禁止 FILE_SHARE_DELETE），必须返回明确错误并保留墓碑以便解锁后重试物理擦除
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let (locked_id, locked_img, _) = store.upsert_image(&[14,16,18,255], None, 1, 1, "test").unwrap();
+            let locked_thumb = PathBuf::from(store.get_by_id(locked_id).unwrap().unwrap().thumb_path);
+            let guard = fs::OpenOptions::new().read(true).share_mode(1).open(&locked_img).unwrap();
+            let mut locked_text = secret.to_owned();
+            assert!(store.store_ocr_result(locked_id, &mut locked_text, store.generation(), "skip", false).is_err());
+            assert!(locked_text.is_empty());
+            assert!(store.get_by_id(locked_id).unwrap().is_none());
+            assert!(!store.can_undo_delete());
+            assert!(locked_img.exists());
+            // 句柄未释放前导出备份也绝不能把待擦除的敏感原图打包进归档，且 purge 仍保留墓碑记录
+            let tombstone_backup = store.data_dir().parent().unwrap().join("no-tombstone-leak.zip");
+            crate::backup::export(&store, &tombstone_backup, zeroize::Zeroizing::new(String::new())).unwrap();
+            let zip_check = zip::ZipArchive::new(fs::File::open(&tombstone_backup).unwrap()).unwrap();
+            assert!(!zip_check.file_names().any(|n| n.starts_with("images/")), "待擦除敏感截图墓碑绝不能进入导出备份包");
+            drop(zip_check);
+            let _ = fs::remove_file(&tombstone_backup);
+            assert_eq!(store.purge_expired_deleted(300_000, 200).unwrap(), 0);
+            drop(guard);
+            // 句柄释放后重试 purge，物理敏感文件与墓碑行均被彻底擦除
+            assert_eq!(store.purge_expired_deleted(300_000, 200).unwrap(), 1);
+            assert!(!locked_img.exists() && !locked_thumb.exists());
+        }
+
+        // 2. 用户手动触发重识、或记录已被收藏/添加备注时，不误删记录并强制标记为敏感遮罩
+        let (id, _, _) = store.upsert_image(&[8,10,12,255], None, 1, 1, "test").unwrap();
+        let write = |manual| {
+            let mut text = secret.to_owned();
+            let purged = store.store_ocr_result(id, &mut text, store.generation(), "skip", manual).unwrap();
+            assert!(!purged);
+            text
+        };
+        assert_eq!(write(true), secret);
+        assert!(store.get_by_id(id).unwrap().unwrap().is_sensitive);
+        store.toggle_pin(id).unwrap();
+        assert_eq!(write(false), secret);
+        store.toggle_pin(id).unwrap();
+        store.update_note(id, "keep").unwrap();
+        assert_eq!(write(false), secret);
+    }
+
+    #[test]
+    fn write_denied_custom_database_stays_untouched() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = fixture().data_dir();
+        let base = root.parent().unwrap();
+        fs::write(base.join("data_root.txt"), root.to_string_lossy().as_bytes()).unwrap();
+        let db = root.join("litepaste.db");
+        let handle = fs::OpenOptions::new().read(true).share_mode(1).open(&db).unwrap();
+        assert!(Storage::resolve_data_root(base).is_none());
+        assert!(!base.join("litepaste.db").exists());
+        drop(handle);
+        assert_eq!(Storage::resolve_data_root(base), Some(root.clone()));
+    }
+
+    #[test]
+    fn legacy_binding_requires_a_saved_local_endpoint() {
+        let store = fixture();
+        assert_eq!(store.legacy_vision_origin(), None);
+        let settings = AppSettings { ocr_vision_url: "https://API.Example.com/v1".into(), ..Default::default() };
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.legacy_vision_origin().as_deref(), Some("https://api.example.com:443"));
     }
 }

@@ -95,6 +95,15 @@ jobs:
       - name: Runtime smoke test (20 clipboard and wake cycles)
         timeout-minutes: 3
         run: ./.github/scripts/windows-smoke.ps1 -Exe "target/$env:BUILD_TARGET/release/litepaste.exe"
+      - name: Pre-flight CLI diagnostics smoke test (--diagnose)
+        timeout-minutes: 1
+        run: |
+          $exe = (Resolve-Path "target/$env:BUILD_TARGET/release/litepaste.exe").Path
+          $diagOut = Join-Path (Resolve-Path "target/ci-logs").Path "diagnose-smoke.json"
+          $p = Start-Process -FilePath $exe -ArgumentList @("--diagnose", "--diagnose-out", $diagOut) -Wait -PassThru -WindowStyle Hidden
+          if ($p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $diagOut)) { throw "--diagnose exited with $($p.ExitCode)" }
+          $diag = Get-Content -LiteralPath $diagOut -Raw | ConvertFrom-Json
+          if ([string]::IsNullOrWhiteSpace($diag.version)) { throw "Invalid --diagnose JSON payload" }
       - name: Cache verified OCR runtime and PP-OCRv5 models
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -152,6 +161,7 @@ jobs:
             target/v05-*.png
             target/ocr-*.png
             target/updater-*.png
+            target/v1-*.png
           if-no-files-found: warn
           retention-days: 14
       - name: Upload portable build
@@ -180,9 +190,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cp CHANGELOG.md release-notes.md
-          printf '\n云端验证与构建记录：[GitHub Actions](%s/%s/actions/runs/%s)。\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> release-notes.md
-          printf '\n附件由该任务从标签源码编译；BUILD-INFO.json 可追溯到提交，SHA256SUMS.txt 用于校验下载。\n' >> release-notes.md
+          awk -v ver="${GITHUB_REF_NAME#v}" '
+            $0 ~ "^## " ver "([[:space:]]|$)" { found=1; print; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            cp CHANGELOG.md release-notes.md
+          fi
+          printf -- '\n---\n\n- **开源与商用合规**：MIT License（随包附带 `docs/LICENSE.txt`、`docs/PRIVACY.md` 与 `docs/THIRD-PARTY-NOTICES.txt`，UI 基于 [Slint](https://slint.dev) Royalty-free Desktop License 2.0 构建）。\n' >> release-notes.md
+          printf -- '- **云端验证与构建记录**：[GitHub Actions](%s/%s/actions/runs/%s)（`BUILD-INFO.json` 可追溯源码提交，`SHA256SUMS.txt` 用于校验下载完整性）。\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> release-notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "LitePaste $GITHUB_REF_NAME" --notes-file release-notes.md
           gh release upload "$GITHUB_REF_NAME" dist/*
           gh release edit "$GITHUB_REF_NAME" --draft=false

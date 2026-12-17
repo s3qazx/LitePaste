@@ -53,9 +53,9 @@ pub(crate) fn parse_and_validate_endpoint(raw: &str) -> Result<ParsedEndpoint, S
     if trimmed.contains('#') {
         return Err("Vision 接口地址不允许包含 # 片段".into());
     }
-    let (is_https, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let (is_https, rest) = if trimmed.as_bytes().get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://")) {
         (true, &trimmed[8..])
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if trimmed.as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://")) {
         (false, &trimmed[7..])
     } else {
         return Err("Vision 接口地址必须以 https:// 或 http://（仅限本机）开头".into());
@@ -81,7 +81,7 @@ pub(crate) fn parse_and_validate_endpoint(raw: &str) -> Result<ParsedEndpoint, S
         } else {
             return Err("Vision 接口 IPv6 主机格式无效".into());
         };
-        (host_part.to_string(), port)
+        (host_part.parse::<std::net::Ipv6Addr>().map_err(|_| "IPv6 地址无效")?.to_string(), port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         if h.contains(':') {
             return Err("IPv6 地址必须使用方括号包裹（如 http://[::1]:11434/v1）".into());
@@ -92,7 +92,7 @@ pub(crate) fn parse_and_validate_endpoint(raw: &str) -> Result<ParsedEndpoint, S
         (authority.to_string(), if is_https { 443 } else { 80 })
     };
 
-    if host.is_empty() || port == 0 {
+    if host.is_empty() || host.contains(['\\', '[', ']', '%']) || port == 0 {
         return Err("Vision 接口主机名或端口无效".into());
     }
     if !is_https && !is_loopback_host(&host) {
@@ -106,6 +106,17 @@ pub(crate) fn parse_and_validate_endpoint(raw: &str) -> Result<ParsedEndpoint, S
         port,
         path,
     })
+}
+
+pub fn endpoint_origin(raw_url: &str) -> Result<String, String> {
+    let endpoint = parse_and_validate_endpoint(raw_url)?;
+    let scheme = if endpoint.is_https { "https" } else { "http" };
+    let host = if endpoint.host.contains(':') {
+        format!("[{}]", endpoint.host)
+    } else {
+        endpoint.host.to_ascii_lowercase()
+    };
+    Ok(format!("{scheme}://{host}:{}", endpoint.port))
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -315,20 +326,25 @@ fn post_json_winhttp(
 
 pub(crate) fn parse_vision_response(status: u32, bytes: &[u8]) -> Result<String, String> {
     let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| {
-        if !(200..300).contains(&status) {
+        if status != 200 {
             format!("Vision 接口返回 HTTP {status}")
         } else {
             "Vision 接口返回的不是有效 JSON".to_string()
         }
     })?;
 
-    if !(200..300).contains(&status) {
+    if status != 200 {
         let msg = json["error"]["message"]
             .as_str()
             .or_else(|| json["error"].as_str())
             .or_else(|| json["message"].as_str())
             .unwrap_or("接口调用失败");
-        let short: String = msg.chars().take(120).collect();
+        let lower = msg.to_ascii_lowercase();
+        let short: String = if lower.contains("sk-") || lower.contains("bearer") || crate::secrets::contains_secret(msg) {
+            "接口错误详情已隐藏".into()
+        } else {
+            msg.chars().filter(|c| !c.is_control()).take(120).collect()
+        };
         return Err(format!("Vision 接口错误 (HTTP {status}): {short}"));
     }
 
@@ -503,5 +519,23 @@ mod tests {
             api_key: Zeroizing::new("sk-abc\r\nX-Evil: 1".into()),
         };
         assert!(recognize_png_bytes(&[0u8; 4], &bad_cfg).unwrap_err().contains("控制字符"));
+    }
+
+    #[test]
+    fn origins_and_utf8_prefixes() {
+        assert_eq!(endpoint_origin("HTTPS://API.OpenAI.com/v1?q=1").unwrap(), "https://api.openai.com:443");
+        assert_eq!(endpoint_origin("http://[::1]:11434/v1").unwrap(), "http://[::1]:11434");
+        for raw in ["https://[host]", "中文地址不是网址", "https:/字", "http:/字", "https://a\\b"] {
+            assert!(endpoint_origin(raw).is_err());
+        }
+    }
+
+    #[test]
+    fn remote_errors_are_bounded_and_redacted() {
+        for msg in ["prefix SK-abcdef", "BEarer abcdef", &"诊".repeat(200)] {
+            let body = serde_json::json!({"message":msg}).to_string();
+            let error = parse_vision_response(403, body.as_bytes()).unwrap_err();
+            assert!(error.chars().count() <= 160 && !error.contains("abcdef"));
+        }
     }
 }
