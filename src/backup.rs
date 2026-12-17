@@ -1347,8 +1347,32 @@ pub(crate) fn clean_local_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+pub(crate) fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    use std::path::Component;
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+        if matches!(Path::new(name).components().next(), Some(Component::Normal(_))) {
+            tail.push(name.to_os_string());
+            if let Ok(mut base_canon) = parent.canonicalize() {
+                for seg in tail.into_iter().rev() {
+                    base_canon.push(seg);
+                }
+                return base_canon;
+            }
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    path.to_path_buf()
+}
+
 pub(crate) fn normalize_local_key(path: &Path) -> String {
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let resolved = canonicalize_with_missing_tail(path);
     let mut s = resolved.to_string_lossy().replace('/', "\\").to_lowercase();
     if let Some(unc) = s.strip_prefix(r"\\?\unc\") {
         s = format!(r"\\{unc}");
@@ -1390,10 +1414,24 @@ pub(crate) fn is_reparse_or_symlink(path: &Path) -> Result<bool, String> {
 /// 严格校验并独占创建 `.litepaste-managed-root` 标记：
 /// - 若已存在符号链接、重解析点或非常规文件（如目录/设备），立即返回错误拒绝访问，绝不跟随链接覆盖个人文件；
 /// - 若已是普通非重解析文件则保持不动；仅在不存在时以 `create_new(true)` 独占创建。
+fn local_path_under_dir(path: &Path, dir: &Path) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    crate::clipboard::path_under_dir(path, dir)
+        || crate::clipboard::path_under_dir(
+            &PathBuf::from(normalize_local_key(path)),
+            &PathBuf::from(normalize_local_key(dir)),
+        )
+}
+
 pub(crate) fn ensure_managed_root_marker(dir: &Path) -> Result<(), String> {
     use std::io::Write;
     use std::os::windows::fs::MetadataExt;
-    if dir.starts_with(std::env::temp_dir()) {
+    if local_path_under_dir(dir, &std::env::temp_dir()) {
         return Ok(());
     }
     ensure_dir_not_reparse(dir, "数据目录")?;
@@ -1612,10 +1650,18 @@ fn strip_local_managed_prefix(full: &str, base: &Path) -> Option<PathBuf> {
         }
     }
     let full_clean = full_raw.strip_prefix(r"\\?\").unwrap_or(&full_raw);
+    if Path::new(full_clean)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
     try_strip_against_one_base(full_clean, base).or_else(|| {
-        base.canonicalize()
-            .ok()
-            .and_then(|canon| try_strip_against_one_base(full_clean, &canon))
+        let full_resolved = canonicalize_with_missing_tail(Path::new(full_clean));
+        let full_res_str = full_resolved.to_string_lossy().replace('/', "\\");
+        let full_res_clean = full_res_str.strip_prefix(r"\\?\").unwrap_or(&full_res_str);
+        let base_resolved = canonicalize_with_missing_tail(base);
+        try_strip_against_one_base(full_res_clean, &base_resolved)
     })
 }
 
@@ -2497,7 +2543,7 @@ fn validate_relocate_destination(effective: &Path, old_root: &Path) -> Result<()
         cursor = p.parent();
     }
     if !same_local_path(effective, old_root)
-        && crate::clipboard::path_under_dir(effective, old_root)
+        && local_path_under_dir(effective, old_root)
     {
         return Err("不能将存储目录迁移到当前存储目录的子文件夹内".into());
     }
@@ -2516,14 +2562,14 @@ fn validate_relocate_destination(effective: &Path, old_root: &Path) -> Result<()
                 return Err("不能直接将程序安装根目录设为数据存储目录".into());
             }
             for reserved in [exe_dir.join("ocr"), exe_dir.join("docs")] {
-                if crate::clipboard::path_under_dir(effective, &reserved) {
+                if local_path_under_dir(effective, &reserved) {
                     return Err("不能将存储目录设在程序运行组件目录内".into());
                 }
             }
         }
     }
     if let Ok(cfg_dir) = Storage::app_config_dir() {
-        if crate::clipboard::path_under_dir(effective, &cfg_dir) {
+        if local_path_under_dir(effective, &cfg_dir) {
             return Err("不能将存储目录设在应用安全配置目录 (config) 内".into());
         }
     }
@@ -2845,7 +2891,7 @@ fn purge_old_managed_data_dir(
     retired_db: Option<(&Path, u64, [u8; 32])>,
 ) -> bool {
     if same_local_path(old_root, new_root)
-        || crate::clipboard::path_under_dir(new_root, old_root)
+        || local_path_under_dir(new_root, old_root)
         || is_unc_like(old_root)
         || is_drive_root(old_root)
         || !is_regular_non_reparse_file(&new_root.join("litepaste.db"))
@@ -7417,5 +7463,52 @@ mod tests {
         assert!(hv_src.resolve_image_source_path(trusted_merged).is_some());
         assert_eq!(foreign_merged.hash_ver, 3);
         assert!(hv_src.resolve_image_source_path(foreign_merged).is_none());
+    }
+
+    #[test]
+    fn short_8dot3_ancestor_with_missing_tail_and_managed_prefix() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        // 选取系统存在的带空格/长名目录（如 C:\Program Files），在开启 8.3 的卷上校验短路径祖先与未创建子路径的一致性
+        let candidates = [
+            PathBuf::from(r"C:\Program Files"),
+            std::env::temp_dir(),
+        ];
+        for long_dir in candidates {
+            if !long_dir.is_dir() {
+                continue;
+            }
+            let wide: Vec<u16> = long_dir.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut buf = vec![0u16; 512];
+            let len = unsafe {
+                GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf))
+            } as usize;
+            if len == 0 || len >= buf.len() {
+                continue;
+            }
+            let short_dir = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+            let canon_dir = clean_local_path(&long_dir.canonicalize().unwrap());
+            let missing_short = short_dir.join("__litepaste_nonexistent_leaf_v11").join("boot");
+            let missing_long = canon_dir.join("__litepaste_nonexistent_leaf_v11").join("boot");
+            assert!(same_local_path(&missing_short, &missing_long));
+            assert!(local_path_under_dir(&missing_short, &canon_dir));
+            assert!(local_path_under_dir(&missing_long, &short_dir));
+
+            let fname = format!("{}.png", "f".repeat(64));
+            let img_short = missing_short.join("images").join(&fname);
+            assert_eq!(
+                strip_local_managed_prefix(&img_short.to_string_lossy(), &missing_long),
+                Some(PathBuf::from("images").join(&fname))
+            );
+            assert_eq!(
+                strip_local_managed_prefix(
+                    &missing_long.join("images").join(&fname).to_string_lossy(),
+                    &missing_short
+                ),
+                Some(PathBuf::from("images").join(&fname))
+            );
+        }
     }
 }
