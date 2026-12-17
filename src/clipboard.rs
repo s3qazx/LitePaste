@@ -252,12 +252,29 @@ pub(crate) fn is_ephemeral_clipboard_image(path: &str) -> bool {
 }
 
 pub(crate) fn path_under_dir(path:&Path,dir:&Path)->bool {
-    fn normalized(path:&Path)->String {
+    use std::path::Component;
+    fn clean_components(path:&Path, allow_parent:bool)->Option<Vec<String>> {
         let lower=path.to_string_lossy().replace('/',"\\").to_lowercase();
-        if let Some(unc)=lower.strip_prefix(r"\\?\unc\"){return format!(r"\\{unc}");}
-        lower.strip_prefix(r"\\?\").unwrap_or(&lower).to_owned()
+        let norm=if let Some(unc)=lower.strip_prefix(r"\\?\unc\"){format!(r"\\{unc}")}
+            else {lower.strip_prefix(r"\\?\").unwrap_or(&lower).to_owned()};
+        let mut stack:Vec<String>=Vec::new();
+        let mut root_depth=0usize;
+        for comp in Path::new(&norm).components() {
+            match comp {
+                Component::Prefix(p)=>{stack.push(p.as_os_str().to_string_lossy().into_owned());root_depth=stack.len();}
+                Component::RootDir=>{stack.push("\\".into());root_depth=stack.len();}
+                Component::CurDir=>{}
+                Component::ParentDir=>{
+                    if !allow_parent || stack.len()<=root_depth {return None;}
+                    stack.pop();
+                }
+                Component::Normal(s)=>stack.push(s.to_string_lossy().into_owned()),
+            }
+        }
+        (stack.len()>root_depth || root_depth>0).then_some(stack)
     }
-    Path::new(&normalized(path)).starts_with(normalized(dir))
+    let (Some(p),Some(d))=(clean_components(path,false),clean_components(dir,true)) else {return false;};
+    p.len()>=d.len() && p[..d.len()]==d[..]
 }
 pub(crate) fn is_im_or_managed_cache_image(path:&str, managed:Option<&Path>)->bool {
     let lower=path.replace('/',"\\").to_lowercase();
@@ -791,21 +808,119 @@ pub fn choose_backup_path(save:bool,encrypted:bool)->Result<Option<std::path::Pa
     if !ok.as_bool(){let code=unsafe {CommDlgExtendedError()}.0;return if code==0 {Ok(None)}else{Err(format!("备份文件对话框失败：{code}"))};}
     let end=name.iter().position(|&v|v==0).unwrap_or(name.len());Ok(Some(std::ffi::OsString::from_wide(&name[..end]).into()))
 }
-pub fn choose_data_directory()->Result<Option<std::path::PathBuf>,String> {
-    choose_directory_with_title(w!("选择新的空数据目录"))
+pub fn choose_data_directory(initial_dir: Option<&Path>) -> Result<Option<std::path::PathBuf>, String> {
+    choose_directory_with_title(
+        w!("选择存储目录（支持空文件夹、普通目录或已有数据目录）"),
+        initial_dir,
+    )
 }
 
-pub fn choose_ocr_model_directory()->Result<Option<std::path::PathBuf>,String> {
-    choose_directory_with_title(w!("选择自定义 PP-OCR ONNX 模型文件夹"))
+pub fn choose_ocr_model_directory() -> Result<Option<std::path::PathBuf>, String> {
+    choose_directory_with_title(w!("选择自定义 PP-OCR ONNX 模型文件夹"), None)
 }
 
-fn choose_directory_with_title(title: windows::core::PCWSTR) -> Result<Option<std::path::PathBuf>, String> {
+fn choose_directory_with_title(
+    title: windows::core::PCWSTR,
+    initial_dir: Option<&Path>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::*;
-    use std::os::windows::ffi::OsStringExt;
-    let _apartment=ShellApartment::enter();
-    let info=BROWSEINFOW {lpszTitle:title,ulFlags:BIF_RETURNONLYFSDIRS|BIF_NEWDIALOGSTYLE,..Default::default()};
-    unsafe {let pidl=SHBrowseForFolderW(&info);if pidl.is_null(){return Ok(None);}let mut path=[0u16;260];let ok=SHGetPathFromIDListW(pidl,&mut path).as_bool();windows::Win32::System::Com::CoTaskMemFree(Some(pidl.cast()));
-        if !ok {return Err("无法读取所选目录".into());}let end=path.iter().position(|&v|v==0).unwrap_or(path.len());Ok(Some(std::ffi::OsString::from_wide(&path[..end]).into()))}
+
+    struct CoMemWide(PWSTR);
+    impl Drop for CoMemWide {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CoTaskMemFree(Some(self.0 .0.cast()));
+                }
+            }
+        }
+    }
+
+    let _apartment = ShellApartment::enter();
+    unsafe {
+        if let Ok(dialog) =
+            CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+        {
+            let opts = dialog
+                .GetOptions()
+                .map_err(|e| format!("读取目录对话框选项失败：{e}"))?;
+            dialog
+                .SetOptions(
+                    opts | FOS_PICKFOLDERS
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_PATHMUSTEXIST
+                        | FOS_NOCHANGEDIR,
+                )
+                .map_err(|e| format!("配置目录对话框失败：{e}"))?;
+            let _ = dialog.SetTitle(title);
+            let _ = dialog.SetOkButtonLabel(w!("选择此目录"));
+            if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
+                let normalized = crate::backup::clean_local_path(dir);
+                let wide: Vec<u16> = normalized
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect();
+                if let Ok(folder) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
+                {
+                    let _ = dialog.SetFolder(&folder);
+                }
+            }
+            match dialog.Show(None) {
+                Ok(()) => {}
+                Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+                Err(err) => return Err(format!("目录选择对话框失败：{err}")),
+            }
+            let item = dialog
+                .GetResult()
+                .map_err(|e| format!("读取所选目录失败：{e}"))?;
+            let raw_pwstr = item
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .map_err(|e| format!("解析所选目录路径失败：{e}"))?;
+            let guard = CoMemWide(raw_pwstr);
+            if guard.0.is_null() {
+                return Err("无法读取所选目录路径".into());
+            }
+            let mut len = 0usize;
+            while *guard.0 .0.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(guard.0 .0, len);
+            return Ok(Some(std::ffi::OsString::from_wide(slice).into()));
+        }
+
+        // 极精简系统环境下若 IFileOpenDialog COM 组件不可用，回退传统目录框并用 IShellItem 支持长路径
+        let info = BROWSEINFOW {
+            lpszTitle: title,
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            ..Default::default()
+        };
+        let pidl = SHBrowseForFolderW(&info);
+        if pidl.is_null() {
+            return Ok(None);
+        }
+        let item_res = SHCreateItemFromIDList::<IShellItem>(pidl);
+        CoTaskMemFree(Some(pidl.cast()));
+        let item = item_res.map_err(|e| format!("无法读取所选目录：{e}"))?;
+        let raw_pwstr = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(|e| format!("解析所选目录路径失败：{e}"))?;
+        let guard = CoMemWide(raw_pwstr);
+        if guard.0.is_null() {
+            return Err("无法读取所选目录路径".into());
+        }
+        let mut len = 0usize;
+        while *guard.0 .0.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(guard.0 .0, len);
+        Ok(Some(std::ffi::OsString::from_wide(slice).into()))
+    }
 }
 
 pub fn choose_rapidocr_executable() -> Result<Option<std::path::PathBuf>, String> {
@@ -910,7 +1025,7 @@ mod tests {
 
     #[test]
     fn managed_directory_normalizes_prefix_and_checks_boundary() {
-        let root=Path::new(r"\\?\D:\DATA\images");assert!(path_under_dir(Path::new("d:/data/images/photo.png"),root));assert!(!path_under_dir(Path::new("d:/data/images2/photo.png"),root));assert!(is_im_or_managed_cache_image("//?/D:/data/Images/photo.png",Some(root)));
+        let root=Path::new(r"\\?\D:\DATA\images");assert!(path_under_dir(Path::new("d:/data/images/photo.png"),root));assert!(!path_under_dir(Path::new("d:/data/images2/photo.png"),root));assert!(!path_under_dir(Path::new("d:/data/images/../../outside.png"),root));assert!(!path_under_dir(Path::new(r"D:\DATA\images\..\images\..\secret.png"),root));assert!(is_im_or_managed_cache_image("//?/D:/data/Images/photo.png",Some(root)));
         let good=dib(1,&[1,2,3,255]);assert!(is_valid_dib(&good));assert!(!is_valid_dib(&good[..40]));let mut invalid=good;invalid[16..20].copy_from_slice(&BI_BITFIELDS.0.to_le_bytes());assert!(!is_valid_dib(&invalid));
     }
     #[test]

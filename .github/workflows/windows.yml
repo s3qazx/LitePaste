@@ -162,6 +162,7 @@ jobs:
             target/ocr-*.png
             target/updater-*.png
             target/v1-*.png
+            target/v11-*.png
           if-no-files-found: warn
           retention-days: 14
       - name: Upload portable build

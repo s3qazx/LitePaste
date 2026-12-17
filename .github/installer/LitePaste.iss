@@ -3,7 +3,7 @@
 ; 支持简体中文/英文双语向导、可选代码签名钩子、旧实例退出强确认、覆盖升级保留数据，以及手动卸载时可选清理个人剪贴板历史与加密密钥。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.1.0"
 #endif
 #ifndef MyAppReleaseTag
   #define MyAppReleaseTag "v" + MyAppVersion

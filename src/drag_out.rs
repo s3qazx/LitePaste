@@ -66,7 +66,7 @@ pub fn start_drag_item(item:&ClipItem, storage:&Storage) -> Result<bool,String> 
             vec![(CF_HDROP.0 as u32,clipboard::hdrop_bytes(&paths))]
         },
         "image"=>{
-            let path=Storage::resolve_image_source_path(item).ok_or("图片不存在")?;
+            let path=storage.resolve_image_source_path(item).ok_or("图片不存在")?;
             let mut formats=clipboard::image_formats(&path)?;
             formats.retain(|(id,_)|*id==CF_DIB.0 as u32);
             formats.push((CF_HDROP.0 as u32,clipboard::hdrop_bytes(&[path.to_string_lossy().into_owned()]))); formats

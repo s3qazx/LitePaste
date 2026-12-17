@@ -70,47 +70,66 @@ static INGEST_WAKE: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
 const HOTKEY_WAKE: i32=1001;
 const WM_APP_REBIND_HOTKEYS: u32=WM_APP+20;
 const WM_APP_RECORD_HOTKEY: u32=WM_APP+21;
+const WM_APP_DISMISS_TOOLTIP: u32=WM_APP+22;
+static TOOLTIP_DISMISS_QUEUED: AtomicBool=AtomicBool::new(false);
 static WIN_V_ENABLED: AtomicBool=AtomicBool::new(true);
 static RECORDING_HOTKEY: AtomicBool=AtomicBool::new(false);
 static WAKE_COMBO: AtomicU32=AtomicU32::new(0);
 static SETTINGS_COMBO: AtomicU32=AtomicU32::new(0);
-static HOTKEY_CONFIG: OnceLock<Mutex<(String,String)>>=OnceLock::new();
+static PAUSE_COMBO: AtomicU32=AtomicU32::new(0);
+static HOTKEY_CONFIG: OnceLock<Mutex<(String,String,String)>>=OnceLock::new();
 pub fn set_recording_hotkey(value:bool) { RECORDING_HOTKEY.store(value,Ordering::Relaxed); }
-#[derive(Clone,Copy,Debug,PartialEq)]
-pub struct Hotkey {pub modifiers:u32,pub key:u32}
+pub type Hotkey = crate::shortcuts::KeyCombo;
 pub fn parse_hotkey(raw:&str) -> Result<Hotkey,String> {
-    let mut modifiers=0;let mut key=None;
-    for part in raw.split('+') {let part=part.trim().to_ascii_uppercase();let modifier=match part.as_str(){"ALT"=>1,"CTRL"|"CONTROL"=>2,"SHIFT"=>4,"WIN"=>8,_=>0};
-        if modifier!=0 {if modifiers & modifier != 0{return Err("热键修饰键重复".into());}modifiers|=modifier;continue;}
-        let vk=if part=="SPACE" {32} else if let Some(f)=part.strip_prefix('F').and_then(|s|s.parse::<u32>().ok()).filter(|n|(1..=12).contains(n)){111+f}
-            else if part.len()==1 && part.as_bytes()[0].is_ascii_alphanumeric(){part.as_bytes()[0] as u32}else{return Err("不支持的热键".into());};
-        if key.replace(vk).is_some(){return Err("热键只能包含一个主键".into());}
-    }
-    let key=key.ok_or("请选择字母、数字、Space 或 F1–F12")?;
-    if modifiers==0 && !(112..=123).contains(&key){return Err("字母、数字与空格必须搭配修饰键".into());}
-    Ok(Hotkey{modifiers,key})
+    crate::shortcuts::parse_combo_for_scope(raw, crate::shortcuts::ShortcutScope::Global)
 }
 pub fn format_hotkey(key:u32,modifiers:u32)->String {
-    let mut parts=Vec::new();for (bit,name) in [(2,"Ctrl"),(1,"Alt"),(4,"Shift"),(8,"Win")] {if modifiers & bit != 0 {parts.push(name.to_string());}}
-    parts.push(match key {32=>"Space".into(),112..=123=>format!("F{}",key-111),48..=57|65..=90=>char::from_u32(key).unwrap().to_string(),_=>return String::new()});parts.join("+")
+    crate::shortcuts::format_combo(key, modifiers)
 }
-type HotkeyRequest = (String, String, mpsc::SyncSender<Result<(), String>>);
+type HotkeyRequest = (String, String, String, bool, mpsc::SyncSender<Result<(), String>>);
 static HOTKEY_REQUESTS: Mutex<VecDeque<HotkeyRequest>> = Mutex::new(VecDeque::new());
 
 fn take_hotkey_request() -> Option<HotkeyRequest> {
     HOTKEY_REQUESTS.lock().ok()?.pop_front()
 }
 
-pub fn apply_global_hotkeys(wake: &str, settings: &str) -> Result<(), String> {
-    let parsed = parse_hotkey(wake)?;
-    let wake = format_hotkey(parsed.key, parsed.modifiers);
-    let settings = if settings.is_empty() {
-        String::new()
+pub fn apply_global_hotkeys(wake: &str, settings: &str, pause: &str) -> Result<(), String> {
+    apply_global_hotkeys_inner(wake, settings, pause, false)
+}
+
+/// 启动与恢复阶段尽力独立注册三项全局热键：单项被其他软件临时占用时不影响其余热键生效，也不覆盖用户持久化配置
+pub fn apply_global_hotkeys_best_effort(
+    wake: &str,
+    settings: &str,
+    pause: &str,
+) -> Result<(), String> {
+    apply_global_hotkeys_inner(wake, settings, pause, true)
+}
+
+fn apply_global_hotkeys_inner(
+    wake: &str,
+    settings: &str,
+    pause: &str,
+    best_effort: bool,
+) -> Result<(), String> {
+    let parsed_wake = parse_hotkey(wake)?;
+    let wake = format_hotkey(parsed_wake.key, parsed_wake.modifiers);
+    let parsed_settings = if settings.is_empty() {
+        None
     } else {
         let h = parse_hotkey(settings)?;
-        if h == parsed { return Err("两个全局热键不能相同".into()); }
-        format_hotkey(h.key, h.modifiers)
+        if h == parsed_wake { return Err("全局热键之间不能相同".into()); }
+        Some(h)
     };
+    let settings = parsed_settings.map(|h| format_hotkey(h.key, h.modifiers)).unwrap_or_default();
+    let parsed_pause = if pause.is_empty() {
+        None
+    } else {
+        let h = parse_hotkey(pause)?;
+        if h == parsed_wake || parsed_settings == Some(h) { return Err("全局热键之间不能相同".into()); }
+        Some(h)
+    };
+    let pause = parsed_pause.map(|h| format_hotkey(h.key, h.modifiers)).unwrap_or_default();
     let mut host = HIDDEN_HWND.load(Ordering::Acquire);
     for _ in 0..100 {
         if host != 0 { break; }
@@ -121,7 +140,7 @@ pub fn apply_global_hotkeys(wake: &str, settings: &str) -> Result<(), String> {
     let (tx, rx) = mpsc::sync_channel(1);
     {
         let mut queue = HOTKEY_REQUESTS.lock().map_err(|e| e.to_string())?;
-        queue.push_back((wake.clone(), settings.clone(), tx));
+        queue.push_back((wake.clone(), settings.clone(), pause.clone(), best_effort, tx));
         if let Err(e) = unsafe { PostMessageW(HWND(host as *mut _), WM_APP_REBIND_HOTKEYS, WPARAM(0), LPARAM(0)) } {
             queue.pop_back();
             return Err(format!("通知热键宿主失败：{e}"));
@@ -132,7 +151,7 @@ pub fn apply_global_hotkeys(wake: &str, settings: &str) -> Result<(), String> {
         Err(_) => {
             // UI 串行保存。宿主阻塞时撤销仍未处理的请求，避免恢复后应用过期配置。
             let mut queue = HOTKEY_REQUESTS.lock().map_err(|e| e.to_string())?;
-            if let Some(i) = queue.iter().position(|r| r.0 == wake && r.1 == settings) {
+            if let Some(i) = queue.iter().position(|r| r.0 == wake && r.1 == settings && r.2 == pause && r.3 == best_effort) {
                 queue.remove(i);
             }
             Err("热键宿主未及时响应".into())
@@ -140,17 +159,109 @@ pub fn apply_global_hotkeys(wake: &str, settings: &str) -> Result<(), String> {
     }
 }
 
-unsafe fn rebind_hotkeys(hwnd:HWND,wake:&str,settings:&str)->Result<(),String> {
-    let mut config=HOTKEY_CONFIG.get_or_init(||Mutex::new(("Win+V".into(),"Alt+X".into()))).lock().map_err(|e|e.to_string())?;
-    let register=|wake:&str,settings:&str|->Result<(),String>{for (id,raw) in [(HOTKEY_WAKE,wake),(HOTKEY_ALT_X,settings)] {if raw.is_empty() || (id==HOTKEY_WAKE && raw=="Win+V"){continue;}let h=parse_hotkey(raw)?;RegisterHotKey(hwnd,id,HOT_KEY_MODIFIERS(h.modifiers|MOD_NOREPEAT.0),h.key).map_err(|_|"热键已被其他程序占用".to_string())?;}Ok(())};
-    let _=UnregisterHotKey(hwnd,HOTKEY_WAKE);let _=UnregisterHotKey(hwnd,HOTKEY_ALT_X);
-    if let Err(e)=register(wake,settings){let _=UnregisterHotKey(hwnd,HOTKEY_WAKE);let _=UnregisterHotKey(hwnd,HOTKEY_ALT_X);register(&config.0,&config.1).map_err(|_|format!("{e}；原热键恢复失败"))?;return Err(e);}
-    *config=(wake.into(),settings.into());WIN_V_ENABLED.store(wake=="Win+V",Ordering::Relaxed);V_CONSUMED.store(false,Ordering::Relaxed);
-    let encode=|raw:&str|parse_hotkey(raw).map(|h|h.key|(h.modifiers<<8)).unwrap_or(0);
-    WAKE_COMBO.store(encode(wake),Ordering::Relaxed);SETTINGS_COMBO.store(encode(settings),Ordering::Relaxed);Ok(())
+unsafe fn rebind_hotkeys(
+    hwnd: HWND,
+    wake: &str,
+    settings: &str,
+    pause: &str,
+    best_effort: bool,
+) -> Result<(), String> {
+    let mut config = HOTKEY_CONFIG
+        .get_or_init(|| Mutex::new(("Win+V".into(), "Alt+X".into(), String::new())))
+        .lock()
+        .map_err(|e| e.to_string())?;
+    let register_one = |id: i32, raw: &str| -> Result<(), String> {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        if raw == "Win+V" {
+            if id == HOTKEY_WAKE {
+                return Ok(());
+            }
+            return Err("Win+V 仅可作为面板呼出热键使用".into());
+        }
+        let h = parse_hotkey(raw)?;
+        RegisterHotKey(
+            hwnd,
+            id,
+            HOT_KEY_MODIFIERS(h.modifiers | MOD_NOREPEAT.0),
+            h.key,
+        )
+        .map_err(|_| format!("热键「{raw}」已被系统或其他程序占用"))
+    };
+    let unregister_all = || {
+        for id in [HOTKEY_WAKE, HOTKEY_ALT_X, HOTKEY_PAUSE] {
+            let _ = UnregisterHotKey(hwnd, id);
+        }
+    };
+    let ([live_wake, live_settings, live_pause], result) = register_hotkeys_with_rollback(
+        [wake, settings, pause],
+        [&config.0, &config.1, &config.2],
+        best_effort,
+        unregister_all,
+        register_one,
+    );
+
+    // 严格改键失败后也要发布实际恢复结果，供钩子和占用提示使用。
+    let encode = |raw: &str| parse_hotkey(raw).map(Hotkey::encode).unwrap_or(0);
+    WIN_V_ENABLED.store(live_wake == "Win+V", Ordering::Relaxed);
+    V_CONSUMED.store(false, Ordering::Relaxed);
+    WAKE_COMBO.store(encode(live_wake), Ordering::Relaxed);
+    SETTINGS_COMBO.store(encode(live_settings), Ordering::Relaxed);
+    PAUSE_COMBO.store(encode(live_pause), Ordering::Relaxed);
+    *config = (live_wake.into(), live_settings.into(), live_pause.into());
+    result
+}
+
+fn register_hotkeys_with_rollback<'a>(
+    requested: [&'a str; 3],
+    previous: [&'a str; 3],
+    best_effort: bool,
+    mut unregister_all: impl FnMut(),
+    mut register_one: impl FnMut(i32, &str) -> Result<(), String>,
+) -> ([&'a str; 3], Result<(), String>) {
+    let ids = [HOTKEY_WAKE, HOTKEY_ALT_X, HOTKEY_PAUSE];
+    let mut register_strict = |keys: [&str; 3]| -> Result<(), String> {
+        unregister_all();
+        for (id, raw) in ids.into_iter().zip(keys) {
+            register_one(id, raw)?;
+        }
+        Ok(())
+    };
+
+    let mut live = requested;
+    let mut edit_error = None;
+    if !best_effort {
+        let Err(e) = register_strict(requested) else {
+            return (requested, Ok(()));
+        };
+        if register_strict(previous).is_ok() {
+            return (previous, Err(e));
+        }
+        live = previous;
+        edit_error = Some(e);
+    }
+
+    // 清掉上一轮残留的注册，再逐项恢复；呼出键被占用时由低级钩子接管 Win+V。
+    unregister_all();
+    let mut errors = Vec::new();
+    for (id, raw) in ids.into_iter().zip(&mut live) {
+        if let Err(e) = register_one(id, raw) {
+            errors.push(e);
+            *raw = if id == HOTKEY_WAKE { "Win+V" } else { "" };
+        }
+    }
+    let result = match (edit_error, errors.is_empty()) {
+        (None, true) => Ok(()),
+        (Some(e), true) => Err(e),
+        (None, false) => Err(format!("{}（配置已保留，释放占用后可重新应用）", errors.join("；"))),
+        (Some(e), false) => Err(format!("{e}；原热键部分被占用已降级恢复：{}", errors.join("；"))),
+    };
+    (live, result)
 }
 
 const HOTKEY_ALT_X: i32 = 1002;
+const HOTKEY_PAUSE: i32 = 1003;
 const MENU_OPEN: usize = 2001;
 const MENU_SETTINGS: usize = 2002;
 const MENU_IMPORT: usize = 2003;
@@ -160,13 +271,34 @@ const MENU_EXIT: usize = 2006;
 const MENU_PAUSE_CAPTURE: usize = 2007;
 const MENU_ABOUT: usize = 2008;
 static CAPTURE_PAUSED: AtomicBool = AtomicBool::new(false);
-pub fn is_capture_paused() -> bool { CAPTURE_PAUSED.load(Ordering::Relaxed) }
+static MAINTENANCE_PAUSED: AtomicBool = AtomicBool::new(false);
+pub fn is_maintenance_paused() -> bool {
+    MAINTENANCE_PAUSED.load(Ordering::Acquire)
+}
+pub fn is_capture_paused() -> bool {
+    CAPTURE_PAUSED.load(Ordering::Acquire) || MAINTENANCE_PAUSED.load(Ordering::Acquire)
+}
 pub fn set_capture_paused(paused: bool) {
-    CAPTURE_PAUSED.store(paused, Ordering::Relaxed);
+    CAPTURE_PAUSED.store(paused, Ordering::Release);
+    let effective = is_capture_paused();
     unsafe {
         refresh_tray(HWND(HIDDEN_HWND.load(Ordering::Acquire) as *mut _));
     }
-    emit(WinEvent::CapturePausedChanged(paused));
+    emit(WinEvent::CapturePausedChanged(effective));
+}
+pub fn set_maintenance_paused(paused: bool) {
+    MAINTENANCE_PAUSED.store(paused, Ordering::Release);
+    let effective = is_capture_paused();
+    unsafe {
+        refresh_tray(HWND(HIDDEN_HWND.load(Ordering::Acquire) as *mut _));
+    }
+    emit(WinEvent::CapturePausedChanged(effective));
+}
+pub fn toggle_user_capture_paused() {
+    if is_maintenance_paused() {
+        return;
+    }
+    set_capture_paused(!CAPTURE_PAUSED.load(Ordering::Acquire));
 }
 
 const RUN_REG_PATH: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -191,6 +323,7 @@ pub enum WinEvent {
         cursor_y: i32,
     },
     FocusLost,
+    DismissTooltip,
     Navigate(u32),
     OpenSettings {
         cursor_x: i32,
@@ -876,17 +1009,18 @@ pub struct WinHooksHealth {
     pub tray_icon: bool,
     pub wake_hotkey: String,
     pub settings_hotkey: String,
+    pub pause_hotkey: String,
 }
 
 pub fn health_snapshot() -> WinHooksHealth {
-    let (wake_hotkey, settings_hotkey) = HOTKEY_CONFIG.get()
-        .and_then(|config| config.lock().ok().map(|pair| pair.clone())).unwrap_or_default();
+    let (wake_hotkey, settings_hotkey, pause_hotkey) = HOTKEY_CONFIG.get()
+        .and_then(|config| config.lock().ok().map(|t| t.clone())).unwrap_or_default();
     WinHooksHealth {
         host_alive: HIDDEN_HWND.load(Ordering::Acquire) != 0,
         keyboard_hook: KEYBOARD_HOOK_OK.load(Ordering::Relaxed),
         clipboard_listener: CLIPBOARD_LISTENER_OK.load(Ordering::Relaxed),
         tray_icon: TRAY_ICON_OK.load(Ordering::Relaxed),
-        wake_hotkey, settings_hotkey,
+        wake_hotkey, settings_hotkey, pause_hotkey,
     }
 }
 
@@ -953,7 +1087,7 @@ unsafe fn run_win32_loop() {
         HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0),
         b'X' as u32,
     ).is_ok();
-    let _ = HOTKEY_CONFIG.set(Mutex::new(("Win+V".into(), if settings_registered { "Alt+X".into() } else { String::new() })));
+    let _ = HOTKEY_CONFIG.set(Mutex::new(("Win+V".into(), if settings_registered { "Alt+X".into() } else { String::new() }, String::new())));
 
     // 3. 安装低级键盘钩子接管 Win + V
     ensure_keyboard_hook();
@@ -1047,8 +1181,11 @@ unsafe extern "system" fn foreground_event_proc(
     remember_external(hwnd);
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid != 0 && pid != GetCurrentProcessId() && !PANEL_NOACTIVATE.load(Ordering::Relaxed) {
-        emit(WinEvent::FocusLost);
+    if pid != 0 && pid != GetCurrentProcessId() {
+        let was_recording = RECORDING_HOTKEY.swap(false, Ordering::Relaxed);
+        if was_recording || !PANEL_NOACTIVATE.load(Ordering::Relaxed) {
+            emit(WinEvent::FocusLost);
+        }
     }
 }
 
@@ -1075,6 +1212,11 @@ fn consume_v_event(consumed: &AtomicBool, msg: u32, win: bool, modified: bool) -
     0
 }
 
+fn should_dismiss_tooltip(visible: bool, msg: u32, key: i32) -> bool {
+    visible && (matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)
+        || (msg == WM_HOTKEY && matches!(key, HOTKEY_WAKE | HOTKEY_ALT_X | HOTKEY_PAUSE)))
+}
+
 /// 低级键盘钩子：拦截 Win + V 并防止松开 Win 时触发开始菜单
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
@@ -1083,24 +1225,61 @@ unsafe extern "system" fn low_level_keyboard_proc(
 ) -> LRESULT {
     if code >= 0 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        if kb.flags.contains(LLKHF_INJECTED) || crate::drag_out::DRAG_OUT_ACTIVE.load(Ordering::Acquire) {
+        if kb.flags.contains(LLKHF_INJECTED) {
             return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
         }
         let msg = wparam.0 as u32;
+        // 激活窗口和录制热键时也要先隐藏提示，避免按键被提前消费。
+        if should_dismiss_tooltip(PANEL_VISIBLE.load(Ordering::Relaxed), msg, kb.vkCode as i32)
+            && !TOOLTIP_DISMISS_QUEUED.swap(true, Ordering::Relaxed)
+        {
+            let host = HIDDEN_HWND.load(Ordering::Relaxed);
+            if host == 0
+                || PostMessageW(
+                    HWND(host as *mut _),
+                    WM_APP_DISMISS_TOOLTIP,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+                .is_err()
+            {
+                TOOLTIP_DISMISS_QUEUED.store(false, Ordering::Relaxed);
+            }
+        }
+        if crate::drag_out::DRAG_OUT_ACTIVE.load(Ordering::Acquire) {
+            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+        }
         let modifiers=(if GetAsyncKeyState(VK_MENU.0 as i32)<0 {1}else{0})|(if GetAsyncKeyState(VK_CONTROL.0 as i32)<0 {2}else{0})|(if GetAsyncKeyState(VK_SHIFT.0 as i32)<0 {4}else{0})|(if GetAsyncKeyState(VK_LWIN.0 as i32)<0||GetAsyncKeyState(VK_RWIN.0 as i32)<0 {8}else{0});
-        if RECORDING_HOTKEY.load(Ordering::Relaxed) && matches!(msg,WM_KEYDOWN|WM_SYSKEYDOWN) && !matches!(kb.vkCode,0x10..=0x12|0x5B..=0x5C|0xA0..=0xA5) {
-            let _=PostMessageW(HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _),WM_APP_RECORD_HOTKEY,WPARAM((kb.vkCode|(modifiers<<8)) as usize),LPARAM(0));return LRESULT(1);
+        if RECORDING_HOTKEY.load(Ordering::Relaxed) {
+            let fg = GetForegroundWindow();
+            let mut fg_pid = 0u32;
+            if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            }
+            if !PANEL_VISIBLE.load(Ordering::Relaxed) || fg_pid != GetCurrentProcessId() {
+                RECORDING_HOTKEY.store(false, Ordering::Relaxed);
+                emit(WinEvent::FocusLost);
+            } else if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)
+                && !matches!(kb.vkCode, 0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5)
+            {
+                let _ = PostMessageW(
+                    HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _),
+                    WM_APP_RECORD_HOTKEY,
+                    WPARAM((kb.vkCode | (modifiers << 8)) as usize),
+                    LPARAM(0),
+                );
+                return LRESULT(1);
+            }
         }
         let combo=kb.vkCode|(modifiers<<8);
-        if combo!=0 && ((combo==WAKE_COMBO.load(Ordering::Relaxed)&&!WIN_V_ENABLED.load(Ordering::Relaxed))||combo==SETTINGS_COMBO.load(Ordering::Relaxed)) {return CallNextHookEx(HHOOK::default(),code,wparam,lparam);}
+        if combo!=0 && ((combo==WAKE_COMBO.load(Ordering::Relaxed)&&!WIN_V_ENABLED.load(Ordering::Relaxed))||combo==SETTINGS_COMBO.load(Ordering::Relaxed)||combo==PAUSE_COMBO.load(Ordering::Relaxed)) {return CallNextHookEx(HHOOK::default(),code,wparam,lparam);}
 
         if PANEL_VISIBLE.load(Ordering::Relaxed) && PANEL_NOACTIVATE.load(Ordering::Relaxed) {
             let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
             let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
             let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
             let win = GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
-            let nav = !win && ((alt && kb.vkCode == 0x50) || (!alt && (matches!(kb.vkCode, 0x25..=0x28 | 0x0D | 0x1B | 0x2E | 0x20 | 0x09) || (ctrl && matches!(kb.vkCode, 0x08 | 0x43 | 0x44 | 0x46 | 0x4B | 0x4D | 0x4E | 0x4F | 0x50 | 0x51 | 0x54 | 0x5A | 0xBC | 0x30..=0x39)))));
-            if nav {
+            if crate::shortcuts::is_hook_panel_nav_key(kb.vkCode, ctrl, shift, alt, win) {
                 if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
                     let host = HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _);
                     let _ = PostMessageW(host, WM_APP_NAVIGATE, WPARAM(kb.vkCode as usize | ((ctrl as usize)<<8) | ((shift as usize)<<9) | ((alt as usize)<<10)), LPARAM(0));
@@ -1153,18 +1332,23 @@ unsafe extern "system" fn wnd_proc(
     }
     match msg {
         WM_APP_REBIND_HOTKEYS => {
-            if let Some((wake, settings, reply)) = take_hotkey_request() {
+            if let Some((wake, settings, pause, best_effort, reply)) = take_hotkey_request() {
                 let old = health_snapshot();
-                let result = rebind_hotkeys(hwnd, &wake, &settings);
-                let changed = result.is_ok();
-                if reply.send(result).is_err() && changed {
-                    let _ = rebind_hotkeys(hwnd, &old.wake_hotkey, &old.settings_hotkey);
+                let result = rebind_hotkeys(hwnd, &wake, &settings, &pause, best_effort);
+                let changed = result.is_ok() || best_effort;
+                if reply.send(result).is_err() && changed && !best_effort {
+                    let _ = rebind_hotkeys(hwnd, &old.wake_hotkey, &old.settings_hotkey, &old.pause_hotkey, false);
                 }
                 refresh_tray(hwnd);
             }
             LRESULT(0)
         }
         WM_APP_RECORD_HOTKEY => {emit(WinEvent::RecordHotkey(wparam.0 as u32));LRESULT(0)}
+        WM_APP_DISMISS_TOOLTIP => {
+            TOOLTIP_DISMISS_QUEUED.store(false, Ordering::Relaxed);
+            emit(WinEvent::DismissTooltip);
+            LRESULT(0)
+        }
         WM_APP_SYNC_MOUSE_HOOK => { sync_mouse_hook(); LRESULT(0) }
         windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE => { emit(WinEvent::SystemThemeChanged(is_system_dark_mode())); LRESULT(0) }
         WM_APP_NAVIGATE => { emit(WinEvent::Navigate(wparam.0 as u32)); LRESULT(0) }
@@ -1184,14 +1368,24 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_HOTKEY => {
-            if wparam.0 as i32 == HOTKEY_WAKE {let _=PostMessageW(hwnd,WM_APP_TOGGLE,WPARAM(last_external_hwnd() as usize),LPARAM(0));}
-            if wparam.0 as i32 == HOTKEY_ALT_X {
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                emit(WinEvent::OpenSettings {
-                    cursor_x: pt.x,
-                    cursor_y: pt.y,
-                });
+            let id = wparam.0 as i32;
+            if should_dismiss_tooltip(PANEL_VISIBLE.load(Ordering::Relaxed), msg, id) {
+                emit(WinEvent::DismissTooltip);
+            }
+            match id {
+                HOTKEY_WAKE => {
+                    let _ = PostMessageW(hwnd, WM_APP_TOGGLE, WPARAM(last_external_hwnd() as usize), LPARAM(0));
+                }
+                HOTKEY_ALT_X => {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    emit(WinEvent::OpenSettings {
+                        cursor_x: pt.x,
+                        cursor_y: pt.y,
+                    });
+                }
+                HOTKEY_PAUSE => toggle_user_capture_paused(),
+                _ => {}
             }
             LRESULT(0)
         }
@@ -1257,7 +1451,7 @@ unsafe extern "system" fn wnd_proc(
                     let (cursor_x, cursor_y) = cursor_position();
                     emit(WinEvent::OpenAbout { cursor_x, cursor_y });
                 }
-                MENU_PAUSE_CAPTURE => set_capture_paused(!is_capture_paused()),
+                MENU_PAUSE_CAPTURE => toggle_user_capture_paused(),
                 MENU_IMPORT => emit(WinEvent::ImportEcoPaste),
                 MENU_AUTOSTART => {
                     if let Ok(enabled) = toggle_autostart() {
@@ -1297,9 +1491,13 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
     let health = health_snapshot();
     let open = windows::core::HSTRING::from(hotkey_label("打开 LitePaste", &health.wake_hotkey));
+    let pause = windows::core::HSTRING::from(hotkey_label(
+        if is_capture_paused() { "暂停剪贴板监听（点击恢复）" } else { "暂停剪贴板监听" },
+        &health.pause_hotkey,
+    ));
     let settings = windows::core::HSTRING::from(hotkey_label("偏好设置", &health.settings_hotkey));
     let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, &open);
-    let _ = AppendMenuW(menu, if is_capture_paused() { MF_STRING | MF_CHECKED } else { MF_STRING }, MENU_PAUSE_CAPTURE, if is_capture_paused() { w!("暂停剪贴板监听（点击恢复）") } else { w!("暂停剪贴板监听") });
+    let _ = AppendMenuW(menu, if is_capture_paused() { MF_STRING | MF_CHECKED } else { MF_STRING }, MENU_PAUSE_CAPTURE, &pause);
     let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, &settings);
     let _ = AppendMenuW(menu, MF_STRING, MENU_ABOUT, w!("关于 LitePaste…"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_IMPORT, w!("导入 EcoPaste 历史记录"));
@@ -1347,6 +1545,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_hotkey_rollback_reports_only_live_bindings() {
+        let previous = ["F6", "F7", "F8"];
+        for (stolen, expected) in [
+            ("F6", ["Win+V", "F7", "F8"]),
+            ("F7", ["F6", "", "F8"]),
+            ("F8", ["F6", "F7", ""]),
+        ] {
+            // 用本地注册表模拟新键冲突和旧键被抢占，不占用桌面热键。
+            let registered = std::cell::RefCell::new(std::collections::HashMap::new());
+            let mut attempts = 0;
+            let (live, result) = register_hotkeys_with_rollback(
+                ["F9", "F10", "F11"],
+                previous,
+                false,
+                || {
+                    attempts += 1;
+                    registered.borrow_mut().clear();
+                },
+                |id, raw| {
+                    if raw == "F10" || raw == stolen {
+                        return Err(format!("{raw} 被占用"));
+                    }
+                    assert!(registered.borrow_mut().insert(id, raw.to_string()).is_none());
+                    Ok(())
+                },
+            );
+            let err = result.unwrap_err();
+            assert!(err.contains("F10") && err.contains(stolen));
+            assert_eq!(attempts, 3);
+            assert_eq!(live, expected);
+            let registered = registered.into_inner();
+            for (id, raw) in [HOTKEY_WAKE, HOTKEY_ALT_X, HOTKEY_PAUSE].into_iter().zip(live) {
+                let os_key = registered.get(&id).map(String::as_str);
+                if raw.is_empty() || raw == "Win+V" {
+                    assert!(os_key.is_none());
+                } else {
+                    assert_eq!(os_key, Some(raw));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_hotkey_failure_keeps_original_error_after_full_rollback() {
+        let previous = ["F6", "F7", "F8"];
+        let mut attempts = 0;
+        let (live, result) = register_hotkeys_with_rollback(
+            ["F9", "F10", "F11"],
+            previous,
+            false,
+            || attempts += 1,
+            |_, raw| if raw == "F10" { Err("F10 被占用".into()) } else { Ok(()) },
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(live, previous);
+        assert_eq!(result.unwrap_err(), "F10 被占用");
+    }
+
+    #[test]
+    fn visible_panel_dismisses_tooltip_on_keydown_and_known_hotkeys() {
+        for msg in [WM_KEYDOWN, WM_SYSKEYDOWN] {
+            for key in [0x10, 0x41, 0x78] {
+                assert!(should_dismiss_tooltip(true, msg, key));
+                assert!(!should_dismiss_tooltip(false, msg, key));
+            }
+        }
+        for id in [HOTKEY_WAKE, HOTKEY_ALT_X, HOTKEY_PAUSE] {
+            assert!(should_dismiss_tooltip(true, WM_HOTKEY, id));
+            assert!(!should_dismiss_tooltip(false, WM_HOTKEY, id));
+        }
+        assert!(!should_dismiss_tooltip(true, WM_HOTKEY, -1));
+        assert!(!should_dismiss_tooltip(true, WM_KEYUP, 0x78));
+        assert!(!should_dismiss_tooltip(true, WM_SYSKEYUP, 0x78));
+    }
+
+    #[test]
     fn rebind_messages_only_take_local_requests() {
         assert!(take_hotkey_request().is_none());
         // 直接调用本进程的窗口过程，不创建窗口，也不向任何宿主投递消息。
@@ -1354,10 +1628,10 @@ mod tests {
         assert_eq!(result.0, 0);
         for key in ["F2", "F3"] {
             let (tx, rx) = mpsc::sync_channel(1);
-            HOTKEY_REQUESTS.lock().unwrap().push_back((key.into(), String::new(), tx));
-            let (wake, settings, reply) = take_hotkey_request().unwrap();
+            HOTKEY_REQUESTS.lock().unwrap().push_back((key.into(), String::new(), String::new(), false, tx));
+            let (wake, settings, pause, best_effort, reply) = take_hotkey_request().unwrap();
             assert_eq!(wake, key);
-            assert!(settings.is_empty() && HOTKEY_REQUESTS.try_lock().is_ok());
+            assert!(!best_effort && settings.is_empty() && pause.is_empty() && HOTKEY_REQUESTS.try_lock().is_ok());
             reply.send(Ok(())).unwrap();
             assert_eq!(rx.recv_timeout(Duration::from_millis(50)), Ok(Ok(())));
         }

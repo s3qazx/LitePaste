@@ -2,6 +2,33 @@ import { ScrollView, AboutSlint, Palette as WidgetPalette } from "std-widgets.sl
 
 export struct GroupTabData { id: int, name: string, count: int }
 
+export struct ShortcutRowData {
+    id: string,
+    label: string,
+    shortcut: string,
+    required: bool,
+}
+
+export struct ShortcutLabels {
+    wake: string,
+    settings: string,
+    pause_capture: string,
+    paste_plain: string,
+    copy_only: string,
+    preview: string,
+    toggle_pin: string,
+    toggle_top_pin: string,
+    edit_note: string,
+    ext_action: string,
+    delete_item: string,
+    undo_delete: string,
+    toggle_fav_range: string,
+    new_group: string,
+    focus_search: string,
+    pin_window: string,
+    open_shortcuts: string,
+}
+
 export struct ClipCardData {
     id: int,
     card_x: float,
@@ -76,6 +103,98 @@ global Palette {
     out property <color> danger-bg: dark ? #31191D : #FEE2E2;
     out property <color> danger-solid: dark ? #D92D20 : #DC2626;
     out property <color> danger-solid-hover: dark ? #C62828 : #B91C1C;
+
+    // 顶层悬浮提示浮层语义色（遵循暗色层级提亮与亮色高对比描边规范）
+    out property <color> tooltip-bg: dark ? #262B36 : #FFFFFF;
+    out property <color> tooltip-border: dark ? #3B4252 : #CBD5E1;
+    out property <color> tooltip-key-bg: dark ? #191C24 : #EEF2F6;
+    out property <color> tooltip-shadow: dark ? #00000068 : #0F172A24;
+}
+
+global TooltipState {
+    in-out property <bool> visible: false;
+    in-out property <bool> pending: false;
+    in-out property <bool> warm: false;
+    in-out property <int> token: 0;
+    in-out property <int> armed-token: -1;
+    in-out property <string> text: "";
+    in-out property <string> shortcut: "";
+    in-out property <length> anchor-x: 0px;
+    in-out property <length> anchor-y: 0px;
+    in-out property <length> anchor-w: 0px;
+    in-out property <length> anchor-h: 0px;
+
+    public function show-or-arm(
+        label: string,
+        sc: string,
+        ax: length,
+        ay: length,
+        aw: length,
+        ah: length
+    ) -> int {
+        TooltipState.token += 1;
+        if (label == "") {
+            TooltipState.visible = false;
+            TooltipState.pending = false;
+            TooltipState.armed-token = -1;
+            TooltipState.text = "";
+            TooltipState.shortcut = "";
+            return TooltipState.token;
+        }
+        TooltipState.text = label;
+        TooltipState.shortcut = sc;
+        TooltipState.anchor-x = ax;
+        TooltipState.anchor-y = ay;
+        TooltipState.anchor-w = aw;
+        TooltipState.anchor-h = ah;
+        if (TooltipState.visible || TooltipState.warm) {
+            TooltipState.pending = false;
+            TooltipState.warm = false;
+            TooltipState.armed-token = TooltipState.token;
+            TooltipState.visible = true;
+        } else {
+            TooltipState.armed-token = TooltipState.token;
+            TooltipState.pending = true;
+        }
+        return TooltipState.token;
+    }
+
+    public function trigger-pending(expected-parity: int) {
+        if (TooltipState.pending
+            && mod(TooltipState.token, 2) == expected-parity
+            && TooltipState.armed-token == TooltipState.token) {
+            TooltipState.pending = false;
+            if (TooltipState.text != "") {
+                TooltipState.visible = true;
+            }
+        }
+    }
+
+    public function leave-if-token(t: int) {
+        if (TooltipState.token == t) {
+            if (TooltipState.visible) {
+                TooltipState.visible = false;
+                TooltipState.warm = true;
+            }
+            TooltipState.pending = false;
+            TooltipState.armed-token = -1;
+        }
+    }
+
+    public function sync-if-token(t: int, label: string, sc: string) {
+        if (TooltipState.token == t && (TooltipState.visible || TooltipState.pending)) {
+            TooltipState.text = label;
+            TooltipState.shortcut = sc;
+        }
+    }
+
+    public function dismiss() {
+        TooltipState.token += 1;
+        TooltipState.armed-token = -1;
+        TooltipState.visible = false;
+        TooltipState.pending = false;
+        TooltipState.warm = false;
+    }
 }
 
 // 桌面工具字号阶梯（HIG › Typography macOS/Desktop 基准 >= 13px，零 <13px 微小字）
@@ -159,18 +278,23 @@ component DestructiveAction inherits Rectangle {
     }
 }
 
-// 光学居中矢量图标按钮（默认桌面 28×28 热区，支持行内紧凑宽度定制 + Screen Reader 标签）
+// 光学居中矢量图标按钮（默认桌面 28×28 热区，支持行内紧凑宽度定制 + Screen Reader 标签 + 100ms 极速悬浮提示）
 component IconBtn inherits Rectangle {
     in property <length> btn-size: 28px;
     in property <length> btn-width: 0px;
     in property <string> a11y-label: "";
+    in property <string> tooltip: "";
+    in property <string> tooltip-shortcut: "";
     in property <bool> active: false;
     in property <bool> danger: false;
     out property <bool> hovered <=> ta.has-hover;
     callback clicked();
 
+    private property <int> tip-token: -1;
+    private property <string> eff-tip: root.tooltip != "" ? root.tooltip : root.a11y-label;
+
     accessible-role: button;
-    accessible-label: root.a11y-label;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : root.tooltip;
 
     width: root.btn-width > 0px ? root.btn-width : root.btn-size;
     height: root.btn-size;
@@ -181,23 +305,67 @@ component IconBtn inherits Rectangle {
         : (active ? Palette.bg-track : transparent);
     animate background { duration: 130ms; easing: ease-out; }
 
+    changed eff-tip => {
+        if (ta.has-hover) {
+            TooltipState.sync-if-token(root.tip-token, root.eff-tip, root.tooltip-shortcut);
+        }
+    }
+    changed tooltip-shortcut => {
+        if (ta.has-hover) {
+            TooltipState.sync-if-token(root.tip-token, root.eff-tip, root.tooltip-shortcut);
+        }
+    }
+    changed visible => {
+        if (!root.visible) {
+            TooltipState.leave-if-token(root.tip-token);
+        }
+    }
+
     @children
 
     ta := TouchArea {
         mouse-cursor: pointer;
+        changed has-hover => {
+            if (self.has-hover && root.visible && root.width > 0px) {
+                root.tip-token = TooltipState.show-or-arm(
+                    root.eff-tip,
+                    root.tooltip-shortcut,
+                    root.absolute-position.x,
+                    root.absolute-position.y,
+                    root.width,
+                    root.height
+                );
+            } else {
+                TooltipState.leave-if-token(root.tip-token);
+            }
+        }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                TooltipState.dismiss();
+            }
+        }
+        scroll-event(ev) => {
+            TooltipState.dismiss();
+            return reject;
+        }
         clicked => { root.clicked(); }
     }
 }
 
-// 筛选条胶囊图标按钮（支持范围与内容类型叠加 + 无障碍选中状态暴露）
+// 筛选条胶囊图标按钮（支持范围与内容类型叠加 + 无障碍选中状态暴露 + 100ms 极速悬浮提示）
 component FilterIconBtn inherits Rectangle {
     in property <bool> active: false;
     in property <string> a11y-label: "";
+    in property <string> tooltip: "";
+    in property <string> tooltip-shortcut: "";
     out property <bool> hovered <=> ta.has-hover;
     callback clicked();
 
+    private property <int> tip-token: -1;
+    private property <string> eff-tip: root.tooltip != "" ? root.tooltip : root.a11y-label;
+
     accessible-role: button;
-    accessible-label: root.a11y-label;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : root.tooltip;
     accessible-checkable: true;
     accessible-checked: root.active;
 
@@ -210,10 +378,49 @@ component FilterIconBtn inherits Rectangle {
         : (ta.has-hover ? Palette.bg-track : transparent);
     animate background { duration: 130ms; easing: ease-out; }
 
+    changed eff-tip => {
+        if (ta.has-hover) {
+            TooltipState.sync-if-token(root.tip-token, root.eff-tip, root.tooltip-shortcut);
+        }
+    }
+    changed tooltip-shortcut => {
+        if (ta.has-hover) {
+            TooltipState.sync-if-token(root.tip-token, root.eff-tip, root.tooltip-shortcut);
+        }
+    }
+    changed visible => {
+        if (!root.visible) {
+            TooltipState.leave-if-token(root.tip-token);
+        }
+    }
+
     @children
 
     ta := TouchArea {
         mouse-cursor: pointer;
+        changed has-hover => {
+            if (self.has-hover && root.visible && root.width > 0px) {
+                root.tip-token = TooltipState.show-or-arm(
+                    root.eff-tip,
+                    root.tooltip-shortcut,
+                    root.absolute-position.x,
+                    root.absolute-position.y,
+                    root.width,
+                    root.height
+                );
+            } else {
+                TooltipState.leave-if-token(root.tip-token);
+            }
+        }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                TooltipState.dismiss();
+            }
+        }
+        scroll-event(ev) => {
+            TooltipState.dismiss();
+            return reject;
+        }
         clicked => { root.clicked(); }
     }
 }
@@ -501,6 +708,7 @@ export component AppWindow inherits Window {
     callback change-sort-mode(string);
 
     public function open-group-bar(mode: string) {
+        TooltipState.dismiss();
         root.group-bar-mode = mode;
         root.group-bar-open = true;
         root.group-input-text = "";
@@ -510,6 +718,7 @@ export component AppWindow inherits Window {
     }
 
     function show-context(idx: int, x: length, y: length) {
+        TooltipState.dismiss();
         if (idx < 0 || idx >= root.items.length || root.search-pending) { return; }
         root.selected-index = idx;
         root.context-item = root.items[idx];
@@ -518,12 +727,27 @@ export component AppWindow inherits Window {
         root.context-open = true;
     }
 
+    pure callback map-key-code(string) -> int;
+    pure callback resolve-panel-action(int, bool, bool, bool, bool, bool, bool, bool) -> string;
+
+    public function dismiss-tooltip() { TooltipState.dismiss(); }
+    public pure function is-tooltip-visible() -> bool { TooltipState.visible }
+    public pure function active-tooltip-text() -> string {
+        TooltipState.shortcut != "" ? (TooltipState.text + " · " + TooltipState.shortcut) : TooltipState.text
+    }
+    public pure function tooltip-rect-x() -> float { tooltip-box.x / 1px }
+    public pure function tooltip-rect-y() -> float { tooltip-box.y / 1px }
+    public pure function tooltip-rect-w() -> float { tooltip-box.width / 1px }
+    public pure function tooltip-rect-h() -> float { tooltip-box.height / 1px }
+
     public function dispatch-key(key: int, ctrl: bool, shift: bool, alt: bool) -> bool {
+        TooltipState.dismiss();
         let pending = root.search-pending;
         if (root.search-pending) { root.flush-pending-search(); }
+        let is-menu-key = (!ctrl && !alt && !shift && key == 93) || (!ctrl && !alt && shift && key == 121);
         if (root.context-open) {
             root.context-open = false;
-            if (key == 27 || key == 93 || (key == 121 && shift)) { return true; }
+            if (key == 27 || is-menu-key) { return true; }
         }
         if (key == 27) {
             if (root.confirm-kind != "") { root.confirm-cancel(); }
@@ -533,14 +757,21 @@ export component AppWindow inherits Window {
             return true;
         }
         if (root.confirm-kind != "" && key == 13) { root.confirm-proceed(); return true; }
-        if (ctrl && key == 80) { root.toggle-pin-window(); return true; }
-        if (ctrl && key == 75) { root.open-shortcuts(); return true; }
-        if ((ctrl && key == 188) || (alt && key == 88)) {
+        if (ctrl && !alt && !shift && key == 188) {
             if (root.settings-open) { root.close-subview(); } else { root.open-settings(); }
             return true;
         }
-        if (root.group-bar-open || root.note-editing || root.settings-open) { return false; }
-        if (!root.preview-open && (key == 93 || (key == 121 && shift))) {
+        // P1-02: 备注编辑、分组命名与偏好设置页内的输入框拥有完整文本输入与标准 Ctrl+A/C/X/V/Z/Y 编辑优先权，不被自定义快捷键抢占
+        let std-edit-ctrl = ctrl && !alt && !shift && (key == 65 || key == 67 || key == 88 || key == 86 || key == 90 || key == 89);
+        if (root.group-bar-open || root.note-editing) { return false; }
+        if (root.settings-open && ((!ctrl && !alt) || std-edit-ctrl)) { return false; }
+        let editing = search-input.has-focus;
+        let id = root.preview-open ? root.preview-id : (root.items.length > root.selected-index ? root.items[root.selected-index].id : -1);
+        let action = root.resolve-panel-action(key, ctrl, shift, alt, editing, root.search-text == "", pending, root.preview-open);
+        if (action == "pin_window") { root.toggle-pin-window(); return true; }
+        if (action == "open_shortcuts") { root.open-shortcuts(); return true; }
+        if (root.settings-open) { return false; }
+        if (!root.preview-open && is-menu-key) {
             let idx = root.selected-index;
             if (idx >= 0 && idx < root.items.length) {
                 let row = root.items[idx];
@@ -549,35 +780,32 @@ export component AppWindow inherits Window {
             }
             return true;
         }
-        let editing = search-input.has-focus;
-        let id = root.preview-open ? root.preview-id : (root.items.length > root.selected-index ? root.items[root.selected-index].id : -1);
-        if (ctrl && key == 79) { if (id >= 0) { root.trigger-ext-action(id); } return true; }
-        if (ctrl && key == 68) { if (id >= 0) { root.toggle-pin(id); } return true; }
-        if (ctrl && key == 84) { if (id >= 0) { root.toggle-top-pin(id); } return true; }
-        if (ctrl && key == 77) { root.edit-note-selected(); return true; }
-        if (key == 32 && (ctrl || !editing)) {
+        if (action == "ext_action") { if (id >= 0) { root.trigger-ext-action(id); } return true; }
+        if (action == "toggle_pin") { if (id >= 0) { root.toggle-pin(id); } return true; }
+        if (action == "toggle_top_pin") { if (id >= 0) { root.toggle-top-pin(id); } return true; }
+        if (action == "edit_note") { root.edit-note-selected(); return true; }
+        if (action == "preview") {
             if (root.preview-open) { root.close-subview(); } else { root.preview-selected(); }
             return true;
         }
-        if (alt && key == 80) { root.preview-selected(); return true; }
-        if (ctrl && key == 13) { if (id >= 0) { root.paste-plain-item(id); } return true; }
+        if (action == "paste_plain") { if (id >= 0) { root.paste-plain-item(id); } return true; }
+        if (action == "copy_only") { if (id >= 0) { root.copy-only-item(id); } return true; }
         if (root.preview-open) { return false; }
-        if (key == 13) { root.paste-selected(); return true; }
-        if (ctrl && key >= 48 && key <= 57) { root.paste-by-slot(key == 48 ? 9 : key - 49); return true; }
-        if (ctrl && key == 70) { root.focus-search(); search-input.select-all(); return true; }
-        if (ctrl && key == 78) { root.open-group-bar("create"); return true; }
-        if (ctrl && key == 81) { root.active-range = root.active-range == "all" ? "favorite" : "all"; root.filter-changed(root.active-range,root.active-category); return true; }
-        if (ctrl && key == 67 && (pending || !editing || root.search-text == "")) { if (id >= 0) { root.copy-only-item(id); } return true; }
-        if (ctrl && key == 90 && !editing) { root.undo-delete(); return true; }
-        if ((key == 46 || (ctrl && key == 8)) && (pending || !editing)) { root.delete-selected(); return true; }
-        if (key == 38 || key == 40) { root.move-selection(key == 38 ? -1 : 1); return true; }
-        if ((key == 37 || key == 39) && (!editing || root.search-text == "")) {
+        if (!ctrl && !alt && !shift && key == 13) { root.paste-selected(); return true; }
+        if (ctrl && !alt && !shift && key >= 48 && key <= 57) { root.paste-by-slot(key == 48 ? 9 : key - 49); return true; }
+        if (action == "focus_search") { root.focus-search(); search-input.select-all(); return true; }
+        if (action == "new_group") { root.open-group-bar("create"); return true; }
+        if (action == "toggle_fav_range") { root.active-range = root.active-range == "all" ? "favorite" : "all"; root.filter-changed(root.active-range,root.active-category); return true; }
+        if (action == "undo_delete") { root.undo-delete(); return true; }
+        if (action == "delete_item") { root.delete-selected(); return true; }
+        if (!ctrl && !alt && !shift && (key == 38 || key == 40)) { root.move-selection(key == 38 ? -1 : 1); return true; }
+        if (!ctrl && !alt && !shift && (key == 37 || key == 39) && (!editing || root.search-text == "")) {
             let idx = root.active-category == "text" ? 1 : root.active-category == "image" ? 2 : root.active-category == "files" ? 3 : 0;
             let next = mod(idx + (key == 39 ? 1 : 3),4);
             root.active-category = next == 1 ? "text" : next == 2 ? "image" : next == 3 ? "files" : "";
             root.filter-changed(root.active-range,root.active-category); return true;
         }
-        if (key == 9) {
+        if (!ctrl && !alt && key == 9) {
             root.cycle-group(shift ? -1 : 1); return true;
         }
         return false;
@@ -586,6 +814,7 @@ export component AppWindow inherits Window {
 
     in property <image> app-icon;
     in-out property <string> confirm-kind: "";
+    changed confirm-kind => { TooltipState.dismiss(); }
     in-out property <int> confirm-target-id: -1;
     in-out property <string> confirm-message: "";
     in-out property <bool> can-undo-delete: false;
@@ -608,6 +837,7 @@ export component AppWindow inherits Window {
     private property <length> context-y;
     private property <ClipCardData> context-item;
     changed context-open => {
+        TooltipState.dismiss();
         if (!root.context-open) { root.context-item = {}; }
     }
     in property <string> startup-warning;
@@ -628,8 +858,10 @@ export component AppWindow inherits Window {
     in-out property <int> copied-item-id: -1;
     in-out property <bool> pin-window: false;
     in-out property <bool> settings-open: false;
+    changed settings-open => { TooltipState.dismiss(); }
     in-out property <string> settings-tab: "clipboard";
     changed settings-tab => {
+        TooltipState.dismiss();
         root.backup-password = "";
         root.backup-overwrite-confirm = false;
     }
@@ -661,7 +893,29 @@ export component AppWindow inherits Window {
     in-out property <int> set-retention-days: 0;
     in-out property <string> set-wake-hotkey: "Win+V";
     in-out property <string> set-settings-hotkey: "Alt+X";
+    in-out property <string> set-pause-hotkey: "";
     in-out property <string> recording-hotkey: "";
+    in property <[ShortcutRowData]> global-shortcut-rows: [];
+    in property <[ShortcutRowData]> panel-shortcut-rows: [];
+    in property <ShortcutLabels> sc-labels: {
+        wake: "Win+V",
+        settings: "Alt+X",
+        pause_capture: "",
+        paste_plain: "Ctrl+Enter",
+        copy_only: "Ctrl+C",
+        preview: "Space",
+        toggle_pin: "Ctrl+D",
+        toggle_top_pin: "Ctrl+T",
+        edit_note: "Ctrl+M",
+        ext_action: "Ctrl+O",
+        delete_item: "Delete",
+        undo_delete: "Ctrl+Z",
+        toggle_fav_range: "Ctrl+Q",
+        new_group: "Ctrl+N",
+        focus_search: "Ctrl+F",
+        pin_window: "Ctrl+P",
+        open_shortcuts: "Ctrl+K",
+    };
     in-out property <bool> set-copy-sound: false;
     in-out property <bool> set-run-admin: false;
     in-out property <bool> set-auto-update: false;
@@ -682,11 +936,13 @@ export component AppWindow inherits Window {
     callback install-update();
     callback open-update();
     callback begin-hotkey-recording(string);
-    callback record-hotkey(string);
+    callback record-encoded-hotkey(int);
     callback capture-hotkey(string,bool,bool,bool,bool);
+    callback clear-shortcut(string);
     callback reset-hotkeys();
-    callback disable-settings-hotkey();
     in property <string> data-dir-path: "";
+    in property <string> data-dir-mode-label: "默认目录";
+    in property <bool> data-dir-is-custom: false;
     in property <[ClipCardData]> items: [];
     in property <int> total-count: 0;
     in-out property <int> loaded-limit: 80;
@@ -696,6 +952,7 @@ export component AppWindow inherits Window {
 
     // 全文 / 高清大图预览视图状态
     in-out property <bool> preview-open: false;
+    changed preview-open => { TooltipState.dismiss(); }
     in-out property <int> preview-id: 0;
     in-out property <bool> preview-sensitive: false;
     private property <bool> preview-revealed: !root.preview-sensitive || root.revealed-secret-id == root.preview-id;
@@ -764,6 +1021,7 @@ export component AppWindow inherits Window {
     callback preview-selected();
 
     public function reset-private-state() {
+        TooltipState.dismiss();
         root.revealed-secret-id = -1;
         root.backup-password = "";
         root.backup-overwrite-confirm = false;
@@ -835,17 +1093,22 @@ export component AppWindow inherits Window {
             width: 100%;
             height: 100%;
             capture-key-pressed(event) => {
+                TooltipState.dismiss();
                 if (root.recording-hotkey != "") {
                     if (event.text == Key.Escape) { root.begin-hotkey-recording(""); }
                     else { root.capture-hotkey(event.text,event.modifiers.control,event.modifiers.alt,event.modifiers.shift,event.modifiers.meta); }
                     return accept;
                 }
-                let key = event.text == Key.Menu ? 93 : event.text == Key.F10 ? 121 : event.text == Key.Return ? 13 : event.text == Key.Escape ? 27 : event.text == Key.Delete ? 46 : event.text == Key.Backspace ? 8 : event.text == Key.Tab ? 9 : event.text == Key.LeftArrow ? 37 : event.text == Key.RightArrow ? 39 : event.text == Key.UpArrow ? 38 : event.text == Key.DownArrow ? 40 : event.text == " " ? 32 : event.text == "," ? 188 :
-                    (event.text == "c" || event.text == "C") ? 67 : (event.text == "d" || event.text == "D") ? 68 : (event.text == "f" || event.text == "F") ? 70 : (event.text == "k" || event.text == "K") ? 75 : (event.text == "m" || event.text == "M") ? 77 : (event.text == "n" || event.text == "N") ? 78 : (event.text == "o" || event.text == "O") ? 79 : (event.text == "p" || event.text == "P") ? 80 : (event.text == "q" || event.text == "Q") ? 81 : (event.text == "t" || event.text == "T") ? 84 : (event.text == "x" || event.text == "X") ? 88 : (event.text == "z" || event.text == "Z") ? 90 :
-                    event.text == "0" ? 48 : event.text == "1" ? 49 : event.text == "2" ? 50 : event.text == "3" ? 51 : event.text == "4" ? 52 : event.text == "5" ? 53 : event.text == "6" ? 54 : event.text == "7" ? 55 : event.text == "8" ? 56 : event.text == "9" ? 57 : 0;
-                // 普通字符和修饰键交给输入法，避免每次击键都强制结束防抖。
-                if (key == 0 || (search-input.has-focus && !event.modifiers.control && !event.modifiers.alt
-                    && (key == 8 || key == 32 || (key >= 48 && key <= 90) || key == 188))) { return reject; }
+                let key = root.map-key-code(event.text);
+                // 普通字符、修饰键以及辅助输入框（备注/分组/设置页）内的编辑按键直接放行给 TextInput 与输入法
+                let aux-editing = root.note-editing || (root.group-bar-open && root.group-bar-mode != "assign" && root.group-bar-mode != "app") || root.settings-open;
+                let std-edit-ctrl = event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift
+                    && (key == 65 || key == 67 || key == 88 || key == 86 || key == 90 || key == 89);
+                if (event.modifiers.meta || key == 0
+                    || (aux-editing && key != 27 && key != 13 && ((!event.modifiers.control && !event.modifiers.alt) || std-edit-ctrl))
+                    || (search-input.has-focus && !event.modifiers.control && !event.modifiers.alt
+                        && (key == 8 || key == 32 || key == 35 || key == 36 || key == 45
+                            || (key >= 48 && key <= 90) || (key >= 186 && key <= 222)))) { return reject; }
                 if (root.dispatch-key(key,event.modifiers.control,event.modifiers.shift,event.modifiers.alt)) { return accept; }
                 return reject;
             }
@@ -938,7 +1201,9 @@ export component AppWindow inherits Window {
                                 x: 25px;
                                 y: 0px;
                                 height: parent.height;
-                                text: root.search-text == "" ? "搜索… Ctrl+F" : "";
+                                text: root.search-text == ""
+                                    ? ("搜索…" + (root.sc-labels.focus_search != "" ? " " + root.sc-labels.focus_search : ""))
+                                    : "";
                                 color: Palette.text-muted;
                                 font-size: TypeScale.sm;
                                 vertical-alignment: center;
@@ -986,6 +1251,8 @@ export component AppWindow inherits Window {
 
                         pause-btn := IconBtn {
                             a11y-label: root.capture-paused ? "恢复剪贴板监听" : "暂停剪贴板监听";
+                            tooltip: root.capture-paused ? "恢复剪贴板监听" : "暂停剪贴板监听";
+                            tooltip-shortcut: root.sc-labels.pause_capture;
                             active: root.capture-paused;
                             clicked => { root.toggle-capture-paused(); }
                             Text { text: root.capture-paused ? "Ⅱ" : "●"; color: root.capture-paused ? Palette.warning-text : Palette.text-muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
@@ -994,7 +1261,9 @@ export component AppWindow inherits Window {
                         pin-btn := IconBtn {
                             btn-size: 28px;
                             active: root.pin-window;
-                            a11y-label: root.pin-window ? "取消窗口置顶" : "窗口置顶";
+                            a11y-label: root.pin-window ? "取消面板置顶" : "固定面板置顶";
+                            tooltip: root.pin-window ? "取消面板置顶" : "固定面板置顶";
+                            tooltip-shortcut: root.sc-labels.pin_window;
                             clicked => { root.toggle-pin-window(); }
                             Path {
                                 x: (parent.width - self.width) / 2;
@@ -1015,6 +1284,8 @@ export component AppWindow inherits Window {
                             btn-size: 28px;
                             active: root.settings-open && !root.preview-open;
                             a11y-label: "偏好设置";
+                            tooltip: (root.settings-open && !root.preview-open) ? "关闭偏好设置" : "偏好设置";
+                            tooltip-shortcut: root.sc-labels.settings != "" ? ("Ctrl+, / " + root.sc-labels.settings) : "Ctrl+,";
                             clicked => {
                                 if (root.settings-open && !root.preview-open) {
                                     root.close-subview();
@@ -1156,6 +1427,8 @@ export component AppWindow inherits Window {
                                     y: 3px;
                                     active: root.active-range == "all";
                                     a11y-label: "全部记录";
+                                    tooltip: "全部记录";
+                                    tooltip-shortcut: root.sc-labels.toggle_fav_range;
                                     clicked => {
                                         root.active-range = "all";
                                         root.filter-changed(root.active-range, root.active-category);
@@ -1180,6 +1453,8 @@ export component AppWindow inherits Window {
                                     y: 3px;
                                     active: root.active-range == "favorite";
                                     a11y-label: "已收藏记录";
+                                    tooltip: "已收藏记录";
+                                    tooltip-shortcut: root.sc-labels.toggle_fav_range;
                                     clicked => {
                                         root.active-range = "favorite";
                                         root.filter-changed(root.active-range, root.active-category);
@@ -1218,6 +1493,8 @@ export component AppWindow inherits Window {
                                     y: 3px;
                                     active: root.active-category == "text";
                                     a11y-label: "筛选纯文本与代码";
+                                    tooltip: root.active-category == "text" ? "取消文本筛选" : "筛选文本与代码";
+                                    tooltip-shortcut: "←/→";
                                     clicked => {
                                         root.active-category = root.active-category == "text" ? "" : "text";
                                         root.filter-changed(root.active-range, root.active-category);
@@ -1242,6 +1519,8 @@ export component AppWindow inherits Window {
                                     y: 3px;
                                     active: root.active-category == "image";
                                     a11y-label: "筛选截图与图片";
+                                    tooltip: root.active-category == "image" ? "取消图片筛选" : "筛选截图与图片";
+                                    tooltip-shortcut: "←/→";
                                     clicked => {
                                         root.active-category = root.active-category == "image" ? "" : "image";
                                         root.filter-changed(root.active-range, root.active-category);
@@ -1266,6 +1545,8 @@ export component AppWindow inherits Window {
                                     y: 3px;
                                     active: root.active-category == "files";
                                     a11y-label: "筛选文件与文件夹";
+                                    tooltip: root.active-category == "files" ? "取消文件筛选" : "筛选文件与文件夹";
+                                    tooltip-shortcut: "←/→";
                                     clicked => {
                                         root.active-category = root.active-category == "files" ? "" : "files";
                                         root.filter-changed(root.active-range, root.active-category);
@@ -1298,13 +1579,41 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                IconBtn { btn-size: 24px; a11y-label: "新建分组 (Ctrl+N)"; Text { text: "+"; color: Palette.text-secondary; horizontal-alignment: center; vertical-alignment: center; } clicked => { root.open-group-bar("create"); } }
-                                app-flt-btn := IconBtn { btn-size: 24px; a11y-label: "筛选来源应用"; active: root.active-source-app != "";
+                                IconBtn {
+                                    btn-size: 24px;
+                                    a11y-label: "新建分组";
+                                    tooltip: "新建分组";
+                                    tooltip-shortcut: root.sc-labels.new_group;
+                                    Text { text: "+"; color: Palette.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
+                                    clicked => { root.open-group-bar("create"); }
+                                }
+                                app-flt-btn := IconBtn {
+                                    btn-size: 24px;
+                                    a11y-label: "筛选来源应用";
+                                    tooltip: root.active-source-app != "" ? ("来源筛选：" + root.active-source-app) : "按来源应用筛选";
+                                    active: root.active-source-app != "";
                                     Path { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16; commands: "M 2 3 H 14 V 13 H 2 Z M 2 6 H 14 M 4.5 4.5 H 5.5"; fill: transparent; stroke: root.active-source-app != "" ? Palette.accent-text : Palette.text-secondary; stroke-width: 1.3px; }
                                     clicked => { if (root.group-bar-open && root.group-bar-mode == "app") { root.group-bar-open = false; } else { root.open-group-bar("app"); } }
                                 }
-                                if root.active-group-id > 0: IconBtn { btn-size: 24px; a11y-label: "重命名分组"; Text { text: "改"; color: Palette.text-secondary; horizontal-alignment: center; vertical-alignment: center; } clicked => { root.open-group-bar("rename"); } }
-                                if root.active-group-id > 0: IconBtn { btn-size: 24px; a11y-label: "删除分组（保留记录）"; Text { text: "−"; color: Palette.danger; horizontal-alignment: center; vertical-alignment: center; } clicked => { root.delete-active-group(); } }
+                                if root.active-group-id > 0: IconBtn {
+                                    btn-size: 24px;
+                                    a11y-label: "重命名当前分组";
+                                    tooltip: "重命名当前分组";
+                                    Path {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 13px;
+                                        height: 13px;
+                                        viewbox-width: 16;
+                                        viewbox-height: 16;
+                                        fill: transparent;
+                                        stroke: Palette.text-secondary;
+                                        stroke-width: 1.4px;
+                                        commands: "M 11.2 2.3 L 13.7 4.8 L 5.4 13.1 L 2.5 13.5 L 2.9 10.6 Z M 9.8 3.7 L 12.3 6.2";
+                                    }
+                                    clicked => { root.open-group-bar("rename"); }
+                                }
+                                if root.active-group-id > 0: IconBtn { btn-size: 24px; a11y-label: "删除当前分组（保留记录）"; tooltip: "删除当前分组（保留记录）"; Text { text: "−"; color: Palette.danger; horizontal-alignment: center; vertical-alignment: center; } clicked => { root.delete-active-group(); } }
 
 
                                 if root.active-range != "all" || root.active-category != "" || (root.active-group-id != 0 || root.active-source-app != ""): QuietAction {
@@ -1326,6 +1635,7 @@ export component AppWindow inherits Window {
                             vertical-stretch: 1;
                             animate content-y { duration: 80ms; easing: ease-out; }
                             changed content-y => {
+                                TooltipState.dismiss();
                                 if (root.items.length < root.total-count && self.content-y < 0px &&
                                     -self.content-y + self.visible-height >= self.content-height - 160px) {
                                     root.load-more();
@@ -1576,29 +1886,40 @@ export component AppWindow inherits Window {
                                                     visible: idx == root.selected-index || card.row-hovered;
                                                     spacing: 0px;
 
-                                                    // 直接粘贴（回车箭头）
+                                                    // 外延快捷动作 / 置顶 / 分组 / 直接粘贴（回车箭头）
                                                     ext-btn := IconBtn {
                                                         visible: item.ext_action != ""; width: item.ext_action != "" ? 20px : 0px;
-                                                        btn-size: 20px; a11y-label: item.ext_action == "save_image" ? "另存图片 (Ctrl+O)" : item.ext_action == "send_email" ? "发送邮件 (Ctrl+O)" : item.ext_action == "reveal_file" ? "定位文件 (Ctrl+O)" : "打开链接 (Ctrl+O)";
+                                                        btn-size: 20px;
+                                                        a11y-label: item.ext_action == "save_image" ? "另存图片" : item.ext_action == "send_email" ? "发送邮件" : item.ext_action == "reveal_file" ? "定位所在文件夹" : "打开链接";
+                                                        tooltip: item.ext_action == "save_image" ? "另存图片" : item.ext_action == "send_email" ? "发送邮件" : item.ext_action == "reveal_file" ? "定位所在文件夹" : "打开链接";
+                                                        tooltip-shortcut: root.sc-labels.ext_action;
                                                         Path { x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16; fill: transparent; stroke: Palette.accent-text; stroke-width: 1.4px;
                                                             commands: item.ext_action == "save_image" ? "M 8 2 L 8 10 M 5 7 L 8 10 L 11 7 M 3 10 L 3 14 L 13 14 L 13 10" : item.ext_action == "send_email" ? "M 2 4 L 14 4 L 14 12 L 2 12 Z M 2 4 L 8 9 L 14 4" : item.ext_action == "reveal_file" ? "M 2 5 L 2 13 L 14 13 L 14 5 L 8 5 L 6 3 L 2 3 Z" : "M 9 2 L 14 2 L 14 7 M 14 2 L 7 9 M 6 3 L 2 3 L 2 14 L 13 14 L 13 10";
                                                         }
                                                         clicked => { root.trigger-ext-action(item.id); }
                                                     }
                                                     top-pin-btn := IconBtn {
-                                                        btn-size: 20px; active: item.top_pinned; a11y-label: "切换列表置顶 (Ctrl+T)";
+                                                        btn-size: 20px;
+                                                        active: item.top_pinned;
+                                                        a11y-label: item.top_pinned ? "取消列表置顶" : "固定到列表顶部";
+                                                        tooltip: item.top_pinned ? "取消列表置顶" : "固定到列表顶部";
+                                                        tooltip-shortcut: root.sc-labels.toggle_top_pin;
                                                         Path { x: 3px; y: 3px; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16; fill: transparent; stroke: item.top_pinned ? Palette.accent-text : Palette.text-secondary; stroke-width: 1.4px; commands: "M 4 2 L 12 2 M 8 5 L 8 14 M 4 9 L 8 5 L 12 9"; }
                                                         clicked => { root.toggle-top-pin(item.id); }
                                                     }
                                                     assign-btn := IconBtn {
                                                         visible: root.groups.length > 0; width: root.groups.length > 0 ? 20px : 0px;
-                                                        btn-size: 20px; a11y-label: "归入分组";
+                                                        btn-size: 20px;
+                                                        a11y-label: "归入分组";
+                                                        tooltip: item.group_name != "" ? ("所属分组：" + item.group_name) : "归入分组";
                                                         Text { text: "≡"; color: Palette.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
                                                         clicked => { root.open-assign-group(item.id); }
                                                     }
                                                     paste-btn := IconBtn {
                                                         btn-size: 20px;
                                                         a11y-label: "粘贴此记录";
+                                                        tooltip: root.set-auto-paste == "off" ? "写入系统剪贴板" : "粘贴到当前窗口";
+                                                        tooltip-shortcut: "Enter";
                                                         clicked => { root.paste-item(item.id); }
                                                         Path {
                                                             x: (parent.width - self.width) / 2;
@@ -1619,6 +1940,8 @@ export component AppWindow inherits Window {
                                                     preview-btn := IconBtn {
                                                         btn-size: 20px;
                                                         a11y-label: "预览详情与编辑备注";
+                                                        tooltip: "预览详情与备注";
+                                                        tooltip-shortcut: root.sc-labels.preview;
                                                         clicked => { root.open-preview(item.id); }
                                                         Path {
                                                             x: (parent.width - self.width) / 2;
@@ -1644,6 +1967,7 @@ export component AppWindow inherits Window {
                                                             btn-size: 20px;
                                                             active: true;
                                                             a11y-label: "复制图中识别文字";
+                                                            tooltip: root.set-auto-paste == "off" ? "复制图中识别文字" : "粘贴图中识别文字";
                                                             clicked => { root.copy-ocr-text(item.id, false); }
                                                             Path {
                                                                 x: (parent.width - self.width) / 2;
@@ -1665,6 +1989,8 @@ export component AppWindow inherits Window {
                                                     copy-btn := IconBtn {
                                                         btn-size: 20px;
                                                         a11y-label: "复制到剪贴板";
+                                                        tooltip: "仅复制到剪贴板";
+                                                        tooltip-shortcut: root.sc-labels.copy_only;
                                                         clicked => { root.copy-only-item(item.id); }
                                                         if root.copied-item-id != item.id: Path {
                                                             x: (parent.width - self.width) / 2;
@@ -1698,6 +2024,8 @@ export component AppWindow inherits Window {
                                                         btn-size: 20px;
                                                         active: item.pinned;
                                                         a11y-label: item.pinned ? "取消收藏" : "加入收藏";
+                                                        tooltip: item.pinned ? "取消收藏" : "加入收藏";
+                                                        tooltip-shortcut: root.sc-labels.toggle_pin;
                                                         clicked => { root.toggle-pin(item.id); }
                                                         Path {
                                                             x: (parent.width - self.width) / 2;
@@ -1734,6 +2062,8 @@ export component AppWindow inherits Window {
                                                         btn-size: 20px;
                                                         danger: true;
                                                         a11y-label: "删除此记录";
+                                                        tooltip: "删除此记录";
+                                                        tooltip-shortcut: root.sc-labels.delete_item;
                                                         clicked => { root.delete-item(item.id); }
                                                         Path {
                                                             x: (parent.width - self.width) / 2;
@@ -1981,7 +2311,7 @@ export component AppWindow inherits Window {
 
                                 if root.can-undo-delete: QuietAction {
                                     y: 1px;
-                                    label: "撤销 (Ctrl+Z)";
+                                    label: "撤销" + (root.sc-labels.undo_delete != "" ? " (" + root.sc-labels.undo_delete + ")" : "");
                                     a11y-label: "撤销最近一次删除";
                                     active: root.undo-highlight;
                                     clicked => { root.undo-delete(); }
@@ -1991,7 +2321,9 @@ export component AppWindow inherits Window {
                                 kbd-btn := IconBtn {
                                     y: 2px;
                                     btn-size: 24px;
-                                    a11y-label: "查看键盘快捷键";
+                                    a11y-label: "快捷键设置与速查";
+                                    tooltip: "快捷键设置与速查";
+                                    tooltip-shortcut: root.sc-labels.open_shortcuts;
                                     clicked => { root.open-shortcuts(); }
                                     Path {
                                         x: (parent.width - self.width) / 2;
@@ -2105,6 +2437,7 @@ export component AppWindow inherits Window {
 
                             set-sv := ScrollView {
                                 vertical-stretch: 1;
+                                changed content-y => { TooltipState.dismiss(); }
 
                                 VerticalLayout {
                                     width: set-sv.visible-width;
@@ -2155,7 +2488,8 @@ export component AppWindow inherits Window {
                                                     alignment: start;
                                                     spacing: 6px;
                                                     PrimaryAction { label: root.diag-copy-requested ? "正在生成报告…" : "复制脱敏诊断报告"; clicked => { root.refresh-diagnostics(true); } }
-                                                    QuietAction { label: "打开存储目录"; clicked => { root.open-data-dir(); } }
+                                                    QuietAction { label: "打开目录"; clicked => { root.open-data-dir(); } }
+                                                    if !root.backup-busy: QuietAction { label: "更改目录"; clicked => { root.backup-action("relocate"); } }
                                                 }
                                             }
                                         }
@@ -2374,11 +2708,11 @@ export component AppWindow inherits Window {
                                                             }
                                                             HorizontalLayout {
                                                                 spacing: 4px;
-                                                                QuietAction {
+                                                                if !root.backup-busy: QuietAction {
                                                                     label: "选模型目录";
                                                                     clicked => { root.pick-ocr-model-dir(); }
                                                                 }
-                                                                if root.set-ocr-model-dir != "": QuietAction {
+                                                                if !root.backup-busy && root.set-ocr-model-dir != "": QuietAction {
                                                                     label: "恢复默认";
                                                                     clicked => { root.reset-ocr-model-dir(); }
                                                                 }
@@ -2395,7 +2729,7 @@ export component AppWindow inherits Window {
                                                                     font-size: TypeScale.sm;
                                                                     overflow: elide;
                                                                 }
-                                                                HorizontalLayout {
+                                                                if !root.backup-busy: HorizontalLayout {
                                                                     spacing: 4px;
                                                                     QuietAction {
                                                                         label: "选 RapidOCR-json.exe";
@@ -2533,20 +2867,108 @@ export component AppWindow inherits Window {
                                         spacing: 14px;
 
                                         SettingGroup {
+                                            VerticalLayout {
+                                                padding: 12px;
+                                                spacing: 8px;
+                                                HorizontalLayout {
+                                                    alignment: space-between;
+                                                    spacing: 8px;
+                                                    Text {
+                                                        text: "本地存储目录";
+                                                        color: Palette.text-primary;
+                                                        font-size: TypeScale.body;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Rectangle {
+                                                        height: 20px;
+                                                        width: dir-badge.preferred-width + 14px;
+                                                        border-radius: 5px;
+                                                        background: root.data-dir-mode-label == "临时保护目录"
+                                                            ? Palette.warning-text.with-alpha(0.14)
+                                                            : (root.data-dir-is-custom ? Palette.bg-selected : Palette.bg-track);
+                                                        border-width: 1px;
+                                                        border-color: root.data-dir-mode-label == "临时保护目录"
+                                                            ? Palette.warning-text.with-alpha(0.35)
+                                                            : (root.data-dir-is-custom ? Palette.accent.with-alpha(0.35) : Palette.divider);
+                                                        dir-badge := Text {
+                                                            x: 7px;
+                                                            width: parent.width - 14px;
+                                                            height: parent.height;
+                                                            text: root.data-dir-mode-label;
+                                                            color: root.data-dir-mode-label == "临时保护目录"
+                                                                ? Palette.warning-text
+                                                                : (root.data-dir-is-custom ? Palette.accent-text : Palette.text-secondary);
+                                                            font-size: 11px;
+                                                            font-weight: 600;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    background: Palette.bg-track;
+                                                    border-radius: 6px;
+                                                    border-width: 1px;
+                                                    border-color: Palette.divider;
+                                                    VerticalLayout {
+                                                        padding-left: 9px;
+                                                        padding-right: 9px;
+                                                        padding-top: 7px;
+                                                        padding-bottom: 7px;
+                                                        Text {
+                                                            text: root.data-dir-path;
+                                                            color: Palette.text-secondary;
+                                                            font-family: "Consolas";
+                                                            font-size: TypeScale.sm;
+                                                            wrap: word-wrap;
+                                                        }
+                                                    }
+                                                }
+                                                Text {
+                                                    text: "支持空目录直接迁移、普通目录自动建 LitePasteData 子目录或已有数据目录无损合并，切换后自动清理旧目录受管数据";
+                                                    color: Palette.text-muted;
+                                                    font-size: 11px;
+                                                    wrap: word-wrap;
+                                                }
+                                                if !root.backup-busy: HorizontalLayout {
+                                                    alignment: start;
+                                                    spacing: 6px;
+                                                    PrimaryAction {
+                                                        label: "更改存储目录";
+                                                        clicked => { root.backup-action("relocate"); }
+                                                    }
+                                                    QuietAction {
+                                                        label: "打开目录";
+                                                        clicked => { root.open-data-dir(); }
+                                                    }
+                                                    if root.data-dir-is-custom: QuietAction {
+                                                        label: "恢复默认";
+                                                        clicked => { root.backup-action("reset_dir"); }
+                                                    }
+                                                }
+                                                if root.backup-busy: Text {
+                                                    text: "正在安全迁移或处理数据，请稍候…";
+                                                    color: Palette.accent-text;
+                                                    font-size: TypeScale.sm;
+                                                }
+                                            }
+                                        }
+
+                                        SettingGroup {
                                             VerticalLayout { padding: 12px; spacing: 8px;
-                                                Text { text: "备份、恢复与存储目录"; color: Palette.text-primary; font-size: TypeScale.body; }
-                                                Text { text: "密码留空导出 ZIP；密码不保存"; color: Palette.text-muted; font-size: TypeScale.sm; }
+                                                Text { text: "加密备份与恢复"; color: Palette.text-primary; font-size: TypeScale.body; font-weight: 600; }
+                                                Text { text: "密码留空导出标准 ZIP；填入密码启用加密保护（密码不保存）"; color: Palette.text-muted; font-size: TypeScale.sm; wrap: word-wrap; }
                                                 Rectangle { height: 30px; background: Palette.bg-track; border-radius: 6px;
                                                     TextInput { x:8px; width:parent.width - 16px; height:parent.height; single-line:true; input-type:password; color:Palette.text-primary; vertical-alignment:center; text <=> root.backup-password; }
                                                 }
-                                                if !root.backup-busy: HorizontalLayout { spacing: 4px;
+                                                if !root.backup-busy: HorizontalLayout { spacing: 6px; alignment: start;
                                                     QuietAction { label: "导出备份"; clicked => { root.backup-action("export"); } }
                                                     QuietAction { label: "合并导入"; clicked => { root.backup-action("merge"); } }
-                                                    QuietAction { label: "更改目录"; clicked => { root.backup-action("relocate"); } }
+                                                    QuietAction { danger: true; label: root.backup-overwrite-confirm ? "再次点击确认覆盖" : "覆盖恢复…";
+                                                        clicked => { if (root.backup-overwrite-confirm) { root.backup-overwrite-confirm = false; root.backup-action("overwrite"); } else { root.backup-overwrite-confirm = true; } } }
                                                 }
-                                                if !root.backup-busy: QuietAction { danger: true; label: root.backup-overwrite-confirm ? "再次点击：确认覆盖当前数据" : "覆盖恢复…";
-                                                    clicked => { if (root.backup-overwrite-confirm) { root.backup-overwrite-confirm = false; root.backup-action("overwrite"); } else { root.backup-overwrite-confirm = true; } } }
-                                                if root.backup-busy: Text { text: "正在处理备份数据…"; color: Palette.text-muted; font-size: TypeScale.sm; }
+                                                if root.backup-busy: Text { text: "正在处理数据…"; color: Palette.text-muted; font-size: TypeScale.sm; }
                                             }
                                         }
                                         SettingGroup {
@@ -2557,14 +2979,14 @@ export component AppWindow inherits Window {
                                                     HorizontalLayout { padding: 3px; spacing: 3px;
                                                         for policy in [{key:"mask",label:"自动遮罩"},{key:"skip",label:"跳过不录"},{key:"off",label:"关闭"}]: SegmentOption {
                                                             label: policy.label; active: root.set-secret-policy == policy.key;
-                                                            clicked => { root.set-secret-policy = policy.key; root.change-privacy(policy.key,root.set-excluded-apps,root.set-auto-favorite-note); }
+                                                            clicked => { if (!root.backup-busy) { root.set-secret-policy = policy.key; root.change-privacy(policy.key,root.set-excluded-apps,root.set-auto-favorite-note); } }
                                                         }
                                                     }
                                                 }
                                                 Text { text: "排除进程（逗号或分号分隔）"; color: Palette.text-muted; font-size: TypeScale.sm; }
                                                 Rectangle { height: 32px; background: Palette.bg-track; border-radius: 6px; border-width: 1px; border-color: Palette.divider;
-                                                    TextInput { x: 8px; width: parent.width - 16px; height: parent.height; single-line: true; vertical-alignment: center; color: Palette.text-primary; text <=> root.set-excluded-apps;
-                                                        edited => { root.change-privacy(root.set-secret-policy,self.text,root.set-auto-favorite-note); }
+                                                    TextInput { x: 8px; width: parent.width - 16px; height: parent.height; single-line: true; vertical-alignment: center; color: Palette.text-primary; enabled: !root.backup-busy; text <=> root.set-excluded-apps;
+                                                        edited => { if (!root.backup-busy) { root.change-privacy(root.set-secret-policy,self.text,root.set-auto-favorite-note); } }
                                                     }
                                                 }
                                             }
@@ -2575,7 +2997,7 @@ export component AppWindow inherits Window {
                                                 desc: "关闭时直接进入 5 分钟可撤销缓冲；收藏与备注始终确认";
                                                 checked: root.set-confirm-delete;
                                                 is-last: true;
-                                                toggled => { root.toggle-confirm-delete(); }
+                                                toggled => { if (!root.backup-busy) { root.toggle-confirm-delete(); } }
                                             }
                                         }
 
@@ -2603,25 +3025,25 @@ export component AppWindow inherits Window {
                                                                 label: "不限";
                                                                 active: root.set-max-history == 0;
                                                                 horizontal-stretch: 1;
-                                                                clicked => { root.change-max-history(0); }
+                                                                clicked => { if (!root.backup-busy) { root.change-max-history(0); } }
                                                             }
                                                             SegmentOption {
                                                                 label: "500 条";
                                                                 active: root.set-max-history == 500;
                                                                 horizontal-stretch: 1;
-                                                                clicked => { root.change-max-history(500); }
+                                                                clicked => { if (!root.backup-busy) { root.change-max-history(500); } }
                                                             }
                                                             SegmentOption {
                                                                 label: "2000 条";
                                                                 active: root.set-max-history == 2000;
                                                                 horizontal-stretch: 1;
-                                                                clicked => { root.change-max-history(2000); }
+                                                                clicked => { if (!root.backup-busy) { root.change-max-history(2000); } }
                                                             }
                                                             SegmentOption {
                                                                 label: "5000 条";
                                                                 active: root.set-max-history == 5000;
                                                                 horizontal-stretch: 1;
-                                                                clicked => { root.change-max-history(5000); }
+                                                                clicked => { if (!root.backup-busy) { root.change-max-history(5000); } }
                                                             }
                                                         }
                                                     }
@@ -2646,25 +3068,25 @@ export component AppWindow inherits Window {
                                                                 label: "永久";
                                                                 active: root.set-retention-days == 0;
                                                                 horizontal-stretch: 1;
-                                                                clicked => { root.change-retention-days(0); }
+                                                                clicked => { if (!root.backup-busy) { root.change-retention-days(0); } }
                                                             }
                                                             SegmentOption {
                                                                 label: "7 天";
                                                                 active: root.set-retention-days == 7;
                                                                 horizontal-stretch: 1;
-                                                                clicked => { root.change-retention-days(7); }
+                                                                clicked => { if (!root.backup-busy) { root.change-retention-days(7); } }
                                                             }
                                                             SegmentOption {
                                                                 label: "30 天";
                                                                 active: root.set-retention-days == 30;
                                                                 horizontal-stretch: 1;
-                                                                clicked => { root.change-retention-days(30); }
+                                                                clicked => { if (!root.backup-busy) { root.change-retention-days(30); } }
                                                             }
                                                             SegmentOption {
                                                                 label: "90 天";
                                                                 active: root.set-retention-days == 90;
                                                                 horizontal-stretch: 1;
-                                                                clicked => { root.change-retention-days(90); }
+                                                                clicked => { if (!root.backup-busy) { root.change-retention-days(90); } }
                                                             }
                                                         }
                                                     }
@@ -2677,36 +3099,22 @@ export component AppWindow inherits Window {
                                                 padding: 14px;
                                                 spacing: 10px;
                                                 Text {
-                                                    text: "历史迁移与本地存储";
+                                                    text: "外部迁移与快速清理";
                                                     color: Palette.text-primary;
                                                     font-size: TypeScale.body;
                                                     font-weight: 600;
                                                 }
-                                                Text {
-                                                    text: root.data-dir-path;
-                                                    color: Palette.text-muted;
-                                                    font-family: "Consolas";
-                                                    font-size: TypeScale.sm;
-                                                    overflow: elide;
-                                                }
-                                                HorizontalLayout {
-                                                    alignment: start;
-                                                    PrimaryAction {
-                                                        label: "导入 EcoPaste 历史";
-                                                        clicked => { root.import-ecopaste(); }
-                                                    }
-                                                }
                                                 HorizontalLayout {
                                                     spacing: 8px;
-                                                    QuietAction {
-                                                        label: "打开存储目录";
-                                                        clicked => { root.open-data-dir(); }
+                                                    PrimaryAction {
+                                                        label: "导入 EcoPaste 历史";
+                                                        clicked => { if (!root.backup-busy) { root.import-ecopaste(); } }
                                                     }
                                                     Rectangle { horizontal-stretch: 1; }
                                                     QuietAction {
                                                         label: "清空未收藏";
                                                         danger: true;
-                                                        clicked => { root.clear-unpinned(); }
+                                                        clicked => { if (!root.backup-busy) { root.clear-unpinned(); } }
                                                     }
                                                 }
                                             }
@@ -2822,87 +3230,208 @@ export component AppWindow inherits Window {
                                             if root.update-message != "": Text { text:root.update-message; color:Palette.text-muted; font-size:TypeScale.sm; wrap:word-wrap; }
                                         }
                                     }
-                                    if root.settings-tab == "shortcut": SettingGroup {
-                                        VerticalLayout { padding:12px; spacing:8px;
-                                            Text {text:"全局热键设置"; color:Palette.text-primary; font-size:TypeScale.body;}
-                                            HorizontalLayout { Text {text:"呼出/收起面板"; color:Palette.text-secondary; font-size:TypeScale.sm; vertical-alignment:center;}
-                                                QuietAction {label:root.recording-hotkey == "wake" ? "请按快捷键… Esc 取消" : root.set-wake-hotkey; clicked => {root.begin-hotkey-recording("wake");} } }
-                                            HorizontalLayout { Text {text:"打开偏好设置"; color:Palette.text-secondary; font-size:TypeScale.sm; vertical-alignment:center;}
-                                                QuietAction {label:root.recording-hotkey == "settings" ? "请按快捷键… Esc 取消" : root.set-settings-hotkey == "" ? "已禁用" : root.set-settings-hotkey; clicked => {root.begin-hotkey-recording("settings");} } }
-                                            HorizontalLayout {QuietAction {label:"恢复默认"; clicked => {root.reset-hotkeys();} } QuietAction {label:"禁用设置热键"; clicked => {root.disable-settings-hotkey();} } }
-                                        }
-                                    }
                                     // === Tab 4: 快捷键 ===
-                                    if root.settings-tab == "shortcut": SettingGroup {
-                                        for sc[sidx] in [
-                                            { k: root.set-wake-hotkey, d: "呼出或收起面板" },
-                                            { k: "Enter / Ctrl+Enter", d: "粘贴 / 纯文本或路径粘贴" },
-                                            { k: "Ctrl + 1~9 / 0", d: "粘贴第 1~9 / 第 10 条" },
-                                            { k: "Space / Alt+P", d: "打开详情；详情空格返回" },
-                                            { k: "Ctrl + Space", d: "打开详情（兼容快捷键）" },
-                                            { k: "Ctrl + C", d: "仅复制当前记录" },
-                                            { k: "Shift + F10 / 菜单键", d: "打开记录菜单" },
-                                            { k: "Ctrl + O", d: "打开链接、邮件、定位或另存图片" },
-                                            { k: "Ctrl + D / T", d: "收藏 / 列表置顶" },
-                                            { k: "Ctrl + M", d: "编辑备注" },
-                                            { k: "Delete / Ctrl+Backspace", d: "删除当前记录" },
-                                            { k: "Ctrl + Z", d: "撤销最近一批删除" },
-                                            { k: "Ctrl + Q", d: "全部 / 收藏范围" },
-                                            { k: "← / →", d: "切换文本、图片、文件类型" },
-                                            { k: "Tab / Shift+Tab", d: "向后 / 向前切换分组" },
-                                            { k: "Ctrl + N", d: "新建自定义分组" },
-                                            { k: "Ctrl + F", d: "搜索并全选" },
-                                            { k: "Ctrl + P", d: "钉住面板窗口" },
-                                            { k: "Ctrl + K", d: "打开快捷键速查" },
-                                            { k: "Ctrl + , / Alt+X", d: "打开或关闭设置" },
-                                            { k: "Esc", d: "关闭弹条、详情、设置或面板" }
-                                        ]: Rectangle {
-                                            height: 44px;
+                                    if root.settings-tab == "shortcut": VerticalLayout {
+                                        spacing: 12px;
 
-                                            if sidx < 20: Rectangle {
-                                                x: 14px;
-                                                y: parent.height - 1px;
-                                                width: parent.width - 14px;
-                                                height: 1px;
-                                                background: Palette.divider;
-                                            }
+                                        SettingGroup {
+                                            VerticalLayout {
+                                                padding: 12px;
+                                                spacing: 6px;
 
-                                            HorizontalLayout {
-                                                padding-left: 14px;
-                                                padding-right: 14px;
-                                                spacing: 12px;
+                                                HorizontalLayout {
+                                                    alignment: space-between;
+                                                    spacing: 8px;
+                                                    Text {
+                                                        text: "全局系统热键";
+                                                        color: Palette.text-primary;
+                                                        font-size: TypeScale.body;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    if !root.backup-busy: QuietAction {
+                                                        label: "全部恢复默认";
+                                                        clicked => { root.reset-hotkeys(); }
+                                                    }
+                                                }
+                                                Text {
+                                                    text: "在任意窗口中生效；点击键帽后直接按下组合键，按 Esc 取消，按 Backspace / Delete 可清空可选热键。";
+                                                    color: Palette.text-muted;
+                                                    font-size: TypeScale.sm;
+                                                    wrap: word-wrap;
+                                                }
 
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    Rectangle {
-                                                        height: 24px;
-                                                        border-radius: 5px;
-                                                        background: Palette.bg-track;
-                                                        border-width: 1px;
-                                                        border-color: Palette.card-border;
-                                                        HorizontalLayout {
-                                                            padding-left: 7px;
-                                                            padding-right: 7px;
-                                                            Text {
-                                                                text: sc.k;
-                                                                color: Palette.text-primary;
-                                                                font-family: "Consolas";
-                                                                font-size: TypeScale.sm;
-                                                                font-weight: 600;
-                                                                vertical-alignment: center;
+                                                for row[gidx] in root.global-shortcut-rows: Rectangle {
+                                                    height: 40px;
+                                                    if gidx > 0: Rectangle {
+                                                        x: 0px; y: 0px; width: parent.width; height: 1px;
+                                                        background: Palette.divider;
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        Text {
+                                                            text: row.label;
+                                                            color: Palette.text-primary;
+                                                            font-size: TypeScale.sm;
+                                                            vertical-alignment: center;
+                                                            horizontal-stretch: 1;
+                                                            overflow: elide;
+                                                        }
+                                                        QuietAction {
+                                                            y: 7px;
+                                                            active: root.recording-hotkey == row.id;
+                                                            label: root.recording-hotkey == row.id
+                                                                ? "请按键… Esc"
+                                                                : (row.shortcut == "" ? "未设置" : row.shortcut);
+                                                            clicked => {
+                                                                if (!root.backup-busy) {
+                                                                    root.begin-hotkey-recording(root.recording-hotkey == row.id ? "" : row.id);
+                                                                }
                                                             }
+                                                        }
+                                                        if !root.backup-busy && !row.required && row.shortcut != "" && root.recording-hotkey != row.id: QuietAction {
+                                                            y: 7px;
+                                                            label: "清空";
+                                                            clicked => { root.clear-shortcut(row.id); }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        SettingGroup {
+                                            VerticalLayout {
+                                                padding-top: 10px;
+                                                padding-bottom: 4px;
+                                                spacing: 0px;
+
+                                                HorizontalLayout {
+                                                    padding-left: 14px;
+                                                    padding-right: 14px;
+                                                    padding-bottom: 8px;
+                                                    VerticalLayout {
+                                                        spacing: 2px;
+                                                        Text {
+                                                            text: "面板操作快捷键";
+                                                            color: Palette.text-primary;
+                                                            font-size: TypeScale.body;
+                                                            font-weight: 600;
+                                                        }
+                                                        Text {
+                                                            text: "点击任意键帽即可自定义改键，自动同步至右键菜单与图标悬浮提示。";
+                                                            color: Palette.text-muted;
+                                                            font-size: TypeScale.sm;
+                                                            wrap: word-wrap;
                                                         }
                                                     }
                                                 }
 
-                                                Text {
-                                                    text: sc.d;
-                                                    color: Palette.text-secondary;
-                                                    font-size: TypeScale.sm;
-                                                    vertical-alignment: center;
-                                                    horizontal-stretch: 1;
-                                                    horizontal-alignment: right;
-                                                    overflow: elide;
+                                                for row[pidx] in root.panel-shortcut-rows: Rectangle {
+                                                    height: 40px;
+                                                    Rectangle {
+                                                        x: 14px; y: 0px; width: parent.width - 14px; height: 1px;
+                                                        background: Palette.divider;
+                                                    }
+                                                    HorizontalLayout {
+                                                        padding-left: 14px;
+                                                        padding-right: 12px;
+                                                        spacing: 6px;
+                                                        Text {
+                                                            text: row.label;
+                                                            color: Palette.text-primary;
+                                                            font-size: TypeScale.sm;
+                                                            vertical-alignment: center;
+                                                            horizontal-stretch: 1;
+                                                            overflow: elide;
+                                                        }
+                                                        QuietAction {
+                                                            y: 7px;
+                                                            active: root.recording-hotkey == row.id;
+                                                            label: root.recording-hotkey == row.id
+                                                                ? "请按键… Esc"
+                                                                : (row.shortcut == "" ? "未设置" : row.shortcut);
+                                                            clicked => {
+                                                                if (!root.backup-busy) {
+                                                                    root.begin-hotkey-recording(root.recording-hotkey == row.id ? "" : row.id);
+                                                                }
+                                                            }
+                                                        }
+                                                        if !root.backup-busy && row.shortcut != "" && root.recording-hotkey != row.id: QuietAction {
+                                                            y: 7px;
+                                                            label: "清空";
+                                                            clicked => { root.clear-shortcut(row.id); }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        SettingGroup {
+                                            VerticalLayout {
+                                                padding-top: 10px;
+                                                padding-bottom: 4px;
+                                                HorizontalLayout {
+                                                    padding-left: 14px;
+                                                    padding-right: 14px;
+                                                    padding-bottom: 6px;
+                                                    Text {
+                                                        text: "系统保留基础导航键（固定防锁死）";
+                                                        color: Palette.text-secondary;
+                                                        font-size: TypeScale.sm;
+                                                        font-weight: 600;
+                                                    }
+                                                }
+                                                for sc[sidx] in [
+                                                    { k: "Enter", d: "粘贴当前选中项" },
+                                                    { k: "Ctrl + 1~9 / 0", d: "快速粘贴第 1~10 条" },
+                                                    { k: "↑ / ↓", d: "上下移动选中项" },
+                                                    { k: "← / →", d: "切换文本 / 图片 / 文件分类" },
+                                                    { k: "Tab / Shift+Tab", d: "切换自定义分组" },
+                                                    { k: "Shift+F10 / Menu", d: "打开记录右键菜单" },
+                                                    { k: "Ctrl + ,", d: "打开或关闭偏好设置" },
+                                                    { k: "Esc", d: "关闭弹条、详情、设置或面板" }
+                                                ]: Rectangle {
+                                                    height: 36px;
+                                                    Rectangle {
+                                                        x: 14px; y: 0px; width: parent.width - 14px; height: 1px;
+                                                        background: Palette.divider;
+                                                    }
+                                                    HorizontalLayout {
+                                                        padding-left: 14px;
+                                                        padding-right: 14px;
+                                                        spacing: 10px;
+                                                        VerticalLayout {
+                                                            alignment: center;
+                                                            Rectangle {
+                                                                height: 22px;
+                                                                border-radius: 5px;
+                                                                background: Palette.bg-track;
+                                                                border-width: 1px;
+                                                                border-color: Palette.card-border;
+                                                                HorizontalLayout {
+                                                                    padding-left: 6px;
+                                                                    padding-right: 6px;
+                                                                    Text {
+                                                                        text: sc.k;
+                                                                        color: Palette.text-primary;
+                                                                        font-family: "Consolas";
+                                                                        font-size: TypeScale.sm;
+                                                                        font-weight: 600;
+                                                                        vertical-alignment: center;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: sc.d;
+                                                            color: Palette.text-muted;
+                                                            font-size: TypeScale.sm;
+                                                            vertical-alignment: center;
+                                                            horizontal-stretch: 1;
+                                                            horizontal-alignment: right;
+                                                            overflow: elide;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -2976,6 +3505,8 @@ export component AppWindow inherits Window {
                                         y: 7px;
                                         btn-size: 28px;
                                         a11y-label: "复制全文内容";
+                                        tooltip: "复制全文到剪贴板";
+                                        tooltip-shortcut: root.sc-labels.copy_only;
                                         clicked => { root.copy-only-item(root.preview-id); }
                                         if root.copied-item-id != root.preview-id: Path {
                                             x: (parent.width - self.width) / 2;
@@ -3052,7 +3583,9 @@ export component AppWindow inherits Window {
                                         horizontal-stretch: 1;
                                         clip: true;
                                         Text {
-                                            text: root.preview-note == "" ? "添加备注（列表自动隐藏敏感原文）… Ctrl+M" : "";
+                                            text: root.preview-note == ""
+                                                ? ("添加备注（列表自动隐藏敏感原文）…" + (root.sc-labels.edit_note != "" ? " " + root.sc-labels.edit_note : ""))
+                                                : "";
                                             color: Palette.text-muted;
                                             font-size: TypeScale.sm;
                                             vertical-alignment: center;
@@ -3184,6 +3717,7 @@ export component AppWindow inherits Window {
                                 ocr-sv := ScrollView {
                                     width: parent.width;
                                     height: parent.height;
+                                    changed content-y => { TooltipState.dismiss(); }
                                     VerticalLayout {
                                         width: ocr-sv.visible-width;
                                         padding: 16px;
@@ -3205,6 +3739,7 @@ export component AppWindow inherits Window {
                                     Rectangle { height: 1px; background: Palette.divider; }
                                     paths := ScrollView {
                                         vertical-stretch: 1;
+                                        changed content-y => { TooltipState.dismiss(); }
                                         VerticalLayout {
                                             width: paths.visible-width;
                                             padding-left: 14px;
@@ -3223,6 +3758,7 @@ export component AppWindow inherits Window {
                             }
                             if root.preview-revealed && root.preview-kind != "image" && !root.preview-has-image: pv := ScrollView {
                                 vertical-stretch: 1;
+                                changed content-y => { TooltipState.dismiss(); }
                                 VerticalLayout {
                                     width: pv.visible-width;
                                     padding: 16px;
@@ -3262,9 +3798,9 @@ export component AppWindow inherits Window {
                     padding: 6px;
                     MenuRow { label: "粘贴"; shortcut: "Enter";
                         clicked => { root.context-open = false; root.paste-item(root.context-item.id); } }
-                    MenuRow { label: "纯文本 / 路径粘贴"; shortcut: "Ctrl+Enter";
+                    MenuRow { label: "纯文本 / 路径粘贴"; shortcut: root.sc-labels.paste_plain;
                         clicked => { root.context-open = false; root.paste-plain-item(root.context-item.id); } }
-                    MenuRow { label: "仅复制"; shortcut: "Ctrl+C";
+                    MenuRow { label: "仅复制"; shortcut: root.sc-labels.copy_only;
                         clicked => { root.context-open = false; root.copy-only-item(root.context-item.id); } }
                     if root.context-item.has_ocr: MenuRow { label: "复制图中文字";
                         clicked => { root.context-open = false; root.copy-ocr-text(root.context-item.id, true); } }
@@ -3275,11 +3811,11 @@ export component AppWindow inherits Window {
                             root.revealed-secret-id = root.revealed-secret-id == root.context-item.id ? -1 : root.context-item.id;
                         }
                     }
-                    MenuRow { label: "预览详情与备注"; shortcut: "Space";
+                    MenuRow { label: "预览详情与备注"; shortcut: root.sc-labels.preview;
                         clicked => { root.context-open = false; root.open-preview(root.context-item.id); } }
-                    MenuRow { label: root.context-item.pinned ? "取消收藏" : "加入收藏"; shortcut: "Ctrl+D";
+                    MenuRow { label: root.context-item.pinned ? "取消收藏" : "加入收藏"; shortcut: root.sc-labels.toggle_pin;
                         clicked => { root.context-open = false; root.toggle-pin(root.context-item.id); } }
-                    MenuRow { label: root.context-item.top_pinned ? "取消置顶" : "列表置顶"; shortcut: "Ctrl+T";
+                    MenuRow { label: root.context-item.top_pinned ? "取消置顶" : "列表置顶"; shortcut: root.sc-labels.toggle_top_pin;
                         clicked => { root.context-open = false; root.toggle-top-pin(root.context-item.id); } }
                     if root.groups.length > 0: MenuRow { label: "归入分组…";
                         clicked => { root.context-open = false; root.open-assign-group(root.context-item.id); } }
@@ -3287,12 +3823,105 @@ export component AppWindow inherits Window {
                         label: root.context-item.ext_action == "save_image" ? "另存图片" :
                             root.context-item.ext_action == "send_email" ? "发送邮件" :
                             root.context-item.ext_action == "reveal_file" ? "定位文件" : "打开链接";
-                        shortcut: "Ctrl+O";
+                        shortcut: root.sc-labels.ext_action;
                         clicked => { root.context-open = false; root.trigger-ext-action(root.context-item.id); }
                     }
                     Rectangle { height: 9px; Rectangle { y: 4px; height: 1px; background: Palette.divider; } }
-                    MenuRow { label: "删除记录"; shortcut: "Delete"; danger: true;
+                    MenuRow { label: "删除记录"; shortcut: root.sc-labels.delete_item; danger: true;
                         clicked => { root.context-open = false; root.delete-item(root.context-item.id); } }
+                }
+            }
+        }
+
+        // 双相交替 100ms 极速悬浮提示计时器（冷启动快速跨按钮时严格归零重计）与 120ms 邻键平滑过渡窗口
+        Timer {
+            interval: 100ms;
+            running: TooltipState.pending && !root.context-open && mod(TooltipState.token, 2) == 0;
+            triggered => {
+                if (!root.context-open) {
+                    TooltipState.trigger-pending(0);
+                } else {
+                    TooltipState.dismiss();
+                }
+            }
+        }
+        Timer {
+            interval: 100ms;
+            running: TooltipState.pending && !root.context-open && mod(TooltipState.token, 2) == 1;
+            triggered => {
+                if (!root.context-open) {
+                    TooltipState.trigger-pending(1);
+                } else {
+                    TooltipState.dismiss();
+                }
+            }
+        }
+        Timer {
+            interval: 120ms;
+            running: TooltipState.warm;
+            triggered => {
+                TooltipState.warm = false;
+            }
+        }
+
+        // 顶层无穿透防裁切纯图标悬浮提示（不设 TouchArea 以确保零鼠标事件拦截，自动水平贴边约束与底部上翻）
+        tooltip-box := Rectangle {
+            visible: TooltipState.visible && TooltipState.text != "" && !root.context-open;
+            width: min(
+                root.width - 16px,
+                tip-row.preferred-width
+            );
+            height: 26px;
+            x: clamp(
+                TooltipState.anchor-x + (TooltipState.anchor-w - self.width) / 2,
+                8px,
+                max(8px, root.width - self.width - 8px)
+            );
+            y: (TooltipState.anchor-y + TooltipState.anchor-h + 5px + self.height > root.height - 8px)
+                ? max(8px, TooltipState.anchor-y - self.height - 5px)
+                : (TooltipState.anchor-y + TooltipState.anchor-h + 5px);
+            background: Palette.tooltip-bg;
+            border-color: Palette.tooltip-border;
+            border-width: 1px;
+            border-radius: 7px;
+            drop-shadow-color: Palette.tooltip-shadow;
+            drop-shadow-blur: 10px;
+            drop-shadow-offset-y: 3px;
+
+            tip-row := HorizontalLayout {
+                padding-left: 9px;
+                padding-right: TooltipState.shortcut != "" ? 6px : 9px;
+                spacing: 6px;
+                alignment: center;
+
+                Text {
+                    text: TooltipState.text;
+                    color: Palette.text-primary;
+                    font-size: TypeScale.sm;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if TooltipState.shortcut != "": Rectangle {
+                    y: 3px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: Palette.tooltip-key-bg;
+                    border-width: 1px;
+                    border-color: Palette.divider;
+                    HorizontalLayout {
+                        padding-left: 5px;
+                        padding-right: 5px;
+                        Text {
+                            text: TooltipState.shortcut;
+                            color: Palette.accent-text;
+                            font-family: "Consolas";
+                            font-size: TypeScale.sm;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
                 }
             }
         }

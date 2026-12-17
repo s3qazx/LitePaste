@@ -1,4 +1,4 @@
-# 发布流程（v1.0 商用规范）
+# 发布流程（v1.x 商用规范）
 
 1. **版本与合规文档核对**：
    - 同步更新 `Cargo.toml` / `Cargo.lock` 中的 `version` 以及 `CHANGELOG.md` 顶部对应版本章节。
@@ -12,8 +12,8 @@
 3. **打标签并触发云端可追溯发布**：
 
    ```powershell
-   git tag -a v1.0.0 -m "LitePaste v1.0.0"
-   git push origin v1.0.0
+   git tag -a v1.1.0 -m "LitePaste v1.1.0"
+   git push origin v1.1.0
    ```
 
 4. **发布后独立核验**：

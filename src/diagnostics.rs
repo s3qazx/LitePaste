@@ -145,11 +145,20 @@ fn inspect_database(db: &Path) -> rusqlite::Result<Connection> {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn collect_preopen_diagnostics(bootstrap_dir: &Path, config_dir: &Path, portable: bool) -> String {
-    let (root, status) = match configured_root(bootstrap_dir) {
-        Ok(None) => (Some(bootstrap_dir.to_owned()), "未配置自定义目录"),
-        Ok(Some(path)) if writable_root(&path) => (Some(path), "自定义目录正常可写"),
-        Ok(Some(path)) if path.is_absolute() => (Some(path), "自定义目录不可达或无写权限"),
-        _ => (None, "自定义目录不可达或无写权限"),
+    // 诊断只核对迁移状态和卷身份，不触发启动时的目录恢复。
+    let (root, status) = if crate::backup::relocation_blocks_startup(bootstrap_dir) {
+        (None, "目录迁移状态待恢复")
+    } else {
+        match configured_root(bootstrap_dir) {
+            Ok(None) => (Some(bootstrap_dir.to_owned()), "未配置自定义目录"),
+            Ok(Some(path)) if !path.is_absolute() => (None, "自定义目录不可达或无写权限"),
+            Ok(Some(path)) if !crate::backup::verify_configured_root_volume(bootstrap_dir, &path) => {
+                (None, "自定义目录卷身份不匹配或不可用")
+            }
+            Ok(Some(path)) if writable_root(&path) => (Some(path), "自定义目录正常可写"),
+            Ok(Some(path)) => (Some(path), "自定义目录不可达或无写权限"),
+            Err(_) => (None, "自定义目录不可达或无写权限"),
+        }
     };
     let db = root.as_ref().map(|r| r.join("litepaste.db"));
     let size = db.as_ref().and_then(|p| p.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len());
@@ -226,6 +235,75 @@ mod tests {
         let missing = collect_preopen_diagnostics(&root, &root, false);
         assert!(missing.contains("自定义目录不可达或无写权限"));
         assert!(!root.join("absent").exists());
+    }
+
+    #[test]
+    fn volume_mismatch_skips_wrong_disk_database_in_diagnostics() {
+        use crate::backup::{normalize_local_key, DATA_ROOT_VOLUME_FILE, VOLUME_SERIAL_OVERRIDE};
+
+        struct ResetProbe;
+        impl Drop for ResetProbe {
+            fn drop(&mut self) {
+                VOLUME_SERIAL_OVERRIDE.set(None);
+            }
+        }
+        let _reset = ResetProbe;
+        let store = crate::storage::tests::fixture();
+        let source = store.data_dir();
+        store.upsert_text("private", "Editor").unwrap();
+        drop(store);
+        let boot = source.parent().unwrap();
+        let custom = boot.join("usb");
+        // 在隔离的引导目录中构造迁移完成后的指针和卷凭证。
+        VOLUME_SERIAL_OVERRIDE.set(Some(|_| Some(0x1111_2222)));
+        fs::rename(&source, &custom).unwrap();
+        let receipt = json!({
+            "v": 1, "boot": normalize_local_key(boot), "root": normalize_local_key(&custom),
+            "volume_serial": 0x1111_2222_u32,
+        });
+        let sealed = crate::secrets::dpapi_seal_local_receipt(&serde_json::to_vec(&receipt).unwrap()).unwrap();
+        fs::write(boot.join(DATA_ROOT_VOLUME_FILE), sealed).unwrap();
+        fs::write(boot.join("data_root.txt"), custom.to_string_lossy().as_bytes()).unwrap();
+        assert!(crate::backup::verify_configured_root_volume(boot, &custom));
+        assert!(writable_root(&custom));
+        assert!(custom.join("litepaste.db").is_file());
+        let entries = || fs::read_dir(&custom).unwrap()
+            .map(|entry| entry.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+        let before = entries();
+        let diagnose = || serde_json::from_str::<Value>(&collect_preopen_diagnostics(boot, boot, false)).unwrap();
+
+        VOLUME_SERIAL_OVERRIDE.set(Some(|_| Some(0x9999_8888)));
+        let report = diagnose();
+        assert_eq!(report["data_root"], "自定义目录卷身份不匹配或不可用");
+        assert_eq!(report["database_exists"], false);
+        assert_eq!(report["quick_check"], "not_checked");
+        assert!(report["clips_fts_and_triggers"].is_null());
+        assert_eq!(entries(), before);
+
+        VOLUME_SERIAL_OVERRIDE.set(Some(|_| Some(0x1111_2222)));
+        let report = diagnose();
+        assert_eq!(report["data_root"], "自定义目录正常可写");
+        assert_eq!(report["database_exists"], true);
+        assert_eq!(report["quick_check"], "ok");
+        assert_eq!(report["clips_fts_and_triggers"], true);
+        assert_eq!(entries(), before);
+    }
+
+    #[test]
+    fn pending_relocation_skips_even_the_default_database_in_diagnostics() {
+        let boot = crate::storage::tests::fixture().data_dir();
+        let journal = json!({
+            "v": 1, "boot": crate::backup::normalize_local_key(&boot),
+            "target_root": boot.with_file_name("usb"), "mode": "create", "phase": "committing",
+        });
+        let sealed = crate::secrets::dpapi_seal_local_receipt(&serde_json::to_vec(&journal).unwrap()).unwrap();
+        fs::write(boot.join("data_root.pending.dpapi"), sealed).unwrap();
+        assert!(boot.join("litepaste.db").is_file());
+        let report: Value = serde_json::from_str(&collect_preopen_diagnostics(&boot, &boot, false)).unwrap();
+        assert_eq!(report["data_root"], "目录迁移状态待恢复");
+        assert_eq!(report["database_exists"], false);
+        assert_eq!(report["quick_check"], "not_checked");
+        assert!(report["clips_fts_and_triggers"].is_null());
     }
 
     #[test]
