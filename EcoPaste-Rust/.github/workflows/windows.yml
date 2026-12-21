@@ -1,0 +1,231 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+  BUILD_TARGET: x86_64-pc-windows-msvc
+  ICED_TEST_BACKEND: tiny-skia
+
+jobs:
+  verify:
+    name: Windows checks and package
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install stable Rust and check release version
+        id: rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default 1.100.1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "version=$(rustc --version)" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Path target/ci-logs -Force | Out-Null
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            if ($env:GITHUB_REF_NAME -ne "v$version") { throw '标签与 Cargo.toml 版本不一致' }
+          }
+      - name: Cache Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: windows-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-cargo-
+      - name: GNU cross-check
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --workspace --locked --target x86_64-pc-windows-gnu *> target/ci-logs/gnu-check.log
+          $code = $LASTEXITCODE
+          Get-Content target/ci-logs/gnu-check.log -Tail 40
+          if ($code -ne 0) { exit $code }
+      - name: Clippy (all targets, deny warnings)
+        run: |
+          cargo clippy --workspace --locked --target $env:BUILD_TARGET --all-targets -- -D warnings *> target/ci-logs/clippy.log
+          $code = $LASTEXITCODE
+          Get-Content target/ci-logs/clippy.log -Tail 40
+          if ($code -ne 0) { exit $code }
+      - name: Workspace tests and headless Iced snapshots
+        run: |
+          cargo test --workspace --locked --target $env:BUILD_TARGET *> target/ci-logs/tests.log
+          $code = $LASTEXITCODE
+          Get-Content target/ci-logs/tests.log -Tail 40
+          if ($code -ne 0) { exit $code }
+      - name: Native clipboard, shell and hook integration tests
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 5
+        run: |
+          cargo test --locked -p litepaste-core --target $env:BUILD_TARGET -- --ignored --test-threads=1 *> target/ci-logs/desktop.log
+          $code = $LASTEXITCODE
+          Get-Content target/ci-logs/desktop.log -Tail 40
+          if ($code -ne 0) { exit $code }
+      - name: Build release
+        run: |
+          cargo build --locked --release --target $env:BUILD_TARGET *> target/ci-logs/release.log
+          $code = $LASTEXITCODE
+          Get-Content target/ci-logs/release.log -Tail 40
+          if ($code -ne 0) { exit $code }
+      - name: Iced window lifecycle, clipboard and idle working set
+        timeout-minutes: 5
+        env:
+          LITEPASTE_RUNNER: ${{ runner.environment }}
+          ICED_BACKEND: tiny-skia
+        run: ./.github/scripts/windows-smoke.ps1 -Exe "target/$env:BUILD_TARGET/release/litepaste.exe"
+      - name: Pre-flight CLI diagnostics smoke test (--diagnose)
+        timeout-minutes: 1
+        run: |
+          $exe = (Resolve-Path "target/$env:BUILD_TARGET/release/litepaste.exe").Path
+          $diagOut = Join-Path (Resolve-Path "target/ci-logs").Path "diagnose-smoke.json"
+          $diagArgs = "--diagnose --diagnose-out `"$diagOut`""
+          $p = Start-Process -FilePath $exe -ArgumentList $diagArgs -Wait -PassThru -WindowStyle Hidden
+          if ($p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $diagOut)) { throw "--diagnose exited with $($p.ExitCode)" }
+          $diag = Get-Content -LiteralPath $diagOut -Raw | ConvertFrom-Json
+          if ([string]::IsNullOrWhiteSpace($diag.version)) { throw "Invalid --diagnose JSON payload" }
+      - name: Cache verified OCR runtime and PP-OCRv5 models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/ocr-assets
+          key: windows-ocr-assets-${{ hashFiles('.github/scripts/fetch-ocr-assets.ps1') }}
+      - name: Fetch and SHA-256 verify bundled OCR assets
+        run: ./.github/scripts/fetch-ocr-assets.ps1
+      - name: OCR worker end-to-end smoke test (PP-OCRv5 + clean exit)
+        timeout-minutes: 2
+        run: |
+          $exe = (Resolve-Path "target/$env:BUILD_TARGET/release/litepaste.exe").Path
+          $ocrRoot = (Resolve-Path "target/ocr-assets/ocr").Path
+          $mDir = Join-Path $ocrRoot "models/ppocr-v5-mobile"
+          # 固定内容的合成图，避免依赖旧版 UI 截图或读取桌面。
+          Add-Type -AssemblyName System.Drawing
+          $realShot = Join-Path $PWD "target/ci-logs/ocr-fixture.png"
+          $image = [Drawing.Bitmap]::new(640, 144)
+          $graphics = [Drawing.Graphics]::FromImage($image)
+          $font = [Drawing.Font]::new('Arial', 48, [Drawing.FontStyle]::Bold)
+          try {
+            $graphics.Clear([Drawing.Color]::White)
+            $graphics.DrawString('LITEPASTE 2026', $font, [Drawing.Brushes]::Black, 16, 24)
+            $image.Save($realShot, [Drawing.Imaging.ImageFormat]::Png)
+          } finally {
+            $font.Dispose()
+            $graphics.Dispose()
+            $image.Dispose()
+          }
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          $psi = [System.Diagnostics.ProcessStartInfo]::new($exe, "--ocr-worker")
+          $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
+          $psi.StandardInputEncoding = $utf8; $psi.StandardOutputEncoding = $utf8; $psi.CreateNoWindow = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          function Read-WorkerLine([System.Diagnostics.Process]$Worker, [int]$TimeoutMs) {
+            $task = $Worker.StandardOutput.ReadLineAsync()
+            if (-not $task.Wait($TimeoutMs)) { throw "OCR worker stdout timed out after ${TimeoutMs}ms" }
+            return $task.Result
+          }
+          try {
+            $initReq = @{ cmd = "init"; dll = (Join-Path $ocrRoot "onnxruntime.dll"); det = (Join-Path $mDir "ch_PP-OCRv5_det_mobile.onnx"); rec = (Join-Path $mDir "ch_PP-OCRv5_rec_mobile.onnx"); cls = (Join-Path $mDir "ch_ppocr_mobile_v2.0_cls_mobile.onnx"); dict = (Join-Path $mDir "ppocrv5_dict.txt") } | ConvertTo-Json -Compress
+            $proc.StandardInput.WriteLine($initReq)
+            $initResp = (Read-WorkerLine $proc 15000) | ConvertFrom-Json
+            if (-not $initResp.ok) { throw "OCR worker init failed: $($initResp.err)" }
+            $proc.StandardInput.WriteLine((@{ cmd = "ocr"; image_path = $realShot } | ConvertTo-Json -Compress))
+            $ocrResp = (Read-WorkerLine $proc 30000) | ConvertFrom-Json
+            if (-not $ocrResp.ok -or [string]::IsNullOrWhiteSpace($ocrResp.text)) { throw "OCR worker inference failed: $($ocrResp.err)" }
+            $proc.StandardInput.WriteLine('{"cmd":"quit"}')
+            [void](Read-WorkerLine $proc 5000)
+            if (-not $proc.WaitForExit(1500) -or $proc.ExitCode -ne 0) { throw "OCR worker did not exit cleanly within 1500ms" }
+          } finally {
+            try { $proc.StandardInput.Close() } catch {}
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            $proc.Dispose()
+          }
+      - name: Ensure Inno Setup 6 is available
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Package with build provenance and checksums
+        env:
+          LITEPASTE_SIGNTOOL_CMD: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.LITEPASTE_SIGNTOOL_CMD || '' }}
+          LITEPASTE_SIGNTOOL_NAME: ${{ vars.LITEPASTE_SIGNTOOL_NAME || 'LitePasteSign' }}
+        run: |
+          ./.github/scripts/package.ps1
+          $buildInfo = Get-Content -LiteralPath 'target/dist/BUILD-INFO.json' -Raw | ConvertFrom-Json
+          if ($buildInfo.rustflags -ne '-C target-feature=+crt-static') {
+            throw "BUILD-INFO.json rustflags 异常：$($buildInfo.rustflags)"
+          }
+      - name: Silent installer upgrade and uninstall
+        timeout-minutes: 5
+        env:
+          LITEPASTE_RUNNER: ${{ runner.environment }}
+        run: ./.github/scripts/installer-smoke.ps1
+      - name: Upload verification logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-verification-${{ github.sha }}
+          path: |
+            target/ci-logs/
+            target/screenshots/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload portable build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-portable-${{ github.sha }}
+          path: target/dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-portable-${{ github.sha }}
+          path: dist
+      - name: Publish verified cloud artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          awk -v ver="${GITHUB_REF_NAME#v}" '
+            $0 ~ "^## " ver "([[:space:]]|$)" { found=1; print; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            cp CHANGELOG.md release-notes.md
+          fi
+          printf -- '\n---\n\n- **开源与商用合规**：MIT License（随包附带 `docs/LICENSE.txt`、`docs/PRIVACY.md` 与 `docs/THIRD-PARTY-NOTICES.txt`，桌面界面使用 [Iced](https://github.com/iced-rs/iced) 构建）。\n' >> release-notes.md
+          printf -- '- **云端验证与构建记录**：[GitHub Actions](%s/%s/actions/runs/%s)（`BUILD-INFO.json` 可追溯源码提交，`SHA256SUMS.txt` 用于校验下载完整性）。\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> release-notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "LitePaste $GITHUB_REF_NAME" --notes-file release-notes.md
+          gh release upload "$GITHUB_REF_NAME" dist/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false

@@ -1,0 +1,1033 @@
+use history::History;
+use iced::{
+    widget::{image, operation},
+    window, Point, Size, Task, Theme,
+};
+use litepaste_core::{
+    clipboard,
+    ocr::OcrHandle,
+    shortcuts,
+    storage::{AppSettings, Storage},
+    win_hooks as hooks,
+};
+use preferences::{Prefs, PrefsMsg};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+use widgets::virtual_list::Layout;
+use windows::preview::{Preview, PreviewMsg};
+use windows_ui::{Role, WindowRegistry};
+use zeroize::Zeroize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    List,
+    Settings,
+    About,
+    Shortcuts,
+    Groups,
+    Filter,
+    NewGroup,
+    Rename(i64),
+    RemoveGroup(i64),
+    Move(i64),
+    Menu(i64),
+    Note(i64),
+    Delete(i64),
+    Import,
+    Clear,
+}
+
+#[derive(Clone)]
+enum Msg {
+    Wake(isize, (i32, i32), bool),
+    Ready(window::Id, isize),
+    Blur,
+    Redraw,
+    ProbeFrame(std::time::Instant),
+    Exit,
+    Ui(window::Id, iced::Event),
+    Idle,
+    Locked,
+    Drag,
+    ResizeEdge(window::Direction),
+    Focus,
+    Pin,
+    Pause,
+    Paused(bool),
+    Refresh(Result<(), String>),
+    OcrReport(String),
+    Navigate(u32, bool, bool, bool),
+    Scroll(f32, f32),
+    FilterScroll(f32),
+    Search(String),
+    Group(i64),
+    Category(usize),
+    Source(String),
+    Press(i64),
+    Release(i64),
+    Double(i64),
+    Detail(i64),
+    Menu(i64),
+    Favorite(i64),
+    Top(i64),
+    External(i64),
+    EditNote(i64),
+    Open(Page),
+    Back,
+    Edit(String),
+    Save,
+    Confirm,
+    Undo,
+    Ocr(i64),
+    Assign(i64, i64),
+    Write(i64, bool, bool),
+    Pasted(u64, Result<bool, String>),
+    Done(u64, Page, Result<String, String>),
+    Imported(Result<String, String>),
+    Prefs(PrefsMsg),
+    Preview(PreviewMsg),
+    ClosePrefs,
+    ClosePreview,
+    Loaded(u64, Result<Arc<Results>, String>),
+    Asset(assets::Decoded),
+    Saved(Result<Box<AppSettings>, String>),
+    Reloaded(Box<AppSettings>),
+    GroupCreated(u64, Result<i64, String>),
+    Sources(u64, Result<Vec<(String, usize)>, String>),
+    Notice(Result<(), String>),
+}
+
+// Iced 的调试输出不可带入剪贴板正文、密钥或用户输入。
+impl std::fmt::Debug for Msg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::mem::discriminant(self).fmt(f)
+    }
+}
+
+struct Results {
+    history: History,
+    layout: Layout,
+    can_undo: bool,
+    generation: u64,
+}
+
+struct App {
+    storage: Storage,
+    list_generation: u64,
+    page_revision: u64,
+    paste_epoch: Arc<AtomicU64>,
+    writes: usize,
+    cfg: AppSettings,
+    history: History,
+    layout: Layout,
+    page: Page,
+    registry: WindowRegistry,
+    visible: bool,
+    search_focused: bool,
+    target: isize,
+    demo: bool,
+    protected: bool,
+    safe_mode: bool,
+    paused: bool,
+    pinned: bool,
+    pasting: bool,
+    saving: bool,
+    importing: bool,
+    loading: bool,
+    dirty: bool,
+    can_undo: bool,
+    system_dark: bool,
+    effective_backdrop: String,
+    status: String,
+    edit: String,
+    thumbs: HashMap<i64, image::Handle>,
+    icons: HashMap<i64, image::Handle>,
+    assets: assets::Cache,
+    sources: Vec<(String, usize)>,
+    cursor: Point,
+    menu_point: Point,
+    press: Option<(i64, Point)>,
+    offset: f32,
+    viewport: f32,
+    size: Size,
+    revision: Arc<AtomicU64>,
+    pending_key: Option<(u32, bool, bool, bool)>,
+    ocr: Option<OcrHandle>,
+    ocr_report: String,
+    prefs: Prefs,
+    preview: Preview,
+    probe: Option<scroll_probe::ScrollProbe>,
+}
+
+impl App {
+    fn new(storage: Storage, cfg: AppSettings, demo: bool, protected: bool) -> Self {
+        let size = Size::new(
+            cfg.win_width.clamp(360, 640) as f32,
+            cfg.win_height.max(440) as f32,
+        );
+        Self {
+            status: storage.startup_warning().unwrap_or_default(),
+            list_generation: storage.generation(),
+            page_revision: 0,
+            paste_epoch: Arc::default(),
+            writes: 0,
+            storage,
+            cfg,
+            demo,
+            protected,
+            size,
+            viewport: size.height - 108.0,
+            offset: 0.0,
+            registry: WindowRegistry::default(),
+            visible: false,
+            search_focused: false,
+            safe_mode: false,
+            history: History::default(),
+            layout: Layout::default(),
+            target: 0,
+            page: Page::List,
+            paused: protected,
+            pinned: false,
+            pasting: false,
+            importing: false,
+            saving: false,
+            loading: false,
+            dirty: true,
+            can_undo: false,
+            system_dark: hooks::is_system_dark_mode(),
+            effective_backdrop: "solid".into(),
+            edit: String::new(),
+            sources: vec![],
+            thumbs: HashMap::new(),
+            icons: HashMap::new(),
+            assets: assets::Cache::default(),
+            cursor: Point::ORIGIN,
+            menu_point: Point::ORIGIN,
+            press: None,
+            revision: Arc::default(),
+            pending_key: None,
+            ocr: None,
+            ocr_report: String::new(),
+            prefs: Prefs::default(),
+            preview: Preview::default(),
+            probe: None,
+        }
+    }
+
+    fn theme(&self) -> Theme {
+        match self.cfg.theme_mode.as_str() {
+            "dark" => Theme::Dark,
+            "system" if self.system_dark => Theme::Dark,
+            _ => Theme::Light,
+        }
+    }
+
+    fn selected(&self) -> Option<i64> {
+        self.history.current().map(|item| item.id)
+    }
+
+    // 筛选时立即使旧结果失效。异步结果必须同时匹配查询序号和数据库代次。
+    fn query(&mut self, reset: bool, more: bool) -> Task<Msg> {
+        self.dirty = true;
+        if !self.visible || hooks::is_maintenance_paused() {
+            return Task::none();
+        }
+        self.loading = true;
+        let revision = self.revision.clone();
+        let ticket = revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut history = History {
+            query: self.history.query.clone(),
+            category: self.history.category,
+            group: self.history.group,
+            favorites: self.history.favorites,
+            source: self.history.source.clone(),
+            ..History::default()
+        };
+        let page = history::PAGE_SIZE;
+        let mut limit = if reset {
+            page
+        } else {
+            self.history.items.len().max(page)
+        };
+        if more {
+            limit += page;
+        }
+        if reset {
+            self.history.items.clear();
+            self.history.selected = 0;
+            self.history.total = 0;
+            self.layout = Layout::default();
+            self.pending_key = None;
+            self.offset = 0.0;
+        }
+        let storage = self.storage.clone();
+        let sort = self.cfg.sort_mode.clone();
+        let compact = self.cfg.card_density == "compact";
+        Task::perform(
+            async move {
+                if revision.load(Ordering::Acquire) != ticket {
+                    return Err(String::new());
+                }
+                let generation = storage.generation();
+                history.load(&storage, &sort, true, limit)?;
+                if revision.load(Ordering::Acquire) != ticket {
+                    return Err(String::new());
+                }
+                let layout = Layout::new(&history.items, &history.query, compact);
+                for item in history.items.iter_mut().filter(|i| i.is_sensitive) {
+                    item.content.zeroize();
+                    item.note.zeroize();
+                    item.preview.zeroize();
+                    item.match_source.zeroize();
+                    item.ocr_text.zeroize();
+                }
+                Ok(Arc::new(Results {
+                    history,
+                    layout,
+                    can_undo: storage.can_undo_delete(),
+                    generation,
+                }))
+            },
+            move |r| Msg::Loaded(ticket, r),
+        )
+    }
+
+    fn results(
+        &mut self,
+        ticket: u64,
+        result: Result<Arc<Results>, String>,
+    ) -> Result<Task<Msg>, String> {
+        if !self.visible || ticket != self.revision.load(Ordering::Acquire) {
+            return Ok(Task::none());
+        }
+        self.loading = false;
+        let data = Arc::into_inner(result?).ok_or("加载结果重复使用")?;
+        if data.generation != self.storage.generation() {
+            return Ok(self.query(true, false));
+        }
+        let prev = self.selected();
+        let index = self.history.selected;
+        self.list_generation = data.generation;
+        self.assets.forget_sensitive(&data.history.items);
+        self.history = data.history;
+        self.layout = data.layout;
+        self.can_undo = data.can_undo;
+        self.dirty = false;
+        self.history.selected = prev
+            .and_then(|id| self.history.items.iter().position(|i| i.id == id))
+            .unwrap_or_else(|| index.min(self.history.items.len().saturating_sub(1)));
+        self.offset = self
+            .offset
+            .min((self.layout.prefix_y.last().copied().unwrap_or(0.0) - self.viewport).max(0.0));
+        self.load_assets();
+        if let Some((vk, c, s, a)) = self.pending_key.take() {
+            return self.key_action(vk, c, s, a, false);
+        }
+        if prev.is_none() {
+            return Ok(self.scroll_selected());
+        }
+        if self.preview.id.is_some() && prev != self.selected() {
+            return Ok(self.sync_preview());
+        }
+        Ok(Task::none())
+    }
+
+    fn scroll_selected(&mut self) -> Task<Msg> {
+        let y = &self.layout.prefix_y;
+        let i = self.history.selected;
+        let top = y.get(i).copied().unwrap_or_default();
+        let end = y.get(i + 1).copied().unwrap_or(top);
+        self.offset = self.offset.min(top).max(end - self.viewport).max(0.0);
+        self.load_assets();
+        operation::scroll_to(
+            "history",
+            operation::AbsoluteOffset {
+                x: 0.0,
+                y: self.offset,
+            },
+        )
+    }
+
+    fn filter(&mut self) -> Task<Msg> {
+        self.search().chain(operation::focus("search"))
+    }
+
+    fn search(&mut self) -> Task<Msg> {
+        self.page_revision += 1;
+        self.page = Page::List;
+        self.status.clear();
+        let close = self.close_role(Role::Preview);
+        Task::batch([close, self.query(true, false)])
+    }
+
+    fn open(&mut self, page: Page) -> Result<Task<Msg>, String> {
+        if matches!(page, Page::Settings | Page::Shortcuts | Page::About) {
+            return Ok(self.open_prefs(page));
+        }
+        self.page_revision += 1;
+        self.press = None;
+        self.status.clear();
+        self.edit.clear();
+        let mut tasks = vec![];
+        if !self.visible {
+            tasks.push(self.show(hooks::last_external_hwnd(), hooks::cursor_position()));
+        }
+        if page != Page::List {
+            self.focus_popup();
+        }
+        match page {
+            Page::Filter => {
+                let storage = self.storage.clone();
+                let ticket = self.page_revision;
+                tasks.push(Task::perform(
+                    async move { storage.list_source_apps() },
+                    move |r| Msg::Sources(ticket, r),
+                ));
+            }
+            Page::Menu(id) | Page::Note(id) | Page::Delete(id) => {
+                self.menu_point = self.cursor;
+                let Some(i) = self.history.items.iter().position(|i| i.id == id) else {
+                    return Err("记录已不存在".into());
+                };
+                self.history.selected = i;
+                let item = &self.history.items[i];
+                if page == Page::Note(id) {
+                    if item.is_sensitive {
+                        return Ok(self.open_preview(id));
+                    }
+                    self.edit.clone_from(&item.note);
+                }
+                if page == Page::Delete(id)
+                    && !self.cfg.confirm_delete
+                    && !item.pinned
+                    && !item.top_pinned
+                    && !item.is_sensitive
+                    && item.note.is_empty()
+                {
+                    self.page = page;
+                    return self.confirm();
+                }
+            }
+            Page::Rename(id) => {
+                self.edit = self
+                    .history
+                    .groups
+                    .iter()
+                    .find(|g| g.id == id)
+                    .ok_or("找不到分组")?
+                    .name
+                    .clone()
+            }
+            _ => {}
+        }
+        self.page = page;
+        if matches!(page, Page::NewGroup | Page::Rename(_) | Page::Note(_)) {
+            tasks.push(operation::focus("edit").chain(operation::move_cursor_to_end("edit")));
+        } else if self.search_focused && page == Page::List {
+            tasks.push(operation::focus("search"));
+        }
+        Ok(Task::batch(tasks))
+    }
+
+    fn save_config(&mut self, cfg: AppSettings) -> Result<Task<Msg>, String> {
+        if self.saving {
+            return Err("正在保存设置，请稍后再试".into());
+        }
+        self.saving = true;
+        let old = self.cfg.clone();
+        let storage = self.storage.clone();
+        let demo = self.demo;
+        Ok(Task::perform(
+            async move {
+                let changed = !demo
+                    && (cfg.wake_hotkey != old.wake_hotkey
+                        || cfg.settings_hotkey != old.settings_hotkey
+                        || cfg.pause_hotkey != old.pause_hotkey);
+                let bind = |s: &AppSettings| {
+                    hooks::apply_global_hotkeys(&s.wake_hotkey, &s.settings_hotkey, &s.pause_hotkey)
+                };
+                if changed {
+                    bind(&cfg)?;
+                }
+                if let Err(err) = storage.save_settings(&cfg) {
+                    if changed {
+                        let _ = bind(&old);
+                    }
+                    return Err(err);
+                }
+                Ok(Box::new(cfg))
+            },
+            Msg::Saved,
+        ))
+    }
+
+    // 切库、恢复和锁屏时，旧记录 ID、未提交表单及迟到回调同时失效。
+    fn invalidate_history(&mut self) -> Task<Msg> {
+        self.page_revision += 1;
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        self.paste_epoch.fetch_add(1, Ordering::AcqRel);
+        self.pasting = false;
+        self.pending_key = None;
+        self.press = None;
+        self.page = Page::List;
+        self.edit.zeroize();
+        self.history.query.zeroize();
+        self.history = History::default();
+        self.layout = Layout::default();
+        self.offset = 0.0;
+        self.can_undo = false;
+        self.loading = false;
+        self.dirty = true;
+        self.sources.clear();
+        self.icons.clear();
+        self.thumbs.clear();
+        self.assets.clear();
+        self.close_role(Role::Preview)
+    }
+
+    fn reload_settings(&mut self) -> Task<Msg> {
+        self.saving = true;
+        let storage = self.storage.clone();
+        let closed = self.invalidate_history();
+        Task::batch([
+            closed,
+            Task::perform(
+                async move { Box::new(storage.load_settings()) },
+                Msg::Reloaded,
+            ),
+        ])
+    }
+
+    fn configured(&mut self, cfg: AppSettings, reload: bool) -> Task<Msg> {
+        self.protected = self.safe_mode
+            || self.storage.is_policy_untrusted()
+            || self.storage.is_degraded_fallback();
+        let refresh = reload
+            || self.cfg.card_density != cfg.card_density
+            || self.cfg.sort_mode != cfg.sort_mode;
+        let style = self.cfg.theme_mode != cfg.theme_mode
+            || self.cfg.window_backdrop != cfg.window_backdrop
+            || self.cfg.show_taskbar_icon != cfg.show_taskbar_icon;
+        self.cfg = cfg;
+        if reload {
+            self.prefs.sync(&self.cfg);
+        }
+        if !self.demo {
+            shortcuts::sync_active_panel_hooks(&self.cfg.panel_shortcuts);
+            if let Some(ocr) = &self.ocr {
+                service::update_ocr(ocr, &self.cfg, &self.storage);
+            }
+            if reload {
+                let cfg = self.cfg.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = hooks::apply_global_hotkeys_best_effort(
+                        &cfg.wake_hotkey,
+                        &cfg.settings_hotkey,
+                        &cfg.pause_hotkey,
+                    ) {
+                        bridge::emit(Msg::Notice(Err(e)));
+                    }
+                });
+            }
+        }
+        if style {
+            self.apply_styles();
+        }
+        if refresh {
+            self.query(reload, false)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn update(&mut self, msg: Msg) -> Task<Msg> {
+        match self.handle(msg) {
+            Ok(task) => task,
+            Err(err) => {
+                self.status = err;
+                Task::none()
+            }
+        }
+    }
+
+    fn handle(&mut self, msg: Msg) -> Result<Task<Msg>, String> {
+        if self.probe.is_some()
+            && !matches!(
+                msg,
+                Msg::Ready(..) | Msg::Loaded(..) | Msg::ProbeFrame(_) | Msg::Exit
+            )
+        {
+            return Ok(
+                if matches!(
+                    msg,
+                    Msg::Ui(_, iced::Event::Window(window::Event::CloseRequested))
+                ) {
+                    iced::exit()
+                } else {
+                    Task::none()
+                },
+            );
+        }
+        match msg {
+            Msg::ProbeFrame(at) => return Ok(self.probe_frame(at)),
+            Msg::Wake(target, xy, toggle) => {
+                if self.pasting {
+                    self.paste_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.pasting = false;
+                }
+                if toggle && self.visible {
+                    return Ok(self.hide());
+                }
+                return Ok(self.show(target, xy));
+            }
+            Msg::Ready(id, raw) => return Ok(self.ready(id, raw)),
+            Msg::Ui(id, event) => return self.ui_event(id, event),
+            Msg::Idle => return Ok(self.reclaim()),
+            Msg::Locked => {
+                self.prefs_closed();
+                let clear = self.invalidate_history();
+                let prefs = self.close_role(Role::Preferences);
+                let hide = self.hide();
+                return Ok(Task::batch([clear, prefs, hide, self.reclaim()]));
+            }
+            Msg::Exit
+                if self.prefs.busy.is_some()
+                    || self.saving
+                    || self.importing
+                    || self.writes != 0 =>
+            {
+                return Err("请等待数据操作完成后再退出".into())
+            }
+            Msg::Exit => return Ok(iced::exit()),
+            Msg::Blur
+                if !self.pinned
+                    && !self.pasting
+                    && self.visible
+                    && self.cfg.blur_auto_hide
+                    && !litepaste_core::drag_out::DRAG_OUT_ACTIVE.load(Ordering::Acquire) =>
+            {
+                return Ok(self.hide())
+            }
+            Msg::Blur => {}
+            Msg::Redraw => {
+                self.system_dark = hooks::is_system_dark_mode();
+                self.apply_styles();
+            }
+            Msg::Drag => {
+                if let Some(id) = self.registry.popup {
+                    return Ok(window::drag(id));
+                }
+            }
+            Msg::ResizeEdge(dir) => {
+                if let Some(id) = self.registry.popup {
+                    return Ok(window::drag_resize(id, dir));
+                }
+            }
+            Msg::Pin => {
+                self.pinned = !self.pinned;
+                self.apply_styles();
+            }
+            Msg::Focus => {
+                self.focus_popup();
+                return Ok(operation::focus("search"));
+            }
+            Msg::Pause if !self.protected && !self.demo => hooks::toggle_user_capture_paused(),
+            Msg::Pause => self.status = "当前模式已禁用采集".into(),
+            Msg::Paused(paused) => {
+                if self.protected && !paused {
+                    hooks::set_capture_paused(true);
+                }
+                self.paused = self.protected || paused;
+            }
+            Msg::Refresh(r) => {
+                if let Err(error) = r {
+                    self.status = error;
+                } else if self.status == "正在识别图片" {
+                    self.status.clear();
+                }
+                return Ok(Task::batch([
+                    self.query(false, false),
+                    self.refresh_preview(),
+                ]));
+            }
+            Msg::OcrReport(s) => self.ocr_report = s,
+            Msg::Loaded(ticket, r) => return self.results(ticket, r),
+            Msg::Asset(result) => self.accept_asset(result),
+            Msg::Navigate(vk, c, s, a) => {
+                if hooks::popup_navigation_active() {
+                    return self.key_action(vk, c, s, a, false);
+                }
+            }
+            Msg::Scroll(y, h) => {
+                self.offset = y;
+                self.viewport = h;
+                self.load_assets();
+                if !self.loading
+                    && self.history.items.len() < self.history.total
+                    && y + h + 320.0 >= self.layout.prefix_y.last().copied().unwrap_or_default()
+                {
+                    return Ok(self.query(false, true));
+                }
+            }
+            Msg::FilterScroll(x) => {
+                return Ok(operation::scroll_by(
+                    "filters",
+                    operation::AbsoluteOffset { x, y: 0.0 },
+                ))
+            }
+            Msg::Search(q) => {
+                if self.page != Page::List || (q == " " && self.history.query.is_empty()) {
+                    return Ok(Task::none());
+                }
+                self.history.query = q;
+                return Ok(self.search());
+            }
+            Msg::Group(id) => {
+                self.history.group = id.max(0);
+                self.history.favorites = id < 0;
+                return Ok(self.filter());
+            }
+            Msg::Category(i) => {
+                self.history.category = i;
+                return Ok(self.filter());
+            }
+            Msg::Source(app) => {
+                self.history.source = app;
+                return Ok(self.filter());
+            }
+            Msg::Sources(ticket, r) => {
+                if ticket == self.page_revision && self.page == Page::Filter {
+                    self.sources = r?;
+                }
+            }
+            Msg::Press(id) => {
+                if let Some(i) = self.history.items.iter().position(|i| i.id == id) {
+                    self.history.selected = i;
+                    self.press = Some((id, self.cursor));
+                    let sync = self.sync_preview();
+                    return Ok(if self.search_focused && self.page == Page::List {
+                        Task::batch([sync, operation::focus("search")])
+                    } else {
+                        sync
+                    });
+                }
+            }
+            Msg::Release(id) => {
+                if self.press.take().is_some_and(|(pressed, _)| pressed == id)
+                    && (self.cfg.auto_paste == "single" || self.cfg.single_click_paste)
+                {
+                    return self.write(id, false, true);
+                }
+            }
+            Msg::Double(id) => {
+                if self.cfg.auto_paste != "single" && !self.cfg.single_click_paste {
+                    self.press = None;
+                    return self.write(id, false, true);
+                }
+            }
+            Msg::Detail(id) => return Ok(self.open_preview(id)),
+            Msg::Menu(id) => return self.open(Page::Menu(id)),
+            Msg::EditNote(id) => return self.open(Page::Note(id)),
+            Msg::Open(page) => return self.open(page),
+            Msg::Back => match self.page {
+                Page::List if !self.history.query.is_empty() => {
+                    return self.handle(Msg::Search(String::new()))
+                }
+                Page::List => return Ok(self.hide()),
+                Page::Rename(_) | Page::RemoveGroup(_) => return self.open(Page::Groups),
+                _ => return self.open(Page::List),
+            },
+            Msg::Edit(s) => {
+                self.page_revision += 1;
+                self.edit = s;
+            }
+            Msg::Save => {
+                let value = self.edit.trim().to_owned();
+                return match self.page {
+                    Page::Note(id) => Ok(self
+                        .mutate(move |db| db.update_note(id, &value).map(|_| "备注已保存".into()))),
+                    Page::Rename(id) => Ok(self.mutate(move |db| {
+                        db.rename_group(id, &value).map(|_| "分组已重命名".into())
+                    })),
+                    Page::NewGroup => {
+                        self.check_list()?;
+                        self.writes += 1;
+                        let ticket = self.page_revision;
+                        let storage = self.storage.clone();
+                        Ok(Task::perform(
+                            async move { storage.create_group(&value) },
+                            move |r| Msg::GroupCreated(ticket, r),
+                        ))
+                    }
+                    _ => Ok(Task::none()),
+                };
+            }
+            Msg::GroupCreated(ticket, r) => {
+                self.writes -= 1;
+                if ticket == self.page_revision && self.page == Page::NewGroup {
+                    return self.handle(Msg::Group(r?));
+                }
+                return Ok(self.query(false, false));
+            }
+            Msg::Favorite(id) => {
+                return Ok(self.mutate(move |db| db.toggle_pin(id).map(|_| String::new())))
+            }
+            Msg::Top(id) => {
+                return Ok(self.mutate(move |db| db.toggle_top_pin(id).map(|_| String::new())))
+            }
+            Msg::Assign(id, g) => {
+                return Ok(
+                    self.mutate(move |db| db.set_item_group(id, g).map(|_| "已移动分组".into()))
+                )
+            }
+            Msg::Confirm => return self.confirm(),
+            Msg::Undo => {
+                return Ok(
+                    self.mutate(|db| db.undo_last_delete().map(|n| format!("已恢复 {n} 条记录")))
+                )
+            }
+            Msg::Write(id, plain, paste) => return self.write(id, plain, paste),
+            Msg::Pasted(ticket, result) => {
+                if ticket != self.paste_epoch.load(Ordering::Acquire) {
+                    return Ok(Task::none());
+                }
+                self.pasting = false;
+                match result {
+                    Err(err) => {
+                        self.status = err;
+                        if !self.visible {
+                            return Ok(self.show(self.target, hooks::cursor_position()));
+                        }
+                    }
+                    Ok(sent) => {
+                        self.status = if sent {
+                            String::new()
+                        } else {
+                            "已复制到剪贴板".into()
+                        };
+                        self.page = Page::List;
+                        if self.pinned && sent {
+                            self.search_focused = false;
+                            self.apply_styles();
+                        }
+                        return Ok(self.query(false, false));
+                    }
+                }
+            }
+            Msg::External(id) => return self.external(id),
+            Msg::Ocr(id) => {
+                self.check_list()?;
+                let ocr = self.ocr.clone().ok_or("演示模式不执行识别")?;
+                let cfg = self.cfg.clone();
+                let storage = self.storage.clone();
+                self.status = "正在识别图片".into();
+                return Ok(Task::perform(
+                    async move { service::manual_ocr(&storage, &cfg, &ocr, id) },
+                    Msg::Notice,
+                ));
+            }
+            Msg::Notice(r) => r?,
+            Msg::Imported(r) => {
+                self.importing = false;
+                self.status = r?;
+                return Ok(self.query(false, false));
+            }
+            Msg::Done(ticket, page, r) => {
+                self.writes -= 1;
+                if ticket == self.page_revision && self.page == page {
+                    self.status = r?;
+                    self.edit.zeroize();
+                    self.page = Page::List;
+                } else {
+                    r?;
+                }
+                return Ok(Task::batch([
+                    self.query(false, false),
+                    self.refresh_preview(),
+                ]));
+            }
+            Msg::Prefs(p) => return self.handle_prefs(p),
+            Msg::Preview(p) => return self.handle_preview(p),
+            Msg::ClosePreview => return Ok(self.close_role(Role::Preview)),
+            Msg::ClosePrefs => return Ok(self.close_role(Role::Preferences)),
+            Msg::Saved(r) => {
+                self.saving = false;
+                match r {
+                    Ok(cfg) => return Ok(self.configured(*cfg, false)),
+                    Err(err) => {
+                        self.prefs.sync(&self.cfg);
+                        return Err(err);
+                    }
+                }
+            }
+            Msg::Reloaded(cfg) => {
+                self.saving = false;
+                return Ok(self.configured(*cfg, true));
+            }
+        }
+        Ok(Task::none())
+    }
+
+    fn check_list(&self) -> Result<(), String> {
+        if self.list_generation != self.storage.generation() || hooks::is_maintenance_paused() {
+            return Err("数据库正在切换，请稍后再试".into());
+        }
+        Ok(())
+    }
+
+    fn mutate(
+        &mut self,
+        f: impl FnOnce(&Storage) -> Result<String, String> + Send + 'static,
+    ) -> Task<Msg> {
+        if let Err(err) = self.check_list() {
+            self.status = err;
+            return Task::none();
+        }
+        let storage = self.storage.clone();
+        let generation = self.list_generation;
+        let page = self.page;
+        let ticket = self.page_revision;
+        self.writes += 1;
+        Task::perform(
+            async move {
+                if generation != storage.generation() || hooks::is_maintenance_paused() {
+                    return Err("数据库已切换，请重试".into());
+                }
+                f(&storage)
+            },
+            move |r| Msg::Done(ticket, page, r),
+        )
+    }
+
+    fn confirm(&mut self) -> Result<Task<Msg>, String> {
+        Ok(match self.page {
+            Page::Delete(id) => self.mutate(move |db| {
+                db.soft_delete(id)
+                    .map(|_| "已删除，可在 5 分钟内撤销".into())
+            }),
+            Page::Clear => self.mutate(|db| {
+                db.soft_clear_unpinned()
+                    .map(|n| format!("已移除 {n} 条记录"))
+            }),
+            Page::RemoveGroup(id) => {
+                self.mutate(move |db| db.delete_group(id).map(|_| "分组已删除，记录已保留".into()))
+            }
+            Page::Import if !self.demo && !self.importing => {
+                self.check_list()?;
+                self.importing = true;
+                self.status = "正在导入 EcoPaste 历史".into();
+                self.page = Page::List;
+                let db = self.storage.clone();
+                Task::perform(
+                    async move {
+                        db.import_from_ecopaste()
+                            .map(|r| format!("已导入 {} 条，跳过 {} 条", r.imported, r.skipped))
+                    },
+                    Msg::Imported,
+                )
+            }
+            _ => return Err("当前模式无法执行此操作".into()),
+        })
+    }
+
+    fn write(&mut self, id: i64, plain: bool, paste: bool) -> Result<Task<Msg>, String> {
+        if self.pasting {
+            return Ok(Task::none());
+        }
+        if self.demo {
+            return Err("演示模式不会更改剪贴板".into());
+        }
+        self.check_list()?;
+        let paste = paste && self.cfg.auto_paste != "off";
+        let target = if self.pinned {
+            hooks::last_external_hwnd()
+        } else {
+            self.target
+        };
+        let touch = self.cfg.auto_sort_on_paste;
+        let storage = self.storage.clone();
+        let generation = self.list_generation;
+        let epoch = self.paste_epoch.clone();
+        let ticket = epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.pasting = true;
+        let hide = if paste && !self.pinned {
+            self.hide()
+        } else {
+            Task::none()
+        };
+        let write = Task::perform(
+            async move {
+                if generation != storage.generation() || ticket != epoch.load(Ordering::Acquire) {
+                    return Err("数据库已切换".into());
+                }
+                let seq = service::write_clip(&storage, id, plain, touch)?;
+                if generation != storage.generation() || ticket != epoch.load(Ordering::Acquire) {
+                    return Err("粘贴已取消".into());
+                }
+                storage.record_item_use(id, touch)?;
+                if !paste {
+                    return Ok(false);
+                }
+                if target == 0 {
+                    return Err("未找到目标窗口，已复制，请手动粘贴".into());
+                }
+                let (tx, rx) = iced::futures::channel::oneshot::channel();
+                clipboard::restore_focus_and_paste(
+                    target,
+                    Some(seq),
+                    move || {
+                        ticket == epoch.load(Ordering::Acquire)
+                            && generation == storage.generation()
+                    },
+                    move |r| {
+                        let _ = tx.send(r);
+                    },
+                );
+                rx.await.map_err(|_| "粘贴已取消")??;
+                Ok(true)
+            },
+            move |r| Msg::Pasted(ticket, r),
+        );
+        Ok(Task::batch([hide, write]))
+    }
+
+    fn external(&self, id: i64) -> Result<Task<Msg>, String> {
+        self.check_list()?;
+        if self.demo {
+            return Err("演示模式不打开外部应用".into());
+        }
+        let storage = self.storage.clone();
+        let generation = self.list_generation;
+        let revealed = self.preview.id == Some(id) && self.preview.ready();
+        Ok(Task::perform(
+            async move {
+                let item = storage.get_by_id(id)?.ok_or("记录已不存在")?;
+                if storage.generation() != generation || hooks::is_maintenance_paused() {
+                    return Err("数据库已切换，请重试".into());
+                }
+                if item.is_sensitive && !revealed {
+                    return Err("请先在预览中显示敏感内容".into());
+                }
+                match (item.kind.as_str(), item.sub_kind.as_str()) {
+                    ("image", _) => {
+                        let path = storage
+                            .resolve_image_source_path(&item)
+                            .ok_or("原图不可用")?;
+                        clipboard::save_image_as(&path, id).map(|_| ())
+                    }
+                    ("files", _) | (_, "path") => clipboard::reveal_in_explorer(&item.content),
+                    (_, "url" | "email") => {
+                        clipboard::open_url_or_mailto(&item.content, item.sub_kind == "email")
+                    }
+                    _ => Err("当前记录没有可打开的内容".into()),
+                }
+            },
+            Msg::Notice,
+        ))
+    }
+}

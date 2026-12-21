@@ -1,0 +1,261 @@
+use super::*;
+use iced::{
+    futures::{executor::block_on, StreamExt},
+    Element,
+};
+use iced_test::{
+    runtime::{task, Action},
+    Simulator,
+};
+use std::path::PathBuf;
+
+pub fn sample(name: &str) -> App {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/test-data")
+        .join(format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+    let storage = Storage::open_at(base).unwrap();
+    history::seed_demo(&storage).unwrap();
+    let cfg = AppSettings {
+        theme_mode: "light".into(),
+        ..Default::default()
+    };
+    let mut app = App::new(storage, cfg, true, false);
+    app.visible = true;
+    app.history.refresh(&app.storage, "updated", true).unwrap();
+    app.layout = Layout::new(&app.history.items, "", false);
+    app.search_focused = true;
+    for item in app.history.items.iter().filter(|i| i.kind == "image") {
+        let path = app
+            .storage
+            .ensure_thumb_at_generation(item, app.storage.generation())
+            .unwrap();
+        let image = ::image::open(path).unwrap().into_rgba8();
+        app.thumbs.insert(
+            item.id,
+            iced::widget::image::Handle::from_rgba(image.width(), image.height(), image.into_raw()),
+        );
+    }
+    app.prefs.sync(&app.cfg);
+    app
+}
+
+pub fn drive(app: &mut App, task: Task<Msg>) {
+    let mut tasks = vec![task];
+    while let Some(task) = tasks.pop() {
+        if let Some(mut stream) = task::into_stream(task) {
+            while let Some(action) = block_on(stream.next()) {
+                if let Action::Output(msg) = action {
+                    tasks.push(app.update(msg));
+                }
+            }
+        }
+    }
+}
+
+fn simulator(view: Element<'_, Msg>, size: Size) -> Simulator<'_, Msg> {
+    Simulator::with_size(
+        iced::Settings {
+            default_font: launch::FONT,
+            ..Default::default()
+        },
+        size,
+        view,
+    )
+}
+
+pub fn capture(app: &App, name: &str, size: Size, view: Element<'_, Msg>) {
+    let mut ui = simulator(view, size);
+    let frame = ui.snapshot(&app.theme()).unwrap();
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/screenshots")
+        .join(std::process::id().to_string());
+    let path = base.join(format!("{name}.png"));
+    assert!(frame.matches_image(&path).unwrap());
+    assert!(
+        ui.snapshot(&app.theme())
+            .unwrap()
+            .matches_image(path)
+            .unwrap(),
+        "连续帧不一致 {name}"
+    );
+}
+
+#[test]
+fn popup_and_preferences_visuals() {
+    let mut app = sample("popup");
+    assert_eq!(app.size, Size::new(380., 600.));
+    capture(&app, "popup-light", app.size, app.popup());
+    let mut ui = simulator(app.popup(), app.size);
+    ui.click("图片").unwrap();
+    assert!(ui
+        .into_messages()
+        .any(|msg| matches!(msg, Msg::Category(2))));
+    app.page = Page::Menu(app.history.items[0].id);
+    app.menu_point = Point::new(334., 163.);
+    capture(&app, "popup-menu", app.size, app.popup());
+    app.page = Page::List;
+    app.cfg.theme_mode = "dark".into();
+    capture(&app, "popup-dark", app.size, app.popup());
+    app.cfg.card_density = "compact".into();
+    app.layout = Layout::new(&app.history.items, "", true);
+    capture(&app, "popup-compact", app.size, app.popup());
+    app.cfg.theme_mode = "light".into();
+    let size = Size::new(780., 560.);
+    for tab in preferences::Tab::ALL {
+        app.prefs.tab = tab;
+        capture(
+            &app,
+            &format!("prefs-{}", tab.label().0),
+            size,
+            app.preferences_view(),
+        );
+    }
+    app.cfg.theme_mode = "dark".into();
+    app.prefs.tab = preferences::Tab::Clipboard;
+    capture(&app, "prefs-dark", size, app.preferences_view());
+    let mut ui = simulator(app.preferences_view(), size);
+    ui.click("通用设置").unwrap();
+    assert!(ui
+        .into_messages()
+        .any(|msg| matches!(msg, Msg::Prefs(PrefsMsg::Select(preferences::Tab::General)))));
+}
+
+#[test]
+fn query_order_enter_and_hidden_state() {
+    let mut app = sample("filter");
+    let old = app.update(Msg::Search("海边".into()));
+    let fresh = app.update(Msg::Search("Figma".into()));
+    let _ = app.key_action(13, false, false, false, false).unwrap();
+    assert!(app.pending_key.is_some());
+    drive(&mut app, old);
+    assert!(app.history.items.is_empty());
+    drive(&mut app, fresh);
+    assert_eq!(app.history.total, 1);
+    assert_eq!(app.history.current().unwrap().source_app, "Figma");
+    assert!(app.status.contains("演示模式"));
+    app.visible = false;
+    let last = app.revision.load(Ordering::Acquire);
+    let _ = app.update(Msg::Refresh(Ok(())));
+    assert!(app.dirty);
+    assert_eq!(app.revision.load(Ordering::Acquire), last);
+}
+
+#[test]
+fn keyboard_guards_and_undo() {
+    let mut app = sample("commands");
+    let task = app.update(Msg::Search("Figma".into()));
+    drive(&mut app, task);
+    let id = app.selected().unwrap();
+    let task = app.key_action(0x2e, false, false, false, false).unwrap();
+    drive(&mut app, task);
+    assert_eq!(app.selected(), Some(id));
+    assert_eq!(app.page, Page::List);
+    let task = app.update(Msg::Search(String::new()));
+    drive(&mut app, task);
+    let protected = app.history.items.iter().find(|i| i.pinned).unwrap().id;
+    let _ = app.handle(Msg::Open(Page::Delete(protected))).unwrap();
+    assert_eq!(app.page, Page::Delete(protected));
+    let task = app.handle(Msg::Confirm).unwrap();
+    drive(&mut app, task);
+    assert!(app.storage.get_by_id(protected).unwrap().is_none());
+    assert!(app.can_undo);
+    let task = app.handle(Msg::Undo).unwrap();
+    drive(&mut app, task);
+    assert!(app.storage.get_by_id(protected).unwrap().is_some());
+}
+
+#[test]
+fn explicit_press_is_required_for_single_click() {
+    let mut app = sample("gesture");
+    let id = app.selected().unwrap();
+    app.cfg.auto_paste = "single".into();
+    let _ = app.handle(Msg::Release(id)).unwrap();
+    let _ = app.handle(Msg::Press(id)).unwrap();
+    assert_eq!(app.press.unwrap().0, id);
+    let err = app.handle(Msg::Release(id)).err().unwrap();
+    assert!(err.contains("演示模式"));
+    assert!(app.press.is_none());
+    assert!(app.handle(Msg::Release(id)).is_ok());
+}
+
+#[test]
+fn invalidated_forms_cannot_write_and_old_callbacks_cannot_reopen() {
+    let mut app = sample("generation");
+    let id = app.selected().unwrap();
+    let _ = app.handle(Msg::EditNote(id)).unwrap();
+    app.edit = "old note".into();
+    app.press = Some((id, Point::ORIGIN));
+    app.pending_key = Some((13, false, false, false));
+    let _ = app.reload_settings();
+    assert!(app.history.items.is_empty() && app.press.is_none() && app.pending_key.is_none());
+    assert!(app.edit.is_empty() && app.page == Page::List);
+    assert!(app.handle(Msg::Confirm).is_err());
+    app.list_generation = app.storage.generation().wrapping_add(1);
+    let _ = app.update(Msg::Favorite(id));
+    assert_eq!(app.writes, 0);
+    assert!(app.status.contains("切换"));
+
+    app.demo = false;
+    let ticket = app.paste_epoch.load(Ordering::Acquire);
+    let _ = app.update(Msg::Locked);
+    let _ = app.update(Msg::Pasted(ticket, Err("expired".into())));
+    assert!(!app.visible && app.registry.popup.is_none());
+    app.demo = true;
+}
+
+#[test]
+fn late_mutation_keeps_new_editor_and_import_alive() {
+    let mut app = sample("late");
+    let id = app.selected().unwrap();
+    let task = app.update(Msg::Top(id));
+    let _ = app.update(Msg::Open(Page::NewGroup));
+    let _ = app.update(Msg::Edit("new draft".into()));
+    app.importing = true;
+    drive(&mut app, task);
+    assert_eq!(app.writes, 0);
+    assert_eq!(app.page, Page::NewGroup);
+    assert_eq!(app.edit, "new draft");
+    assert!(app.importing);
+}
+
+#[test]
+fn popup_view_with_ten_thousand_rows() {
+    use std::{hint::black_box, time::Instant};
+    let mut app = sample("perf");
+    let mut item = app
+        .history
+        .items
+        .iter()
+        .find(|i| i.kind == "text")
+        .unwrap()
+        .clone();
+    item.preview = "LitePaste · 万条本地历史滚动测试".into();
+    app.history.items = (1..=10000)
+        .map(|id| {
+            item.id = id;
+            item.clone()
+        })
+        .collect();
+    app.history.total = app.history.items.len();
+    app.layout = Layout::new(&app.history.items, "", false);
+    let mut times = Vec::with_capacity(1000);
+    for n in 0..1000 {
+        let i = (n * 173) % 10000;
+        app.offset = app.layout.prefix_y[i];
+        app.history.selected = i;
+        let t = Instant::now();
+        let tree = black_box(app.popup());
+        times.push(t.elapsed().as_nanos());
+        drop(tree);
+    }
+    times.sort_unstable();
+    println!(
+        "Popup 10000 rows / 1000 view() calls, p50={} ns p95={} ns p99={} ns",
+        times[500], times[950], times[990]
+    );
+    assert!(app.layout.range(app.offset, app.viewport).len() <= 16);
+}
