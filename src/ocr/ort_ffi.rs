@@ -105,6 +105,35 @@ impl ApiTable {
     }
 }
 
+struct DropGuard<T: Copy, F: FnOnce(T)> {
+    val: T,
+    drop_fn: Option<F>,
+}
+
+impl<T: Copy, F: FnOnce(T)> DropGuard<T, F> {
+    fn new(val: T, drop_fn: F) -> Self {
+        Self {
+            val,
+            drop_fn: Some(drop_fn),
+        }
+    }
+
+    fn defuse(mut self) -> T {
+        self.drop_fn.take();
+        self.val
+    }
+}
+
+impl<T: Copy, F: FnOnce(T)> Drop for DropGuard<T, F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.drop_fn.take() {
+            f(self.val);
+        }
+    }
+}
+
+const MAX_OUTPUT_TENSOR_BYTES: usize = 128 * 1024 * 1024;
+
 /// 动态加载的 ONNX Runtime 环境（由 `Rc<OrtRuntime>` 管理生命周期，确保先释放所有 Session 再释放 Runtime 与 DLL）
 pub struct OrtRuntime {
     module: HMODULE,
@@ -121,6 +150,9 @@ impl OrtRuntime {
         let abs = dll_path
             .canonicalize()
             .unwrap_or_else(|_| dll_path.to_path_buf());
+        if !abs.is_absolute() {
+            return Err(format!("onnxruntime.dll 路径必须为绝对路径：{}", abs.display()));
+        }
         if !abs.is_file() {
             return Err(format!("未找到 onnxruntime.dll：{}", abs.display()));
         }
@@ -132,15 +164,16 @@ impl OrtRuntime {
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
             )
             .map_err(|e| format!("加载 onnxruntime.dll 失败（若缺少 VC++ 运行库请安装或回退系统原生 OCR）: {e}"))?;
+            let module_guard = DropGuard::new(module, |m| {
+                let _ = FreeLibrary(m);
+            });
 
             let Some(sym) = GetProcAddress(module, s!("OrtGetApiBase")) else {
-                let _ = FreeLibrary(module);
                 return Err("onnxruntime.dll 缺少 OrtGetApiBase 导出符号".into());
             };
             let get_base: FnOrtGetApiBase = std::mem::transmute(sym);
             let base = get_base();
             if base.is_null() {
-                let _ = FreeLibrary(module);
                 return Err("OrtGetApiBase 返回空指针".into());
             }
 
@@ -159,78 +192,54 @@ impl OrtRuntime {
                 vtable
             };
             if vtable.is_null() {
-                let _ = FreeLibrary(module);
                 return Err(format!("onnxruntime.dll 版本过旧（{version}），需 >= 1.10"));
             }
 
             let api = ApiTable { vtable };
             let create_env: extern "system" fn(c_int, *const c_char, *mut *mut OrtEnv) -> *mut OrtStatus =
-                match api.slot(SLOT_CREATE_ENV) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = FreeLibrary(module);
-                        return Err(e);
-                    }
-                };
+                api.slot(SLOT_CREATE_ENV)?;
             let mut env = ptr::null_mut();
             let log_id = CString::new("litepaste-ocr").unwrap();
-            if let Err(e) = api.check(
+            api.check(
                 create_env(ORT_LOGGING_LEVEL_ERROR, log_id.as_ptr(), &mut env),
                 "CreateEnv",
-            ) {
-                let _ = FreeLibrary(module);
-                return Err(e);
+            )?;
+            if env.is_null() {
+                return Err("CreateEnv 返回空句柄".into());
             }
+            let env_guard = DropGuard::new(env, |e| {
+                if let Ok(rel_env) = api.slot::<extern "system" fn(*mut OrtEnv)>(SLOT_RELEASE_ENV) {
+                    rel_env(e);
+                }
+            });
 
             let create_mem: extern "system" fn(c_int, c_int, *mut *mut OrtMemoryInfo) -> *mut OrtStatus =
-                match api.slot(SLOT_CREATE_CPU_MEMORY_INFO) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        if let Ok(rel_env) = api.slot::<extern "system" fn(*mut OrtEnv)>(SLOT_RELEASE_ENV) {
-                            rel_env(env);
-                        }
-                        let _ = FreeLibrary(module);
-                        return Err(e);
-                    }
-                };
+                api.slot(SLOT_CREATE_CPU_MEMORY_INFO)?;
             let mut mem_info = ptr::null_mut();
-            if let Err(e) = api.check(
+            api.check(
                 create_mem(ORT_ARENA_ALLOCATOR, ORT_MEM_TYPE_DEFAULT, &mut mem_info),
                 "CreateCpuMemoryInfo",
-            ) {
-                if let Ok(rel_env) = api.slot::<extern "system" fn(*mut OrtEnv)>(SLOT_RELEASE_ENV) {
-                    rel_env(env);
-                }
-                let _ = FreeLibrary(module);
-                return Err(e);
+            )?;
+            if mem_info.is_null() {
+                return Err("CreateCpuMemoryInfo 返回空句柄".into());
             }
+            let mem_guard = DropGuard::new(mem_info, |m| {
+                if let Ok(rel_mem) = api.slot::<extern "system" fn(*mut OrtMemoryInfo)>(SLOT_RELEASE_MEMORY_INFO) {
+                    rel_mem(m);
+                }
+            });
 
             let get_alloc: extern "system" fn(*mut *mut OrtAllocator) -> *mut OrtStatus =
-                match api.slot(SLOT_GET_ALLOCATOR_DEFAULT) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        if let Ok(rel_mem) = api.slot::<extern "system" fn(*mut OrtMemoryInfo)>(SLOT_RELEASE_MEMORY_INFO) {
-                            rel_mem(mem_info);
-                        }
-                        if let Ok(rel_env) = api.slot::<extern "system" fn(*mut OrtEnv)>(SLOT_RELEASE_ENV) {
-                            rel_env(env);
-                        }
-                        let _ = FreeLibrary(module);
-                        return Err(e);
-                    }
-                };
+                api.slot(SLOT_GET_ALLOCATOR_DEFAULT)?;
             let mut allocator = ptr::null_mut();
-            if let Err(e) = api.check(get_alloc(&mut allocator), "GetAllocatorWithDefaultOptions") {
-                if let Ok(rel_mem) = api.slot::<extern "system" fn(*mut OrtMemoryInfo)>(SLOT_RELEASE_MEMORY_INFO) {
-                    rel_mem(mem_info);
-                }
-                if let Ok(rel_env) = api.slot::<extern "system" fn(*mut OrtEnv)>(SLOT_RELEASE_ENV) {
-                    rel_env(env);
-                }
-                let _ = FreeLibrary(module);
-                return Err(e);
+            api.check(get_alloc(&mut allocator), "GetAllocatorWithDefaultOptions")?;
+            if allocator.is_null() {
+                return Err("GetAllocatorWithDefaultOptions 返回空句柄".into());
             }
 
+            let mem_info = mem_guard.defuse();
+            let env = env_guard.defuse();
+            let module = module_guard.defuse();
             Ok(Rc::new(Self {
                 module,
                 api,
@@ -274,27 +283,27 @@ impl OrtRuntime {
 
             let mut opts = ptr::null_mut();
             self.api.check(create_opts(&mut opts), "CreateSessionOptions")?;
+            if opts.is_null() {
+                return Err("CreateSessionOptions 返回空句柄".into());
+            }
+            let _opts_guard = DropGuard::new(opts, |p| release_opts(p));
 
-            let setup = (|| -> Result<*mut OrtSession, String> {
-                self.api
-                    .check(set_opt(opts, ORT_ENABLE_ALL), "SetSessionGraphOptimizationLevel")?;
-                self.api
-                    .check(set_intra(opts, intra_threads.max(1)), "SetIntraOpNumThreads")?;
-                self.api.check(set_inter(opts, 1), "SetInterOpNumThreads")?;
+            self.api
+                .check(set_opt(opts, ORT_ENABLE_ALL), "SetSessionGraphOptimizationLevel")?;
+            self.api
+                .check(set_intra(opts, intra_threads.max(1)), "SetIntraOpNumThreads")?;
+            self.api.check(set_inter(opts, 1), "SetInterOpNumThreads")?;
 
-                let wide: Vec<u16> = model_path.as_os_str().encode_wide().chain(Some(0)).collect();
-                let mut session = ptr::null_mut();
-                self.api.check(
-                    create_sess(self.env, wide.as_ptr(), opts, &mut session),
-                    "CreateSession",
-                )?;
-                if session.is_null() {
-                    return Err("CreateSession 返回空句柄".into());
-                }
-                Ok(session)
-            })();
-            release_opts(opts);
-            let session = setup?;
+            let wide: Vec<u16> = model_path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut session = ptr::null_mut();
+            self.api.check(
+                create_sess(self.env, wide.as_ptr(), opts, &mut session),
+                "CreateSession",
+            )?;
+            if session.is_null() {
+                return Err("CreateSession 返回空句柄".into());
+            }
+            drop(_opts_guard);
 
             // 立即装入 RAII 包装再查询 I/O 名称，确保任何失败路径都能释放 OrtSession
             let mut wrap = OrtSessionWrap {
@@ -364,6 +373,41 @@ pub struct OrtSessionWrap {
     output_name: CString,
 }
 
+fn validate_output_type(elem_type: c_int, rank: usize) -> Result<(), String> {
+    if elem_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT {
+        return Err(format!("模型输出张量类型不兼容（期望 float32=1，实际={elem_type}），请使用 FP32 ONNX 模型"));
+    }
+    if rank > 32 { return Err("ORT 输出张量维度过多".into()); }
+    Ok(())
+}
+
+fn validate_input_tensor(shape: &[i64], len: usize) -> Result<(), String> {
+    let product = shape
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok()?));
+    if product != Some(len) {
+        return Err("ORT 输入形状与缓冲区长度不符".into());
+    }
+    Ok(())
+}
+
+fn validate_output_buffer(dims: &[i64], count: usize, data: *const c_void) -> Result<(), String> {
+    let product = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok()?));
+    if product != Some(count) { return Err("ORT 输出形状与元素数量不符".into()); }
+    if count == 0 { return Ok(()); }
+    if data.is_null() || !data.cast::<f32>().is_aligned() {
+        return Err("ORT 输出张量指针为空或未按 f32 对齐".into());
+    }
+    let size = count.checked_mul(std::mem::size_of::<f32>()).ok_or("ORT 输出长度溢出")?;
+    if size > MAX_OUTPUT_TENSOR_BYTES
+        || size > isize::MAX as usize
+        || (data as usize).checked_add(size).is_none()
+    {
+        return Err("ORT 输出地址范围溢出或超过 128 MiB 上限".into());
+    }
+    Ok(())
+}
+
 impl OrtSessionWrap {
     /// 读取模型内置自定义元数据（如 RapidOCR 某些导出的 `"character"` 字典）
     pub fn custom_metadata(&self, key: &str) -> Option<String> {
@@ -392,6 +436,7 @@ impl OrtSessionWrap {
             {
                 return None;
             }
+            let _meta_guard = DropGuard::new(meta, |p| rel_meta(p));
             let mut val_ptr = ptr::null_mut();
             let ok = self
                 .rt
@@ -401,7 +446,7 @@ impl OrtSessionWrap {
                     "LookupMetadata",
                 )
                 .is_ok();
-            let result = if ok && !val_ptr.is_null() {
+            if ok && !val_ptr.is_null() {
                 let s = CStr::from_ptr(val_ptr).to_string_lossy().into_owned();
                 let _ = self
                     .rt
@@ -410,14 +455,13 @@ impl OrtSessionWrap {
                 Some(s)
             } else {
                 None
-            };
-            rel_meta(meta);
-            result
+            }
         }
     }
 
     /// 执行单输入单输出 `f32` 张量推理，返回 `(输出维度, 扁平输出数据)`
     pub fn run_f32(&self, input: &mut [f32], shape: &[i64]) -> Result<(Vec<i64>, Vec<f32>), String> {
+        validate_input_tensor(shape, input.len())?;
         unsafe {
             let create_tensor: extern "system" fn(
                 *const OrtMemoryInfo,
@@ -453,6 +497,10 @@ impl OrtSessionWrap {
                 ),
                 "CreateTensorWithDataAsOrtValue",
             )?;
+            if in_val.is_null() {
+                return Err("CreateTensorWithDataAsOrtValue 返回空句柄".into());
+            }
+            let in_guard = DropGuard::new(in_val, |p| rel_val(p));
 
             let in_names = [self.input_name.as_ptr()];
             let in_vals = [in_val as *const OrtValue];
@@ -472,15 +520,13 @@ impl OrtSessionWrap {
                 ),
                 "Run",
             );
-            rel_val(in_val);
+            drop(in_guard);
             run_res?;
             if out_val.is_null() {
                 return Err("ORT Run 返回空输出张量".into());
             }
-
-            let read_res = self.read_output_f32(out_val);
-            rel_val(out_val);
-            read_res
+            let _out_guard = DropGuard::new(out_val, |p| rel_val(p));
+            self.read_output_f32(out_val)
         }
     }
 
@@ -507,47 +553,35 @@ impl OrtSessionWrap {
         if info.is_null() {
             return Err("GetTensorTypeAndShape 返回空指针".into());
         }
+        let _info_guard = DropGuard::new(info, |p| rel_info(p));
 
-        let result = (|| -> Result<(Vec<i64>, Vec<f32>), String> {
-            let mut elem_type = 0 as c_int;
-            self.rt
-                .api
-                .check(get_elem_type(info, &mut elem_type), "GetTensorElementType")?;
-            if elem_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT {
-                return Err(format!(
-                    "模型输出张量类型不兼容（期望 float32=1，实际={elem_type}），请使用 FP32 ONNX 模型"
-                ));
-            }
-            let mut rank = 0usize;
-            self.rt
-                .api
-                .check(get_dims_count(info, &mut rank), "GetDimensionsCount")?;
-            let mut dims = vec![0i64; rank];
-            self.rt
-                .api
-                .check(get_dims(info, dims.as_mut_ptr(), rank), "GetDimensions")?;
-            let mut elem_count = 0usize;
-            self.rt
-                .api
-                .check(get_elem_count(info, &mut elem_count), "GetTensorShapeElementCount")?;
-            let mut data_ptr = ptr::null_mut();
-            self.rt
-                .api
-                .check(get_data(out_val, &mut data_ptr), "GetTensorMutableData")?;
-            if elem_count == 0 {
-                return Ok((dims, Vec::new()));
-            }
-            if data_ptr.is_null() {
-                return Err("ORT 输出张量指针为空".into());
-            }
-            if !(data_ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
-                return Err("ORT 输出张量指针未按 f32 对齐".into());
-            }
-            let slice = std::slice::from_raw_parts(data_ptr as *const f32, elem_count);
-            Ok((dims, slice.to_vec()))
-        })();
-        rel_info(info);
-        result
+        let mut elem_type = 0 as c_int;
+        self.rt
+            .api
+            .check(get_elem_type(info, &mut elem_type), "GetTensorElementType")?;
+        let mut rank = 0usize;
+        self.rt
+            .api
+            .check(get_dims_count(info, &mut rank), "GetDimensionsCount")?;
+        validate_output_type(elem_type, rank)?;
+        let mut dims = vec![0i64; rank];
+        self.rt
+            .api
+            .check(get_dims(info, dims.as_mut_ptr(), rank), "GetDimensions")?;
+        let mut elem_count = 0usize;
+        self.rt
+            .api
+            .check(get_elem_count(info, &mut elem_count), "GetTensorShapeElementCount")?;
+        let mut data_ptr = ptr::null_mut();
+        self.rt
+            .api
+            .check(get_data(out_val, &mut data_ptr), "GetTensorMutableData")?;
+        validate_output_buffer(&dims, elem_count, data_ptr)?;
+        if elem_count == 0 {
+            return Ok((dims, Vec::new()));
+        }
+        let slice = std::slice::from_raw_parts(data_ptr as *const f32, elem_count);
+        Ok((dims, slice.to_vec()))
     }
 }
 
@@ -560,5 +594,45 @@ impl Drop for OrtSessionWrap {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_layout_rejects_invalid_types_dimensions_and_addresses() {
+        let data = [0f32; 6];
+        let p = data.as_ptr().cast();
+        assert!(validate_output_type(1, 3).is_ok());
+        assert!(validate_output_type(2, 3).is_err());
+        assert!(validate_output_type(1, usize::MAX).is_err());
+        assert!(validate_output_buffer(&[2,3], 6, p).is_ok());
+        assert!(validate_output_buffer(&[0,3], 0, ptr::null()).is_ok());
+        for dims in [&[-1,6], &[3,3], &[i64::MAX, 4]] {
+            assert!(validate_output_buffer(dims, 6, p).is_err());
+        }
+        assert!(validate_output_buffer(&[1], 1, ptr::null()).is_err());
+        assert!(validate_output_buffer(&[1], 1, p.wrapping_byte_add(1)).is_err());
+        assert!(validate_output_buffer(&[1], 1, (usize::MAX - 3) as *const c_void).is_err());
+        assert!(validate_output_buffer(&[i64::MAX], i64::MAX as usize, p).is_err());
+        let over_cap = (MAX_OUTPUT_TENSOR_BYTES / std::mem::size_of::<f32>()) + 1;
+        assert!(validate_output_buffer(&[over_cap as i64], over_cap, p).is_err());
+    }
+
+    #[test]
+    fn input_tensor_validation_rejects_mismatch_negative_and_overflow() {
+        assert!(validate_input_tensor(&[1, 3, 2, 2], 12).is_ok());
+        assert!(validate_input_tensor(&[], 1).is_ok());
+        assert!(validate_input_tensor(&[1, 0], 0).is_ok());
+        assert!(validate_input_tensor(&[1, 3, 2, 2], 11).is_err());
+        assert!(validate_input_tensor(&[-1, 4], 4).is_err());
+        assert!(validate_input_tensor(&[i64::MAX, 2], 0).is_err());
+    }
+
+    #[test]
+    fn load_rejects_relative_dll_path() {
+        assert!(OrtRuntime::load(Path::new("nonexistent/onnxruntime.dll")).is_err());
     }
 }

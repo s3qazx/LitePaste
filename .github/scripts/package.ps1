@@ -24,10 +24,7 @@ Copy-Item -LiteralPath $exe -Destination "$stage/litepaste.exe"
 $codeSigned = $false
 if (-not [string]::IsNullOrWhiteSpace($env:LITEPASTE_SIGNTOOL_CMD)) {
     Write-Host "Executing configured Authenticode signing command for litepaste.exe..."
-    & pwsh -NoProfile -Command "$env:LITEPASTE_SIGNTOOL_CMD `"$stage/litepaste.exe`""
-    if ($LASTEXITCODE -ne 0) { throw "主程序 Authenticode 代码签名失败（退出码 $LASTEXITCODE）" }
-    $sig = Get-AuthenticodeSignature -LiteralPath "$stage/litepaste.exe"
-    if ($sig.Status -ne 'Valid') { throw "主程序签名校验未通过：$($sig.Status) - $($sig.StatusMessage)" }
+    & "$PSScriptRoot/sign.ps1" -FilePath "$stage/litepaste.exe"
     $codeSigned = $true
 }
 
@@ -44,13 +41,19 @@ if (-not (Test-Path -LiteralPath $ocrBundle) -or -not (Test-Path -LiteralPath $o
 }
 Copy-Item -LiteralPath $ocrBundle -Destination "$stage/ocr" -Recurse
 $ocrManifest = Get-Content -LiteralPath $ocrManifestPath -Raw | ConvertFrom-Json
+$targetRustflagsVar = 'CARGO_TARGET_' + ($env:BUILD_TARGET.ToUpperInvariant() -replace '-', '_') + '_RUSTFLAGS'
+$effectiveRustflags = if (-not [string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+    $env:RUSTFLAGS
+} else {
+    [Environment]::GetEnvironmentVariable($targetRustflagsVar)
+}
 $info = [ordered]@{
     repository = $env:GITHUB_REPOSITORY
     commit = $env:GITHUB_SHA
     ref = $env:GITHUB_REF
     run_url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
     target = $env:BUILD_TARGET
-    rustflags = $env:RUSTFLAGS
+    rustflags = $effectiveRustflags
     rustc = (rustc --version)
     built_at_utc = [DateTime]::UtcNow.ToString('o')
     version = $cargoVersion
@@ -98,7 +101,14 @@ if (-not $iscc) {
 $stageAbs = (Resolve-Path -LiteralPath $stage).Path
 $distAbs = (Resolve-Path -LiteralPath $dist).Path
 $issAbs = (Resolve-Path -LiteralPath '.github/installer/LitePaste.iss').Path
-& $iscc `
+$signArgs = @()
+if ($codeSigned) {
+    $tool = $env:LITEPASTE_SIGNTOOL_NAME
+    if ($tool -notmatch '^[A-Za-z][A-Za-z0-9_]*$') { throw '无效的 Inno 签名工具名' }
+    $wrapper = Join-Path $PSScriptRoot 'sign.ps1'
+    $signArgs = @("/DSignToolName=$tool", ('/S{0}=pwsh.exe -NoProfile -ExecutionPolicy Bypass -File $q{1}$q -FilePath $f' -f $tool, $wrapper))
+}
+& $iscc @signArgs `
     "/DMyAppVersion=$cargoVersion" `
     "/DMyAppReleaseTag=$label" `
     "/DSourceDir=$stageAbs" `
@@ -112,10 +122,9 @@ $setupExe = "$dist/$setupBase.exe"
 if (-not (Test-Path -LiteralPath $setupExe)) {
     throw "未找到编译输出的安装器文件：$setupExe"
 }
-if ($codeSigned -and -not [string]::IsNullOrWhiteSpace($env:LITEPASTE_SIGNTOOL_CMD)) {
-    Write-Host "Executing configured Authenticode signing command for installer setup.exe..."
-    & pwsh -NoProfile -Command "$env:LITEPASTE_SIGNTOOL_CMD `"$setupExe`""
-    if ($LASTEXITCODE -ne 0) { throw "安装器 Authenticode 代码签名失败（退出码 $LASTEXITCODE）" }
+if ($codeSigned) {
+    $sig = Get-AuthenticodeSignature -LiteralPath $setupExe
+    if ($sig.Status -ne 'Valid') { throw "安装器签名校验未通过：$($sig.Status)" }
 }
 $setupHash = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
 

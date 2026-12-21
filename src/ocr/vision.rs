@@ -1,7 +1,10 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::*;
 use zeroize::Zeroizing;
+
+use crate::ocr::ppocr::decode_bounded_path;
 
 pub const DEFAULT_VISION_PROMPT: &str = "请准确提取图片中的全部文字，严格保留原有换行、代码缩进与表格排版，不要输出任何额外说明或前后缀。";
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -142,17 +145,32 @@ fn normalize_completions_path(raw_path: &str) -> String {
 
 /// 调用 OpenAI 兼容 `/v1/chat/completions` 接口识别本地图片文件
 pub fn recognize_image_file(path: &Path, cfg: &VisionConfig) -> Result<String, String> {
-    let image = image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|e| format!("读取待识别图片失败: {e}"))?
-        .decode()
-        .map_err(|e| format!("解码待识别图片失败: {e}"))?;
-    let png = encode_bounded_png(&image)?;
-    recognize_png_bytes(&png, cfg)
+    recognize_image_file_cancelable(path, cfg, None)
+}
+
+pub(crate) fn recognize_image_file_cancelable(
+    path: &Path,
+    cfg: &VisionConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    check_canceled(cancel)?;
+    let image = decode_bounded_path(path)?;
+    check_canceled(cancel)?;
+    let png = encode_bounded_png(image)?;
+    recognize_png_bytes_cancelable(&png, cfg, cancel)
 }
 
 /// 调用 OpenAI 兼容 `/v1/chat/completions` 接口识别内存 PNG 字节
 pub fn recognize_png_bytes(png: &[u8], cfg: &VisionConfig) -> Result<String, String> {
+    recognize_png_bytes_cancelable(png, cfg, None)
+}
+
+pub(crate) fn recognize_png_bytes_cancelable(
+    png: &[u8],
+    cfg: &VisionConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    check_canceled(cancel)?;
     let endpoint = parse_and_validate_endpoint(&cfg.endpoint)?;
     let model = cfg.model.trim();
     if model.is_empty() {
@@ -180,11 +198,19 @@ pub fn recognize_png_bytes(png: &[u8], cfg: &VisionConfig) -> Result<String, Str
         ]
     });
     let body = serde_json::to_vec(&payload).map_err(|e| format!("构造 Vision 请求失败: {e}"))?;
-    let (status, resp_bytes) = post_json_winhttp(&endpoint, cfg.api_key.as_str(), &body)?;
+    let (status, resp_bytes) = post_json_winhttp(&endpoint, cfg.api_key.as_str(), &body, cancel)?;
     parse_vision_response(status, &resp_bytes)
 }
 
-fn encode_bounded_png(src: &image::DynamicImage) -> Result<Vec<u8>, String> {
+fn check_canceled(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        Err("Vision OCR 请求已取消".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn encode_bounded_png(src: image::DynamicImage) -> Result<Vec<u8>, String> {
     let resized = if src.width() > MAX_IMAGE_EDGE || src.height() > MAX_IMAGE_EDGE {
         src.resize(
             MAX_IMAGE_EDGE,
@@ -192,7 +218,7 @@ fn encode_bounded_png(src: &image::DynamicImage) -> Result<Vec<u8>, String> {
             image::imageops::FilterType::Triangle,
         )
     } else {
-        src.clone()
+        src
     };
     let mut buf = std::io::Cursor::new(Vec::new());
     resized
@@ -205,7 +231,9 @@ fn post_json_winhttp(
     endpoint: &ParsedEndpoint,
     api_key: &str,
     body: &[u8],
+    cancel: Option<&AtomicBool>,
 ) -> Result<(u32, Vec<u8>), String> {
+    check_canceled(cancel)?;
     let trimmed_key = api_key.trim();
     if trimmed_key.chars().any(|c| c.is_control()) {
         return Err("API Key 包含非法控制字符，已阻止发送请求".into());
@@ -228,8 +256,8 @@ fn post_json_winhttp(
             None,
             0,
         ))?;
-        // Resolve 10s, Connect 10s, Send 30s, Receive 60s（本地 VLM 推理可能需要十余秒）
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 30_000, 60_000)
+        // Resolve 5s, Connect 5s, Send 15s, Receive 30s（兼顾本地 VLM 推理与有界取消响应）
+        WinHttpSetTimeouts(session.0, 5_000, 5_000, 15_000, 30_000)
             .map_err(|e| format!("设置超时失败: {e}"))?;
 
         let host_w: Vec<u16> = endpoint.host.encode_utf16().chain(Some(0)).collect();
@@ -275,6 +303,7 @@ fn post_json_winhttp(
         }
         let headers_w = Zeroizing::new(headers.encode_utf16().collect::<Vec<u16>>());
         let body_len = u32::try_from(body.len()).map_err(|_| "图片编码体积超出 HTTP 限制")?;
+        check_canceled(cancel)?;
 
         WinHttpSendRequest(
             request.0,
@@ -285,6 +314,7 @@ fn post_json_winhttp(
             0,
         )
         .map_err(|e| format!("发送 Vision 请求失败: {e}"))?;
+        check_canceled(cancel)?;
 
         WinHttpReceiveResponse(request.0, std::ptr::null_mut())
             .map_err(|e| format!("接收 Vision 响应失败: {e}"))?;
@@ -304,6 +334,7 @@ fn post_json_winhttp(
         let mut out = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
+            check_canceled(cancel)?;
             let mut n = 0u32;
             WinHttpReadData(
                 request.0,
@@ -370,6 +401,8 @@ fn strip_think_blocks(input: &str) -> String {
             let end = start + end_rel + "</think>".len();
             text.replace_range(start..end, "");
         } else {
+            // 响应被截断导致 <think> 未闭合时，丢弃尾部推理内容防止泄露
+            text.truncate(start);
             break;
         }
     }
@@ -537,5 +570,19 @@ mod tests {
             let error = parse_vision_response(403, body.as_bytes()).unwrap_err();
             assert!(error.chars().count() <= 160 && !error.contains("abcdef"));
         }
+    }
+
+    #[test]
+    fn strip_think_blocks_handles_unclosed_and_multiple_tags() {
+        assert_eq!(strip_think_blocks("<think>a</think>OK<think>b</think>!"), "OK!");
+        assert_eq!(strip_think_blocks("Final text<think>truncated reasoning"), "Final text");
+        let flag = AtomicBool::new(true);
+        let cfg = VisionConfig {
+            endpoint: "http://127.0.0.1:1/v1".into(),
+            model: "mock-vlm".into(),
+            prompt: String::new(),
+            api_key: Zeroizing::new(String::new()),
+        };
+        assert!(recognize_png_bytes_cancelable(&[0u8; 4], &cfg, Some(&flag)).unwrap_err().contains("取消"));
     }
 }

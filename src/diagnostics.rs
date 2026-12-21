@@ -15,26 +15,64 @@ static LOG_LOCK: Mutex<()> = Mutex::new(());
 fn append(config_dir: &Path, row: &Value, crash: bool) -> std::io::Result<()> {
     let _lock = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = config_dir.join("diagnostics");
+    if crate::fs_guard::is_reparse_or_symlink(config_dir).unwrap_or(true)
+        || crate::fs_guard::is_reparse_or_symlink(&dir).unwrap_or(true)
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "诊断目录包含重解析点"));
+    }
     fs::create_dir_all(&dir)?;
+    crate::fs_guard::ensure_dir_not_reparse(&dir, "诊断目录")
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "诊断目录包含重解析点"))?;
     let mut line = row.to_string();
     line.push('\n');
     if crash {
-        fs::write(dir.join("crash-summary.json"), &line)?;
+        let crash_path = dir.join("crash-summary.json");
+        if crate::fs_guard::is_reparse_or_symlink(&crash_path).unwrap_or(true) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "崩溃摘要包含重解析点"));
+        }
+        fs::write(crash_path, &line)?;
     }
     let file = dir.join("events.jsonl");
+    if crate::fs_guard::is_reparse_or_symlink(&file).unwrap_or(true) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "诊断日志包含重解析点"));
+    }
     if fs::metadata(&file).is_ok_and(|m| m.len() + line.len() as u64 > LIMIT) {
-        fs::rename(&file, dir.join("events.1.jsonl"))?;
+        let rotated = dir.join("events.1.jsonl");
+        if crate::fs_guard::is_reparse_or_symlink(&rotated).unwrap_or(true) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "轮转诊断日志包含重解析点"));
+        }
+        fs::rename(&file, rotated)?;
     }
     fs::OpenOptions::new().create(true).append(true).open(file)?.write_all(line.as_bytes())
 }
 
-pub fn record_event(config_dir: &Path, component: &str, event: &str, code: &str, detail_num: i64) {
-    let label = |s: &str| match s {
-        "storage" => "storage", "backup" => "backup", "cleanup" => "cleanup",
-        "busy" => "busy", "quarantine" => "quarantine", "corrupt" => "corrupt",
-        "fallback" => "fallback", "unavailable" => "unavailable",
+fn label(s: &str) -> &str {
+    match s {
+        "storage" | "backup" | "cleanup" | "busy" | "quarantine" | "corrupt" |
+        "fallback" | "unavailable" | "tombstone_untrusted" | "traversal" | "non_managed" |
+        "blocked" | "orphan" | "marker_busy" | "relocation" | "recovery_pending" |
+        "deferred_cleanup_err" | "policy_commit" | "untrusted" | "stage_busy" |
+        "ingest" | "query" | "failed" | "panic" | "rust_panic" | "win_hooks" | "autostart" => s,
         _ => "other",
-    };
+    }
+}
+
+fn event_counts(config: &Path) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for name in ["events.jsonl", "events.1.jsonl"] {
+        let Ok(file) = fs::File::open(config.join("diagnostics").join(name)) else { continue };
+        let mut data = String::new();
+        if file.take(LIMIT).read_to_string(&mut data).is_err() { continue; }
+        for line in data.lines() {
+            let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
+            let key = ["component", "event", "code"].map(|k| label(row[k].as_str().unwrap_or_default())).join("/");
+            *counts.entry(key).or_default() += 1;
+        }
+    }
+    counts
+}
+
+pub fn record_event(config_dir: &Path, component: &str, event: &str, code: &str, detail_num: i64) {
     let _ = append(config_dir, &json!({
         "timestamp": chrono::Utc::now().timestamp_millis(), "version": VERSION,
         "component": label(component), "event": label(event), "code": label(code), "detail_num": detail_num,
@@ -49,7 +87,7 @@ pub fn event(component: &str, name: &str, code: &str, detail_num: i64) {
 
 fn safe_thread(name: &str) -> &str {
     match name {
-        "main" | "litepaste-ingest" | "litepaste-win32" | "litepaste-thumb" |
+        "main" | "litepaste-ingest" | "litepaste-win32" | "litepaste-thumb" | "litepaste-probe" | "litepaste-preview" |
         "litepaste-ocr" | "litepaste-ocr-pipe" => name,
         _ => "unnamed",
     }
@@ -61,7 +99,8 @@ fn safe_location(file: &str, line: u32, column: u32) -> String {
         "main.rs" | "storage.rs" | "diagnostics.rs" | "backup.rs" | "secrets.rs" |
         "vision.rs" | "worker.rs" | "win_native.rs" | "mod.rs" | "model_dir.rs" |
         "ort_ffi.rs" | "ppocr.rs" | "win_hooks.rs" | "clipboard.rs" | "sound.rs" |
-        "updater.rs" | "drag_out.rs" | "content.rs" | "icon.rs" => name,
+        "updater.rs" | "drag_out.rs" | "content.rs" | "icon.rs" | "fs_guard.rs" |
+        "runtime_state.rs" | "view_model.rs" | "card_assets.rs" | "shortcuts.rs" => name,
         _ => "external",
     };
     format!("{source}:{line}:{column}")
@@ -126,21 +165,34 @@ pub struct DiagnosticSummary {
     pub runtime: bool,
     pub models: bool,
     pub crash: Option<Value>,
+    pub events: std::collections::BTreeMap<String, usize>,
 }
 
 // 无活动 WAL 时使用 immutable，避免只读连接也创建 -wal / -shm。
 fn inspect_database(db: &Path) -> rusqlite::Result<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-    if db.with_file_name("litepaste.db-wal").metadata().is_ok_and(|m| m.len() > 0) {
-        if !db.with_file_name("litepaste.db-shm").is_file() {
+    if !crate::fs_guard::is_regular_non_reparse_file(db) {
+        return Err(rusqlite::Error::InvalidPath(db.to_owned()));
+    }
+    let wal = db.with_file_name("litepaste.db-wal");
+    let shm = db.with_file_name("litepaste.db-shm");
+    if crate::fs_guard::is_reparse_or_symlink(&wal).unwrap_or(true)
+        || crate::fs_guard::is_reparse_or_symlink(&shm).unwrap_or(true)
+    {
+        return Err(rusqlite::Error::InvalidPath(db.to_owned()));
+    }
+    if wal.metadata().is_ok_and(|m| m.len() > 0) {
+        if !crate::fs_guard::is_regular_non_reparse_file(&shm) {
             return Err(rusqlite::Error::InvalidPath(db.to_owned()));
         }
-        return Connection::open_with_flags(db, flags);
+        return Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY);
     }
     let path = db.to_string_lossy();
     let path = path.strip_prefix(r"\\?\").unwrap_or(&path).replace('\\', "/")
         .replace('%', "%25").replace('?', "%3F").replace('#', "%23");
-    Connection::open_with_flags(format!("file:{path}?immutable=1"), flags)
+    Connection::open_with_flags(
+        format!("file:///{path}?immutable=1"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -184,19 +236,30 @@ pub fn collect_preopen_diagnostics(bootstrap_dir: &Path, config_dir: &Path, port
         runtime: ocr.as_ref().is_some_and(|dir| nonempty(&dir.join("onnxruntime.dll"))),
         models: ocr.is_some_and(|dir| crate::ocr::model_dir::resolve_model_dir(&dir.join("models/ppocr-v5-mobile"))
             .is_ok_and(|pack| nonempty(&pack.det_path) && nonempty(&pack.rec_path) && pack.dict_path.as_deref().is_some_and(nonempty))),
-        crash: last_crash(config_dir),
+        crash: last_crash(config_dir), events: event_counts(config_dir),
     };
     json!({
         "version":summary.version, "portable":summary.portable, "data_root":summary.data_root,
         "database_exists":summary.database_exists, "size":summary.size, "quick_check":summary.quick_check,
         "clips_fts_and_triggers":summary.search_complete, "bak_prev":summary.previous, "corrupt":summary.quarantined,
-        "onnxruntime":summary.runtime, "ppocr_v5_mobile":summary.models, "last_crash":summary.crash,
+        "onnxruntime":summary.runtime, "ppocr_v5_mobile":summary.models, "last_crash":summary.crash, "event_counts":summary.events,
     }).to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_event_counts_revalidate_untrusted_fields() {
+        let root = crate::storage::tests::fixture().data_dir();
+        record_event(&root, "storage", "tombstone_untrusted", "traversal", 1);
+        append(&root, &json!({"component":"secret","event":"private","code":"C:/private"}), false).unwrap();
+        let counts = event_counts(&root);
+        assert_eq!(counts["storage/tombstone_untrusted/traversal"], 1);
+        assert_eq!(counts["other/other/other"], 1);
+        assert_eq!(safe_location("private/fs_guard.rs", 1, 2), "fs_guard.rs:1:2");
+    }
 
     #[test]
     fn bounded_log_and_safe_crash_fields() {
@@ -239,7 +302,8 @@ mod tests {
 
     #[test]
     fn volume_mismatch_skips_wrong_disk_database_in_diagnostics() {
-        use crate::backup::{normalize_local_key, DATA_ROOT_VOLUME_FILE, VOLUME_SERIAL_OVERRIDE};
+        use crate::fs_guard::normalize_local_key;
+        use crate::backup::{DATA_ROOT_VOLUME_FILE, VOLUME_SERIAL_OVERRIDE};
 
         struct ResetProbe;
         impl Drop for ResetProbe {
@@ -293,7 +357,7 @@ mod tests {
     fn pending_relocation_skips_even_the_default_database_in_diagnostics() {
         let boot = crate::storage::tests::fixture().data_dir();
         let journal = json!({
-            "v": 1, "boot": crate::backup::normalize_local_key(&boot),
+            "v": 1, "boot": crate::fs_guard::normalize_local_key(&boot),
             "target_root": boot.with_file_name("usb"), "mode": "create", "phase": "committing",
         });
         let sealed = crate::secrets::dpapi_seal_local_receipt(&serde_json::to_vec(&journal).unwrap()).unwrap();
@@ -349,5 +413,20 @@ mod tests {
         assert_eq!(report["data_root"], "自定义目录正常可写");
         assert_eq!(report["quick_check"], "ok");
         assert_eq!(report["last_crash"]["thread"], "unnamed");
+    }
+
+    #[test]
+    fn inspect_database_handles_uri_special_chars_and_active_wal() {
+        let base = crate::storage::tests::fixture().data_dir();
+        let tricky = base.join("dir%20#1");
+        let store = crate::storage::Storage::open_at(tricky.clone()).unwrap();
+        store.upsert_text("hello", "Editor").unwrap();
+        let report_wal: Value =
+            serde_json::from_str(&collect_preopen_diagnostics(&tricky, &tricky, true)).unwrap();
+        assert_eq!(report_wal["quick_check"], "ok");
+        drop(store);
+        let report_imm: Value =
+            serde_json::from_str(&collect_preopen_diagnostics(&tricky, &tricky, true)).unwrap();
+        assert_eq!(report_imm["quick_check"], "ok");
     }
 }

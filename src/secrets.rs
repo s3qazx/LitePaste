@@ -1,3 +1,8 @@
+use crate::fs_guard::{
+    is_regular_non_reparse_file, is_reparse_or_symlink, read_regular_non_reparse_capped,
+    write_exclusive_temp_and_replace,
+};
+static SECRET_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 use std::fs;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
@@ -6,9 +11,11 @@ const OCR_KEY_FILE: &str = "ocr_api_key.dpapi";
 const MACHINE_POLICY_FILE: &str = "machine_policy.dpapi";
 const MACHINE_POLICY_STAGED_FILE: &str = "machine_policy.staged.dpapi";
 const LEGACY_POLICY_ROLLBACK_FILE: &str = "machine_policy.rollback.dpapi";
+const MAX_POLICY_BYTES: u64 = 1024 * 1024;
+const MAX_OCR_KEY_BYTES: u64 = 64 * 1024;
 pub(crate) const POLICY_DB_INSTANCE_KEY: &str = "__db_instance_id";
 pub(crate) const POLICY_TX_ANCHOR_KEY: &str = "__policy_tx_id";
-static SECRET_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 
 pub(crate) enum MachinePolicyLoad {
     NotInitialized,
@@ -29,7 +36,7 @@ pub(crate) enum PolicyAnchorState {
 impl PolicyAnchorState {
     pub(crate) fn known(root: &Path, db_instance_id: Option<String>, tx_id: Option<String>) -> Self {
         Self::Known {
-            db_root: crate::backup::normalize_local_key(root),
+            db_root: crate::fs_guard::normalize_local_key(root),
             db_instance_id,
             tx_id,
             reconnect: false,
@@ -42,72 +49,6 @@ impl PolicyAnchorState {
         }
         self
     }
-}
-
-/// 在受保护配置目录内使用独占 `create_new(true)` 创建不可预测临时文件并原子替换目标文件（绝不回退到覆盖式 `File::create`，彻底阻断符号链接截断攻击）
-pub(crate) fn write_exclusive_temp_and_replace(
-    dir: &Path,
-    stem: &str,
-    target: &Path,
-    bytes: &[u8],
-) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::windows::fs::MetadataExt;
-    fs::create_dir_all(dir).map_err(|e| format!("创建安全目录失败: {e}"))?;
-    let dir_meta = fs::symlink_metadata(dir).map_err(|e| format!("读取安全目录元数据失败: {e}"))?;
-    if !dir_meta.is_dir()
-        || dir_meta.file_type().is_symlink()
-        || (dir_meta.file_attributes() & 0x0400) != 0
-    {
-        return Err("安全目录不是普通目录或包含重解析点".into());
-    }
-    match fs::symlink_metadata(target) {
-        Ok(m) => {
-            if !m.is_file() || m.file_type().is_symlink() || (m.file_attributes() & 0x0400) != 0 {
-                return Err("目标安全文件包含符号链接、重解析点或异常类型".into());
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("校验目标安全文件元数据失败: {e}")),
-    }
-    let pid = std::process::id();
-    let mut created = None;
-    for attempt in 0..32u64 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let seq = SECRET_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nonce = nanos
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(seq.rotate_left(17))
-            .wrapping_add(attempt);
-        let candidate = dir.join(format!(".{stem}.{pid}.{nonce:016x}.tmp"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(f) => {
-                created = Some((candidate, f));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("独占创建安全临时文件失败: {e}")),
-        }
-    }
-    let Some((tmp, mut f)) = created else {
-        return Err("安全目录存在持续同名冲突，已拒绝写入".into());
-    };
-    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("写入安全临时文件失败: {e}"));
-    }
-    drop(f);
-    atomic_replace_file(&tmp, target).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
 }
 
 fn encode_policy_payload(
@@ -147,24 +88,19 @@ fn reconcile_staged_machine_policy(
     config_dir: &Path,
     anchor: &PolicyAnchorState,
 ) -> Result<(), String> {
-    use std::os::windows::fs::MetadataExt;
+    if is_reparse_or_symlink(config_dir)? {
+        return Err("安全配置目录包含符号链接或重解析点".into());
+    }
     let legacy_rb = config_dir.join(LEGACY_POLICY_ROLLBACK_FILE);
     if fs::symlink_metadata(&legacy_rb).is_ok() {
         return Err("检测到旧版未完成的安全策略回滚日志，已进入严格保护模式".into());
     }
     let staged_path = config_dir.join(MACHINE_POLICY_STAGED_FILE);
-    let s_meta = match fs::symlink_metadata(&staged_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("读取未决安全策略事务元数据失败: {e}")),
+    let Some(sealed) =
+        read_regular_non_reparse_capped(&staged_path, MAX_POLICY_BYTES, "未决安全策略事务")?
+    else {
+        return Ok(());
     };
-    if !s_meta.is_file()
-        || s_meta.file_type().is_symlink()
-        || (s_meta.file_attributes() & 0x0400) != 0
-    {
-        return Err("未决安全策略事务文件不是普通文件或包含重解析点".into());
-    }
-    let sealed = fs::read(&staged_path).map_err(|e| format!("读取未决安全策略事务失败: {e}"))?;
     if sealed.is_empty() {
         return Err("未决安全策略事务文件为空或已损坏".into());
     }
@@ -278,13 +214,13 @@ pub(crate) fn discard_uncommitted_staged_policy_if_tx_matches(
 ) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let path = config_dir.join(MACHINE_POLICY_STAGED_FILE);
-    if crate::backup::is_reparse_or_symlink(config_dir)? || crate::backup::is_reparse_or_symlink(&path)? {
+    if is_reparse_or_symlink(config_dir)? {
         return Err("安全策略预写日志路径包含重解析点".into());
     }
-    let sealed = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.to_string()),
+    let Some(sealed) =
+        read_regular_non_reparse_capped(&path, MAX_POLICY_BYTES, "安全策略预写日志")?
+    else {
+        return Ok(());
     };
     let plain = dpapi_unprotect(&sealed)?;
     let value: serde_json::Value = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
@@ -294,7 +230,7 @@ pub(crate) fn discard_uncommitted_staged_policy_if_tx_matches(
         return Err("未决策略事务不匹配，已保留预写日志".into());
     }
     let hash = Sha256::digest(&sealed).into();
-    if !crate::backup::remove_verified_file_atomic(&path, sealed.len() as u64, &hash).removed_or_absent() {
+    if !crate::fs_guard::remove_verified_file_atomic(&path, sealed.len() as u64, &hash).removed_or_absent() {
         return Err("回滚清理未提交策略预写日志失败".into());
     }
     Ok(())
@@ -323,17 +259,11 @@ pub(crate) fn load_authoritative_machine_policy_with_anchor(
         reconcile_staged_machine_policy(config_dir, anchor)?;
     }
     let path = config_dir.join(MACHINE_POLICY_FILE);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(MachinePolicyLoad::NotInitialized);
-        }
-        Err(e) => return Err(format!("读取本机权威策略元数据失败: {e}")),
+    let Some(encrypted) =
+        read_regular_non_reparse_capped(&path, MAX_POLICY_BYTES, "本机权威策略")?
+    else {
+        return Ok(MachinePolicyLoad::NotInitialized);
     };
-    if !meta.is_file() || meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0 {
-        return Err("本机权威策略文件不是普通文件或包含重解析点".into());
-    }
-    let encrypted = fs::read(&path).map_err(|e| format!("读取本机权威策略文件失败: {e}"))?;
     if encrypted.is_empty() {
         return Err("本机权威策略文件为空或已损坏".into());
     }
@@ -404,7 +334,7 @@ pub(crate) fn save_authoritative_machine_policy_staged_with_id(
         serde_json::to_vec(&serde_json::json!({
             "version": 1,
             "tx_id": tx_id,
-            "db_root": crate::backup::normalize_local_key(db_root),
+            "db_root": crate::fs_guard::normalize_local_key(db_root),
             "db_instance_id": db_instance_id,
             "policy": map,
         }))
@@ -461,7 +391,8 @@ fn ocr_key_path(config_dir: &Path) -> PathBuf {
 
 /// 检查本机是否已加密保存 OCR Vision API Key
 pub fn has_ocr_api_key(config_dir: &Path) -> bool {
-    ocr_key_path(config_dir).is_file()
+    !is_reparse_or_symlink(config_dir).unwrap_or(true)
+        && is_regular_non_reparse_file(&ocr_key_path(config_dir))
 }
 
 /// 使用 Windows DPAPI（绑定当前登录用户）加密保存 OCR Vision API Key，绝不写入 SQLite 或明文备份。
@@ -470,8 +401,13 @@ pub fn save_ocr_api_key_for_origin(config_dir: &Path, origin: &str, plain: &str)
     let path = ocr_key_path(config_dir);
     let trimmed = plain.trim();
     if trimmed.is_empty() {
-        if path.exists() {
-            fs::remove_file(&path).map_err(|e| format!("清除 OCR API Key 失败: {e}"))?;
+        if is_reparse_or_symlink(config_dir)? || is_reparse_or_symlink(&path)? {
+            return Err("OCR API Key 路径包含符号链接或重解析点，已拒绝清除".into());
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("清除 OCR API Key 失败: {e}")),
         }
         return Ok(());
     }
@@ -489,23 +425,6 @@ pub fn save_ocr_api_key_for_origin(config_dir: &Path, origin: &str, plain: &str)
         .map_err(|e| format!("原子保存 OCR API Key 失败: {e}"))
 }
 
-fn atomic_replace_file(src: &Path, dest: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-    let a: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-    let b: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe {
-        MoveFileExW(
-            windows::core::PCWSTR(a.as_ptr()),
-            windows::core::PCWSTR(b.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    }
-    .map_err(|e| e.to_string())
-}
-
 const ORIGIN_CHANGED: &str = "Vision 接口地址已变更，请重新输入并保存 API Key";
 
 pub fn load_ocr_api_key_for_origin(config_dir: &Path, expected_origin: &str) -> Result<Zeroizing<String>, String> {
@@ -518,11 +437,15 @@ pub fn bind_legacy_key(config_dir: &Path, origin: &str) -> Result<(), String> {
 }
 
 fn read_key(config_dir: &Path, expected_origin: &str, allow_legacy: bool) -> Result<Zeroizing<String>, String> {
-    let path = ocr_key_path(config_dir);
-    if !path.is_file() {
-        return Ok(Zeroizing::new(String::new()));
+    if is_reparse_or_symlink(config_dir)? {
+        return Err("安全配置目录包含符号链接或重解析点".into());
     }
-    let encrypted = fs::read(&path).map_err(|e| format!("读取加密 OCR API Key 失败: {e}"))?;
+    let path = ocr_key_path(config_dir);
+    let Some(encrypted) =
+        read_regular_non_reparse_capped(&path, MAX_OCR_KEY_BYTES, "加密 OCR API Key")?
+    else {
+        return Ok(Zeroizing::new(String::new()));
+    };
     if encrypted.is_empty() {
         return Ok(Zeroizing::new(String::new()));
     }
@@ -573,6 +496,12 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
             &mut out_blob,
         )
         .map_err(|e| format!("DPAPI 加密失败: {e}"))?;
+        if out_blob.pbData.is_null() {
+            if out_blob.cbData == 0 {
+                return Ok(Vec::new());
+            }
+            return Err("DPAPI 加密返回空缓冲区".into());
+        }
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
         let _ = LocalFree(HLOCAL(out_blob.pbData.cast()));
         Ok(slice)
@@ -601,10 +530,18 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
             &mut out_blob,
         )
         .map_err(|e| format!("DPAPI 解密失败: {e}"))?;
-        let data = Zeroizing::new(
-            std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec(),
-        );
-        std::ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
+        if out_blob.pbData.is_null() {
+            if out_blob.cbData == 0 {
+                return Ok(Zeroizing::new(Vec::new()));
+            }
+            return Err("DPAPI 解密返回空缓冲区".into());
+        }
+        let len = out_blob.cbData as usize;
+        let data = Zeroizing::new(std::slice::from_raw_parts(out_blob.pbData, len).to_vec());
+        for idx in 0..len {
+            std::ptr::write_volatile(out_blob.pbData.add(idx), 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         let _ = LocalFree(HLOCAL(out_blob.pbData.cast()));
         Ok(data)
     }
@@ -622,49 +559,56 @@ pub fn contains_secret(text: &str) -> bool {
     let word=|c:u8| c.is_ascii_alphanumeric() || c==b'_';
     let token=|c:u8| word(c) || c==b'-';
     for i in 0..b.len() {
-        if i>0 && token(b[i-1]) { continue; }
-        let tail=&b[i..];
-        for (prefix,min) in [("ghp_",36),("gho_",36),("ghu_",36),("ghs_",36),("ghr_",36),("github_pat_",40),("sk-proj-",32),("sk-",32),("xoxb-",20),("xoxa-",20),("xoxp-",20),("xoxr-",20),("xoxs-",20)] {
-            if tail.starts_with(prefix.as_bytes()) {
-                let rest=&tail[prefix.len()..];
-                let n=rest.iter().take_while(|&&c| if prefix.starts_with("gh") { word(c) } else { token(c) }).count();
-                if n>=min && rest.get(n).is_none_or(|&c|!token(c)) { return true; }
+        let prev_is_token = i > 0 && token(b[i - 1]);
+        let prev_allows_key_prefix = i == 0 || !token(b[i - 1]) || matches!(b[i - 1], b'_' | b'-');
+        if prev_is_token && !prev_allows_key_prefix {
+            continue;
+        }
+        let tail = &b[i..];
+        if !prev_is_token {
+            for (prefix, min) in [("ghp_", 36), ("gho_", 36), ("ghu_", 36), ("ghs_", 36), ("ghr_", 36), ("github_pat_", 40), ("sk-proj-", 32), ("sk-", 32), ("xoxb-", 20), ("xoxa-", 20), ("xoxp-", 20), ("xoxr-", 20), ("xoxs-", 20)] {
+                if tail.starts_with(prefix.as_bytes()) {
+                    let rest = &tail[prefix.len()..];
+                    let n = rest.iter().take_while(|&&c| if prefix.starts_with("gh") { word(c) } else { token(c) }).count();
+                    if n >= min && rest.get(n).is_none_or(|&c| !token(c)) { return true; }
+                }
+            }
+            if tail.starts_with(b"AKIA") || tail.starts_with(b"ASIA") {
+                let n = tail[4..].iter().take_while(|&&c| c.is_ascii_uppercase() || c.is_ascii_digit()).count();
+                if n == 16 && tail.get(20).is_none_or(|&c| !token(c)) { return true; }
+            }
+            if tail.starts_with(b"eyJ") {
+                let n = tail.iter().take_while(|&&c| token(c) || c == b'.').count();
+                let mut parts = tail[..n].split(|&c| c == b'.');
+                if (0..3).all(|_| parts.next().is_some_and(|p| p.len() >= 8)) && parts.next().is_none() { return true; }
+            }
+            if tail.get(..6).is_some_and(|v| v.eq_ignore_ascii_case(b"bearer"))
+                && matches!(tail.get(6), Some(b' ' | b'\t'))
+            {
+                let n = tail[7..].trim_ascii_start().iter().take_while(|&&c| token(c) || b".~+/=".contains(&c)).count();
+                let header = b[..i].trim_ascii_end();
+                if n >= 24 || (n > 0 && header.len() >= 14 && header[header.len() - 14..].eq_ignore_ascii_case(b"authorization:")) {
+                    return true;
+                }
             }
         }
-        for prefix in ["api","access","refresh","secret"] {
-            if tail.len()<prefix.len() || !tail[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) { continue; }
-            let mut rest=&tail[prefix.len()..];
-            if rest.first().is_some_and(|c|matches!(c,b'_'|b'-')) { rest=&rest[1..]; }
-            if rest.len()>=6 && rest[..6].eq_ignore_ascii_case(b"token_") && rest[6..].iter().take_while(|&&c|token(c)).count()>=24 { return true; }
+        // 允许环境变量和 kebab-case 头前缀（如 OPENAI_API_KEY=...、x-api-key: ...）。
+        for prefix in ["api", "access", "refresh", "secret"] {
+            if tail.len() < prefix.len() || !tail[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) { continue; }
+            let mut rest = &tail[prefix.len()..];
+            if rest.first().is_some_and(|c| matches!(c, b'_' | b'-')) { rest = &rest[1..]; }
+            if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"token_") && rest[6..].iter().take_while(|&&c| token(c)).count() >= 24 { return true; }
         }
-        if tail.starts_with(b"AKIA") || tail.starts_with(b"ASIA") {
-            let n=tail[4..].iter().take_while(|&&c|c.is_ascii_uppercase() || c.is_ascii_digit()).count();
-            if n==16 && tail.get(20).is_none_or(|&c|!token(c)) { return true; }
-        }
-        if tail.starts_with(b"eyJ") {
-            let n=tail.iter().take_while(|&&c|token(c)||c==b'.').count();
-            let mut parts=tail[..n].split(|&c|c==b'.');
-            if (0..3).all(|_|parts.next().is_some_and(|p|p.len()>=8)) && parts.next().is_none() { return true; }
-        }
-        if tail.get(..6).is_some_and(|v| v.eq_ignore_ascii_case(b"bearer"))
-            && matches!(tail.get(6), Some(b' ' | b'\t'))
-        {
-            let n = tail[7..].trim_ascii_start().iter().take_while(|&&c| token(c) || b".~+/=".contains(&c)).count();
-            let header = b[..i].trim_ascii_end();
-            if n >= 24 || (n > 0 && header.len() >= 14 && header[header.len()-14..].eq_ignore_ascii_case(b"authorization:")) {
-                return true;
-            }
-        }
-        for key in ["api_key","secret_key","client_secret","access_token","refresh_token","auth_token","bearer"] {
-            if tail.len()<key.len() || !tail[..key.len()].iter().zip(key.bytes()).all(|(&a,c)|a.to_ascii_lowercase()==c || (c==b'_' && a==b'-')) { continue; }
-            let mut rest=&tail[key.len()..];
-            if rest.first().is_some_and(|&c|token(c)) { continue; }
-            if rest.first().is_some_and(|c|matches!(c,b'\''|b'"')) { rest=&rest[1..]; }
-            rest=rest.trim_ascii_start();
-            if !rest.first().is_some_and(|c|matches!(c,b':'|b'=')) { continue; }
-            rest=rest[1..].trim_ascii_start();
-            if rest.first().is_some_and(|c|matches!(c,b'\''|b'"')) { rest=&rest[1..]; }
-            if rest.iter().take_while(|&&c|token(c)||b".~+/=".contains(&c)).count()>=24 { return true; }
+        for key in ["api_key", "secret_key", "client_secret", "access_token", "refresh_token", "auth_token", "bearer"] {
+            if tail.len() < key.len() || !tail[..key.len()].iter().zip(key.bytes()).all(|(&a, c)| a.to_ascii_lowercase() == c || (c == b'_' && a == b'-')) { continue; }
+            let mut rest = &tail[key.len()..];
+            if rest.first().is_some_and(|&c| token(c)) { continue; }
+            if rest.first().is_some_and(|c| matches!(c, b'\'' | b'"')) { rest = &rest[1..]; }
+            rest = rest.trim_ascii_start();
+            if !rest.first().is_some_and(|c| matches!(c, b':' | b'=')) { continue; }
+            rest = rest[1..].trim_ascii_start();
+            if rest.first().is_some_and(|c| matches!(c, b'\'' | b'"')) { rest = &rest[1..]; }
+            if rest.iter().take_while(|&&c| token(c) || b".~+/=".contains(&c)).count() >= 24 { return true; }
         }
     }
     false
@@ -728,5 +672,34 @@ mod tests {
         assert!(contains_secret_in_payload("ok", Some(bytes), None));
         assert!(contains_secret_in_payload("ok", None, Some(bytes)));
         assert!(!contains_secret_in_payload("ok", Some(b""), None));
+    }
+
+    #[test]
+    fn env_prefixed_secrets_and_oversized_files() {
+        let val = "a".repeat(24);
+        for s in [
+            format!("OPENAI_API_KEY={val}"),
+            format!("AWS_SECRET_KEY={val}"),
+            format!("GITHUB_CLIENT_SECRET={val}"),
+            format!("OAUTH_ACCESS_TOKEN={val}"),
+            format!("SVC_AUTH_TOKEN={val}"),
+            format!("x-api-key: {val}"),
+            format!("MY_API_TOKEN_{val}"),
+        ] {
+            assert!(contains_secret(&s), "{s}");
+        }
+        for s in [
+            "OPENAI_API_KEY=short".to_string(),
+            format!("notapi_key={val}"),
+            format!("prefixghp_{}", "a".repeat(36)),
+            "xAKIA1234567890ABCDEF".to_string(),
+        ] {
+            assert!(!contains_secret(&s), "{s}");
+        }
+        let dir = crate::storage::tests::fixture().data_dir();
+        fs::write(ocr_key_path(&dir), vec![0u8; MAX_OCR_KEY_BYTES as usize + 1]).unwrap();
+        assert!(load_ocr_api_key_for_origin(&dir, "https://a:443").is_err());
+        fs::write(dir.join(MACHINE_POLICY_FILE), vec![0u8; MAX_POLICY_BYTES as usize + 1]).unwrap();
+        assert!(load_authoritative_machine_policy_with_anchor(&dir, &PolicyAnchorState::Unknown).is_err());
     }
 }

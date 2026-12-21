@@ -27,18 +27,25 @@ function Fetch-Verified([string]$Url, [string]$Dest, [string]$Sha256) {
         Remove-Item -LiteralPath $Dest -Force
     }
     $tmp = "$Dest.download"
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
+    $maxAttempts = 5
+    $lastError = $null
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
         try {
-            Write-Host "Downloading $(Split-Path -Leaf $Dest) (attempt $attempt/3)..."
+            Write-Host "Downloading $(Split-Path -Leaf $Dest) (attempt $attempt/$maxAttempts)..."
             Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 60
             $hash = Assert-Sha256 $tmp $Sha256
             Move-Item -LiteralPath $tmp -Destination $Dest -Force
             return $hash
         } catch {
+            $lastError = $_.Exception.Message
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-            if ($attempt -eq 3) { throw }
-            Start-Sleep -Seconds ($attempt * 3)
+            if ($attempt -eq $maxAttempts) {
+                throw "下载 OCR 资产失败（已重试 $maxAttempts 次）：$Url`n最后错误：$lastError`n请检查 runner 网络出口或 GitHub Actions 缓存状态。"
+            }
+            $delay = [math]::Min($attempt * 5, 20) + (Get-Random -Minimum 0 -Maximum 3)
+            Write-Warning "Download failed (attempt $attempt/$maxAttempts): $lastError; retrying in ${delay}s..."
+            Start-Sleep -Seconds $delay
         }
     }
 }

@@ -54,7 +54,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::clipboard;
 
 static WIN32_THREAD: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+static INGEST_THREAD: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static INGEST_STOP: AtomicBool = AtomicBool::new(false);
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_APP_TOGGLE: u32 = WM_APP + 2;
@@ -71,6 +73,7 @@ const HOTKEY_WAKE: i32=1001;
 const WM_APP_REBIND_HOTKEYS: u32=WM_APP+20;
 const WM_APP_RECORD_HOTKEY: u32=WM_APP+21;
 const WM_APP_DISMISS_TOOLTIP: u32=WM_APP+22;
+const WM_APP_REFRESH_TRAY: u32=WM_APP+23;
 static TOOLTIP_DISMISS_QUEUED: AtomicBool=AtomicBool::new(false);
 static WIN_V_ENABLED: AtomicBool=AtomicBool::new(true);
 static RECORDING_HOTKEY: AtomicBool=AtomicBool::new(false);
@@ -270,35 +273,38 @@ const MENU_CLEAR: usize = 2005;
 const MENU_EXIT: usize = 2006;
 const MENU_PAUSE_CAPTURE: usize = 2007;
 const MENU_ABOUT: usize = 2008;
-static CAPTURE_PAUSED: AtomicBool = AtomicBool::new(false);
-static MAINTENANCE_PAUSED: AtomicBool = AtomicBool::new(false);
+use crate::runtime_state::PAUSE;
 pub fn is_maintenance_paused() -> bool {
-    MAINTENANCE_PAUSED.load(Ordering::Acquire)
+    PAUSE.is_maintenance_paused()
 }
 pub fn is_capture_paused() -> bool {
-    CAPTURE_PAUSED.load(Ordering::Acquire) || MAINTENANCE_PAUSED.load(Ordering::Acquire)
+    PAUSE.is_capture_paused()
+}
+fn request_tray_refresh() {
+    let raw = HIDDEN_HWND.load(Ordering::Acquire);
+    if raw != 0 && !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut _), WM_APP_REFRESH_TRAY, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 pub fn set_capture_paused(paused: bool) {
-    CAPTURE_PAUSED.store(paused, Ordering::Release);
+    PAUSE.capture_paused.store(paused, Ordering::Release);
     let effective = is_capture_paused();
-    unsafe {
-        refresh_tray(HWND(HIDDEN_HWND.load(Ordering::Acquire) as *mut _));
-    }
+    request_tray_refresh();
     emit(WinEvent::CapturePausedChanged(effective));
 }
 pub fn set_maintenance_paused(paused: bool) {
-    MAINTENANCE_PAUSED.store(paused, Ordering::Release);
+    PAUSE.maintenance_paused.store(paused, Ordering::Release);
     let effective = is_capture_paused();
-    unsafe {
-        refresh_tray(HWND(HIDDEN_HWND.load(Ordering::Acquire) as *mut _));
-    }
+    request_tray_refresh();
     emit(WinEvent::CapturePausedChanged(effective));
 }
 pub fn toggle_user_capture_paused() {
     if is_maintenance_paused() {
         return;
     }
-    set_capture_paused(!CAPTURE_PAUSED.load(Ordering::Acquire));
+    set_capture_paused(!PAUSE.capture_paused.load(Ordering::Acquire));
 }
 
 const RUN_REG_PATH: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -356,7 +362,17 @@ fn remember_external(hwnd: HWND) {
         let mut class = [0u16; 256];
         let len = GetClassNameW(hwnd, &mut class);
         let name = String::from_utf16_lossy(&class[..len.max(0) as usize]);
-        if ["Shell_TrayWnd", "NotifyIconOverflowWindow", "Progman", "WorkerW"].contains(&name.as_str()) { return; }
+        if [
+            "Shell_TrayWnd",
+            "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland",
+            "Progman",
+            "WorkerW",
+        ]
+        .contains(&name.as_str())
+        {
+            return;
+        }
         LAST_EXTERNAL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     }
 }
@@ -412,7 +428,19 @@ pub fn focus_search_window() {
     if let Some(hwnd) = find_ui_hwnd() {
         unsafe {
             let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE.0 as i32));
+            let new_style = style & !(WS_EX_NOACTIVATE.0 as i32);
+            if new_style != style {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, new_style);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND(ptr::null_mut()),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
         }
         PANEL_NOACTIVATE.store(false, Ordering::Relaxed);
         request_mouse_hook_sync();
@@ -563,6 +591,32 @@ unsafe fn create_custom_tray_icon() -> (HICON, bool) {
     }
 }
 
+fn run_ingest_loop(
+    rx: &mpsc::Receiver<()>,
+    pending_bits: &AtomicU32,
+    stop: &AtomicBool,
+    mut on_event: impl FnMut(WinEvent),
+) {
+    while rx.recv().is_ok() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let pending = pending_bits.swap(0, Ordering::AcqRel);
+        if pending & 2 != 0 && !stop.load(Ordering::Acquire) {
+            on_event(WinEvent::ClearUnpinned);
+        }
+        if pending & 4 != 0 && !stop.load(Ordering::Acquire) {
+            on_event(WinEvent::PruneHistory);
+        }
+        if pending & 1 != 0 && !stop.load(Ordering::Acquire) && !clipboard::take_ignore_next_update() {
+            on_event(WinEvent::ClipboardChanged);
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+    }
+}
+
 /// 启动专用 Win32 消息循环线程：统一承载剪贴板监听、Win+V 接管、Alt+C 兜底、失焦钩子与托盘
 pub fn start_win_service<F>(on_event: F)
 where
@@ -570,27 +624,20 @@ where
 {
     remember_external(unsafe { GetForegroundWindow() });
     let _ = EVENT_CB.set(Box::new(on_event));
+    INGEST_STOP.store(false, Ordering::SeqCst);
     let (tx, rx) = mpsc::sync_channel(1);
     let _ = INGEST_WAKE.set(tx);
-    thread::Builder::new()
+    let ingest_handle = thread::Builder::new()
         .name("litepaste-ingest".into())
         .spawn(move || {
-            while rx.recv().is_ok() {
-                let pending = INGEST_PENDING.swap(0, Ordering::AcqRel);
+            run_ingest_loop(&rx, &INGEST_PENDING, &INGEST_STOP, |ev| {
                 if let Some(cb) = EVENT_CB.get() {
-                    if pending & 2 != 0 {
-                        cb(WinEvent::ClearUnpinned);
-                    }
-                    if pending & 4 != 0 {
-                        cb(WinEvent::PruneHistory);
-                    }
-                    if pending & 1 != 0 && !clipboard::take_ignore_next_update() {
-                        cb(WinEvent::ClipboardChanged);
-                    }
+                    cb(ev);
                 }
-            }
+            });
         })
         .expect("启动剪贴板采集线程失败");
+    *INGEST_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(ingest_handle);
     request_prune_history();
     emit(WinEvent::ClipboardChanged);
 
@@ -600,12 +647,16 @@ where
             run_win32_loop();
         })
         .expect("启动 Win32 后台监听线程失败");
-    *WIN32_THREAD.lock().unwrap() = Some(handle);
+    *WIN32_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
 }
 
 /// 通知 Win32 后台线程优雅清理钩子与托盘图标并退出
 pub fn request_shutdown() {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    INGEST_STOP.store(true, Ordering::SeqCst);
+    if let Some(tx) = INGEST_WAKE.get() {
+        let _ = tx.try_send(());
+    }
     let raw = HIDDEN_HWND.load(Ordering::SeqCst);
     if raw != 0 {
         unsafe {
@@ -614,16 +665,21 @@ pub fn request_shutdown() {
     }
 }
 
-pub fn shutdown_win_service() {
-    request_shutdown();
-    let handle = WIN32_THREAD.lock().unwrap().take();
+fn join_service_thread(slot: &Mutex<Option<thread::JoinHandle<()>>>) {
+    let handle = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(handle) = handle {
         if handle.thread().id() != thread::current().id() {
             let _ = handle.join();
         } else {
-            *WIN32_THREAD.lock().unwrap() = Some(handle);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         }
     }
+}
+
+pub fn shutdown_win_service() {
+    request_shutdown();
+    join_service_thread(&WIN32_THREAD);
+    join_service_thread(&INGEST_THREAD);
 }
 
 /// 主动裁剪进程工作集，降低后台托盘常驻内存占用
@@ -763,11 +819,11 @@ pub fn set_ui_window_size(width: i32, height: i32) {
 
 /// 为 Slint 无边框浮窗应用 Win11 原生圆角、置顶、任务栏显示开关并激活前台焦点
 pub fn style_and_focus_ui_window(show_taskbar_icon: bool, activate: bool) {
-    PANEL_NOACTIVATE.store(!activate, Ordering::Relaxed);
-    request_mouse_hook_sync();
     let Some(hwnd) = find_ui_hwnd() else {
         return;
     };
+    PANEL_NOACTIVATE.store(!activate, Ordering::Relaxed);
+    request_mouse_hook_sync();
     unsafe {
         // 1. Win11 原生圆角与阴影
         let corner = DWMWCP_ROUND;
@@ -1087,6 +1143,14 @@ unsafe fn run_win32_loop() {
         HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0),
         b'X' as u32,
     ).is_ok();
+    SETTINGS_COMBO.store(
+        if settings_registered {
+            Hotkey { modifiers: crate::shortcuts::MOD_ALT, key: b'X' as u32 }.encode()
+        } else {
+            0
+        },
+        Ordering::Relaxed,
+    );
     let _ = HOTKEY_CONFIG.set(Mutex::new(("Win+V".into(), if settings_registered { "Alt+X".into() } else { String::new() }, String::new())));
 
     // 3. 安装低级键盘钩子接管 Win + V
@@ -1111,9 +1175,9 @@ unsafe fn run_win32_loop() {
     let nid = build_tray_data(hwnd, tray_icon, &health_snapshot().wake_hotkey);
     TRAY_ICON_OK.store(Shell_NotifyIconW(NIM_ADD, &nid).as_bool(), Ordering::Relaxed);
 
-    // 6. 运行标准 Win32 消息泵
+    // 6. 运行标准 Win32 消息泵（GetMessageW 返回 -1 表示错误，必须退出避免死循环）
     let mut msg = MSG::default();
-    while GetMessageW(&mut msg, HWND(ptr::null_mut()), 0, 0).as_bool() {
+    while GetMessageW(&mut msg, HWND(ptr::null_mut()), 0, 0).0 > 0 {
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -1136,6 +1200,7 @@ unsafe fn run_win32_loop() {
     }
     let _ = UnregisterHotKey(hwnd, HOTKEY_ALT_X);
     let _ = UnregisterHotKey(hwnd, HOTKEY_WAKE);
+    let _ = UnregisterHotKey(hwnd, HOTKEY_PAUSE);
     let _ = RemoveClipboardFormatListener(hwnd);
     HIDDEN_HWND.store(0, Ordering::SeqCst);
     TRAY_ICON.store(0, Ordering::Relaxed);
@@ -1349,6 +1414,10 @@ unsafe extern "system" fn wnd_proc(
             emit(WinEvent::DismissTooltip);
             LRESULT(0)
         }
+        WM_APP_REFRESH_TRAY => {
+            refresh_tray(hwnd);
+            LRESULT(0)
+        }
         WM_APP_SYNC_MOUSE_HOOK => { sync_mouse_hook(); LRESULT(0) }
         windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE => { emit(WinEvent::SystemThemeChanged(is_system_dark_mode())); LRESULT(0) }
         WM_APP_NAVIGATE => { emit(WinEvent::Navigate(wparam.0 as u32)); LRESULT(0) }
@@ -1454,8 +1523,12 @@ unsafe extern "system" fn wnd_proc(
                 MENU_PAUSE_CAPTURE => toggle_user_capture_paused(),
                 MENU_IMPORT => emit(WinEvent::ImportEcoPaste),
                 MENU_AUTOSTART => {
-                    if let Ok(enabled) = toggle_autostart() {
-                        emit(WinEvent::AutostartChanged(enabled));
+                    match toggle_autostart() {
+                        Ok(enabled) => emit(WinEvent::AutostartChanged(enabled)),
+                        Err(_) => {
+                            crate::diagnostics::event("win_hooks", "autostart", "failed", 1);
+                            emit(WinEvent::AutostartChanged(is_autostart_enabled()));
+                        }
                     }
                 }
                 MENU_CLEAR => emit(WinEvent::ClearUnpinned),
@@ -1530,6 +1603,24 @@ pub fn is_system_dark_mode() -> bool {
         let status=RegQueryValueExW(key,w!("AppsUseLightTheme"),None,Some(&mut kind),Some(&mut value as *mut u32 as *mut u8),Some(&mut len));
         let _=RegCloseKey(key);
         status.is_err() || kind!=windows::Win32::System::Registry::REG_DWORD || len!=4 || value==0
+    }
+}
+
+/// 查询 Windows 系统“客户端区域动画”开关；关闭时启用减少动效模式。
+pub fn is_reduced_motion_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut anim = BOOL(0);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut anim as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && anim.0 == 0
     }
 }
 
@@ -1715,5 +1806,31 @@ mod tests {
         assert_eq!(consume_v_event(&state, WM_KEYUP, false, false), 0);
         assert_eq!(consume_v_event(&state, WM_KEYDOWN, true, true), 0);
         assert_eq!(consume_v_event(&state, WM_SYSKEYDOWN, true, false), 2);
+    }
+
+    #[test]
+    fn ingest_stop_signal_joins_worker_and_settings_combo_matches_parse() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let pending = AtomicU32::new(6);
+        let stop = AtomicBool::new(true);
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let handle = thread::spawn(move || {
+            run_ingest_loop(&rx, &pending, &stop, move |ev| {
+                seen.lock().unwrap().push(matches!(ev, WinEvent::ClearUnpinned));
+            });
+        });
+        tx.try_send(()).unwrap();
+        handle.join().unwrap();
+        assert!(events.lock().unwrap().is_empty());
+        assert_eq!(
+            Hotkey { modifiers: crate::shortcuts::MOD_ALT, key: b'X' as u32 }.encode(),
+            parse_hotkey("Alt+X").unwrap().encode()
+        );
+    }
+
+    #[test]
+    fn reduced_motion_query_runs_without_panic() {
+        let _ = is_reduced_motion_enabled();
     }
 }

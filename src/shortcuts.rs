@@ -317,7 +317,8 @@ pub fn is_hook_panel_nav_key(vk: u32, ctrl: bool, shift: bool, alt: bool, win: b
     }
     let mods = (alt as u32) | ((ctrl as u32) << 1) | ((shift as u32) << 2);
     // 1. 系统固定导航与菜单快捷键
-    if reserved_panel_conflict(KeyCombo { modifiers: mods, key: vk }).is_some() {
+    if (mods == 0 && matches!(vk, 0x21..=0x24))
+        || reserved_panel_conflict(KeyCombo { modifiers: mods, key: vk }).is_some() {
         return true;
     }
     // 2. 兼容预览别名（预览绑定为 Space 时的 Ctrl+Space / Alt+P，以及删除绑定为 Delete 时的 Ctrl+Backspace）

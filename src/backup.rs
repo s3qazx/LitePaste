@@ -1,7 +1,12 @@
 use std::fs::{self,File};
 use std::io::{Read,Write,BufReader,BufWriter};
 use std::path::{Path,PathBuf};
-use std::sync::{Mutex,atomic::{AtomicU64,Ordering}};
+use std::sync::atomic::{AtomicU64,Ordering};
+#[cfg(test)]
+use std::sync::Mutex;
+use crate::fs_guard::*;
+pub(crate) use crate::fs_guard::clean_local_path;
+use crate::runtime_state::HEAVY_LOCK;
 use argon2::{Algorithm,Argon2,Params,Version};
 use chacha20poly1305::{XChaCha20Poly1305,XNonce,KeyInit,aead::AeadInPlace};
 use zeroize::Zeroizing;
@@ -14,8 +19,8 @@ const DATA_ROOT_PENDING_FILE: &str = "data_root.pending.dpapi";
 pub(crate) const DATA_ROOT_VOLUME_FILE: &str = "data_root.volume.dpapi";
 const DATA_ROOT_POINTER_FILE: &str = "data_root.txt";
 
-pub static HEAVY_LOCK: Mutex<()> = Mutex::new(());
-const MAGIC: &[u8;12]=b"LPBACKUP0001";
+const MAGIC_V1: &[u8;12]=b"LPBACKUP0001";
+const MAGIC: &[u8;12]=b"LPBACKUP0002";
 const FRAME: usize=65536;
 const INTEGRITY: &str="备份密码错误或文件已损坏";
 static NEXT: AtomicU64=AtomicU64::new(0);
@@ -30,11 +35,96 @@ impl TempDir {
         loop {let p=parent.join(format!(".litepaste-stage-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));match fs::create_dir(&p) {Ok(())=>return Ok(p),Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>continue,Err(e)=>return Err(error(e))}}
     }
 }
-impl Drop for TempDir {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
-fn random<const N:usize>() -> Result<[u8;N],String> {
-    use windows::Win32::Security::Cryptography::{BCryptGenRandom,BCRYPT_ALG_HANDLE,BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-    let mut b=[0;N];unsafe {BCryptGenRandom(BCRYPT_ALG_HANDLE::default(),&mut b,BCRYPT_USE_SYSTEM_PREFERRED_RNG)}.ok().map_err(error)?;Ok(b)
+fn cleanup_stage(path: &Path, directory: bool) {
+    for delay in [0, 25, 100] {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        let result = if directory { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+        match result {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => crate::diagnostics::event("backup", "cleanup", "stage_busy", delay as i64),
+        }
+    }
 }
+
+impl Drop for TempDir {
+    fn drop(&mut self) { cleanup_stage(&self.0, true); }
+}
+
+fn validate_stage_parent(parent: &Path) -> Result<(), String> {
+    if !parent.is_absolute() || is_unc_like(parent) || parent.components().any(|c| c == std::path::Component::ParentDir) {
+        return Err("备份暂存目录须为本地绝对路径".into());
+    }
+    for ancestor in parent.ancestors() {
+        ensure_dir_not_reparse(ancestor, "备份暂存目录")?;
+    }
+    Ok(())
+}
+
+fn logon_sid() -> Result<String, String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation,
+        TOKEN_GROUPS, TOKEN_QUERY, TokenLogonSid};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // TokenLogonSid 返回单个登录 SID。缓冲区按指针对齐，超长或缺失时拒绝暂存。
+    let mut buffer = [0usize; 64];
+    let mut len = 0;
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(error)?;
+        let result = GetTokenInformation(token, TokenLogonSid, Some(buffer.as_mut_ptr().cast()),
+            std::mem::size_of_val(&buffer) as u32, &mut len);
+        let _ = CloseHandle(token);
+        result.map_err(error)?;
+        let groups = &*buffer.as_ptr().cast::<TOKEN_GROUPS>();
+        if groups.GroupCount != 1 { return Err("无法确认当前登录会话".into()); }
+        let mut sid = windows::core::PWSTR::null();
+        ConvertSidToStringSidW(groups.Groups[0].Sid, &mut sid).map_err(error)?;
+        let value = sid.to_string().map_err(error);
+        let _ = LocalFree(HLOCAL(sid.0.cast()));
+        value
+    }
+}
+
+fn private_stage() -> Result<TempDir, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::{Authorization::*, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+    let parent = std::env::temp_dir();
+    validate_stage_parent(&parent)?;
+    let volume = parent.ancestors().last().ok_or("无法确认临时目录所在卷")?;
+    let mut flags = 0;
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetVolumeInformationW(
+            &windows::core::HSTRING::from(volume.as_os_str()), None, None, None, Some(&mut flags), None,
+        ).map_err(error)?;
+    }
+    if flags & windows::Win32::System::SystemServices::FILE_PERSISTENT_ACLS == 0 {
+        return Err("临时目录所在卷不支持访问权限保护".into());
+    }
+    let path = parent.join(format!("litepaste-{}", hex(&random::<16>()?)));
+    let name = windows::core::HSTRING::from(path.as_os_str());
+    // 在创建时设置受保护的 DACL，文件和子目录仅继承当前登录会话与 SYSTEM 的访问权。
+    let acl = windows::core::HSTRING::from(format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)", logon_sid()?));
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &acl, SDDL_REVISION_1, &mut sd, None,
+        ).map_err(error)?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let result = CreateDirectoryW(&name, Some(&sa));
+        let _ = LocalFree(HLOCAL(sd.0));
+        result.map_err(error)?;
+    }
+    let temp = TempDir(path);
+    ensure_dir_not_reparse(&temp.0, "备份私有暂存目录")?;
+    Ok(temp)
+}
+fn random<const N:usize>() -> Result<[u8;N],String> { crate::fs_guard::random_bytes::<N>() }
 fn hex(b:&[u8])->String {b.iter().map(|v|format!("{v:02x}")).collect()}
 fn unhex<const N:usize>(s:&str)->Result<[u8;N],String> {if s.len()!=N*2||!s.is_ascii(){return Err(INTEGRITY.into());}let mut b=[0;N];for (i,v) in b.iter_mut().enumerate(){*v=u8::from_str_radix(&s[i*2..i*2+2],16).map_err(|_|INTEGRITY)?;}Ok(b)}
 fn derive(password:&str,salt:&[u8])->Result<Zeroizing<[u8;32]>,String> {
@@ -45,19 +135,34 @@ fn derive(password:&str,salt:&[u8])->Result<Zeroizing<[u8;32]>,String> {
     Ok(key)
 }
 fn nonce(prefix:&[u8;16],index:u64)->[u8;24] {let mut n=[0;24];n[..16].copy_from_slice(prefix);n[16..].copy_from_slice(&index.to_le_bytes());n}
-fn aad(index:u64,final_frame:bool)->[u8;9] {let mut a=[0;9];a[..8].copy_from_slice(&index.to_le_bytes());a[8]=final_frame as u8;a}
-fn encrypt(src:&Path,dest:&Path,password:&str)->Result<(),String> {
+fn aad_v1(index:u64,final_frame:bool)->[u8;9] {let mut a=[0;9];a[..8].copy_from_slice(&index.to_le_bytes());a[8]=final_frame as u8;a}
+fn header_digest(magic:&[u8;12],header:&[u8])->[u8;32] {
+    let mut h=Sha256::new();
+    h.update(magic);
+    h.update((header.len() as u32).to_le_bytes());
+    h.update(header);
+    h.finalize().into()
+}
+fn aad_v2(header_hash:&[u8;32],index:u64,final_frame:bool)->[u8;41] {
+    let mut a=[0;41];
+    a[..32].copy_from_slice(header_hash);
+    a[32..40].copy_from_slice(&index.to_le_bytes());
+    a[40]=final_frame as u8;
+    a
+}
+fn encrypt(src:&Path,dest:&mut File,password:&str)->Result<(),String> {
     let salt=random::<16>()?;let prefix=random::<16>()?;let key=derive(password,&salt)?;
     let cipher=XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(error)?;
     let header=serde_json::json!({"kdf":{"memory_kib":19456,"time_cost":2,"parallelism":1,"salt_hex":hex(&salt)},"base_nonce_hex":hex(&prefix)}).to_string();
-    let mut input=BufReader::new(File::open(src).map_err(error)?);let mut out=BufWriter::new(File::create(dest).map_err(error)?);
+    let header_hash=header_digest(MAGIC,header.as_bytes());
+    let mut input=BufReader::new(File::open(src).map_err(error)?);let mut out=BufWriter::new(dest);
     out.write_all(MAGIC).map_err(error)?;out.write_all(&(header.len() as u32).to_le_bytes()).map_err(error)?;out.write_all(header.as_bytes()).map_err(error)?;
     let mut buffer=Zeroizing::new(Vec::with_capacity(FRAME+16));let mut index=0;
     loop {
         buffer.resize(FRAME,0);let mut n=0;
         while n<FRAME {let read=input.read(&mut buffer[n..]).map_err(error)?;if read==0 {break;}n+=read;}
         buffer.truncate(n);let final_frame=n==0;
-        cipher.encrypt_in_place(XNonce::from_slice(&nonce(&prefix,index)),&aad(index,final_frame),&mut *buffer).map_err(|_|INTEGRITY)?;
+        cipher.encrypt_in_place(XNonce::from_slice(&nonce(&prefix,index)),&aad_v2(&header_hash,index,final_frame),&mut *buffer).map_err(|_|INTEGRITY)?;
         out.write_all(&(buffer.len() as u32).to_le_bytes()).map_err(error)?;out.write_all(&buffer).map_err(error)?;
         if final_frame {break;}index=index.checked_add(1).ok_or(INTEGRITY)?;
     }
@@ -65,9 +170,10 @@ fn encrypt(src:&Path,dest:&Path,password:&str)->Result<(),String> {
 }
 fn decrypt(src:&Path,dest:&Path,password:&str)->Result<(),String> {
     let mut input=BufReader::new(File::open(src).map_err(error)?);let mut magic=[0;12];input.read_exact(&mut magic).map_err(|_|INTEGRITY)?;
-    if &magic!=MAGIC {return Err(INTEGRITY.into());}
+    let auth_header=if &magic==MAGIC {true} else if &magic==MAGIC_V1 {false} else {return Err(INTEGRITY.into());};
     let mut len=[0;4];input.read_exact(&mut len).map_err(|_|INTEGRITY)?;let n=u32::from_le_bytes(len) as usize;
     if n>4096 {return Err(INTEGRITY.into());}let mut header=vec![0;n];input.read_exact(&mut header).map_err(|_|INTEGRITY)?;
+    let header_hash=header_digest(&magic,&header);
     let h:serde_json::Value=serde_json::from_slice(&header).map_err(|_|INTEGRITY)?;
     if h["kdf"]["memory_kib"]!=19456||h["kdf"]["time_cost"]!=2||h["kdf"]["parallelism"]!=1 {return Err(INTEGRITY.into());}
     let salt=unhex::<16>(h["kdf"]["salt_hex"].as_str().ok_or(INTEGRITY)?)?;let prefix=unhex::<16>(h["base_nonce_hex"].as_str().ok_or(INTEGRITY)?)?;
@@ -77,7 +183,12 @@ fn decrypt(src:&Path,dest:&Path,password:&str)->Result<(),String> {
         input.read_exact(&mut len).map_err(|_|INTEGRITY)?;let n=u32::from_le_bytes(len) as usize;
         if !(16..=FRAME+16).contains(&n) {return Err(INTEGRITY.into());}let final_frame=n==16;
         buffer.resize(n,0);input.read_exact(&mut buffer).map_err(|_|INTEGRITY)?;
-        cipher.decrypt_in_place(XNonce::from_slice(&nonce(&prefix,index)),&aad(index,final_frame),&mut *buffer).map_err(|_|INTEGRITY)?;
+        let res=if auth_header {
+            cipher.decrypt_in_place(XNonce::from_slice(&nonce(&prefix,index)),&aad_v2(&header_hash,index,final_frame),&mut *buffer)
+        } else {
+            cipher.decrypt_in_place(XNonce::from_slice(&nonce(&prefix,index)),&aad_v1(index,final_frame),&mut *buffer)
+        };
+        res.map_err(|_|INTEGRITY)?;
         out.write_all(&buffer).map_err(error)?;
         if final_frame {let mut trailing=[0];if input.read(&mut trailing).map_err(error)?!=0 {return Err(INTEGRITY.into());}break;}
         index=index.checked_add(1).ok_or(INTEGRITY)?;
@@ -89,6 +200,7 @@ fn copy_verified_archive_tree(
     dest: &Path,
     is_images: bool,
     mut rollback: Option<&mut RelocateRollbackGuard>,
+    referenced_images: Option<&std::collections::HashSet<String>>,
 ) -> Result<(), String> {
     if dest.exists() {
         ensure_dir_not_reparse(dest, "目标资源目录")?;
@@ -117,6 +229,9 @@ fn copy_verified_archive_tree(
         };
         if !valid_managed {
             return Err(format!("备份包含非受管命名的资源文件 ({fname_str})"));
+        }
+        if is_images && referenced_images.is_some_and(|names| !names.contains(&fname_str.to_ascii_lowercase())) {
+            continue;
         }
         let (src_len, src_hash) = sha256_file(&entry_path)?;
         let target = dest.join(&fname);
@@ -186,18 +301,61 @@ fn remap_paths(conn:&Connection, root:&Path, unpacked:&Path)->Result<(),String> 
     tx.execute("UPDATE clips SET hash_ver=1 WHERE kind='files'",[]).map_err(error)?;
     tx.commit().map_err(error)
 }
-fn replace_file(src:&Path,dest:&Path)->Result<(),String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{MoveFileExW,MOVEFILE_REPLACE_EXISTING,MOVEFILE_WRITE_THROUGH};
-    let a:Vec<u16>=src.as_os_str().encode_wide().chain(Some(0)).collect();let b:Vec<u16>=dest.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe {MoveFileExW(windows::core::PCWSTR(a.as_ptr()),windows::core::PCWSTR(b.as_ptr()),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)}.map_err(error)
+fn is_dest_inside_data_root(dest: &Path, data_root: &Path) -> bool {
+    let (Some(Ok(dest_parent)), Ok(data_canon)) = (dest.parent().map(Path::canonicalize), data_root.canonicalize()) else {
+        return false;
+    };
+    dest_parent.starts_with(&data_canon)
 }
-fn move_file_no_overwrite(src:&Path,dest:&Path)->Result<(),String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{MoveFileExW,MOVEFILE_WRITE_THROUGH};
-    let a:Vec<u16>=src.as_os_str().encode_wide().chain(Some(0)).collect();let b:Vec<u16>=dest.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe {MoveFileExW(windows::core::PCWSTR(a.as_ptr()),windows::core::PCWSTR(b.as_ptr()),MOVEFILE_WRITE_THROUGH)}.map_err(error)
+
+#[allow(dead_code)]
+fn sweep_stale_private_stages_in(parent: &Path, max_age: std::time::Duration) -> usize {
+    if is_reparse_or_symlink(parent).unwrap_or(true) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(parent) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(hex_part) = name.strip_prefix("litepaste-") else {
+            continue;
+        };
+        if hex_part.len() != 32 || !hex_part.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            continue;
+        }
+        if is_reparse_or_symlink(&path).unwrap_or(true) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| mtime.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if meta.is_dir() && stale && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
+
+/// 仅回收 `%TEMP%` 下命名严格匹配 `litepaste-<32hex>`、非重解析且修改时间超过 `max_age` 的遗留暂存目录。
+#[allow(dead_code)]
+pub(crate) fn sweep_stale_private_stages(max_age: std::time::Duration) -> usize {
+    let parent = std::env::temp_dir();
+    if validate_stage_parent(&parent).is_err() {
+        return 0;
+    }
+    sweep_stale_private_stages_in(&parent, max_age)
+}
+
 pub fn export(storage:&Storage,dest:&Path,password:Zeroizing<String>)->Result<(),String> {
     let _files=storage.file_gate.lock().map_err(error)?;
     let data_root = storage.data_dir();
@@ -205,14 +363,17 @@ pub fn export(storage:&Storage,dest:&Path,password:Zeroizing<String>)->Result<()
         let conn = storage.conn.lock().map_err(error)?;
         sweep_pending_orphan_assets(&conn, &data_root, false)?;
     }
-    retry_cleanup(&data_root);
-    if dest.parent().and_then(|p|p.canonicalize().ok()).is_some_and(|p|p.starts_with(data_root.canonicalize().unwrap_or_default())) {return Err("请将备份保存到数据目录之外".into());}
-    let temp=TempDir::new(dest.parent().ok_or("备份目标目录无效")?)?;let db=temp.0.join("snapshot.db");snapshot(storage,&db)?;
+    retry_cleanup(&data_root, !storage.is_custom_data_dir());
+    if is_dest_inside_data_root(dest, &data_root) {return Err("请将备份保存到数据目录之外".into());}
+    let parent = dest.parent().ok_or("备份目标目录无效")?;
+    validate_stage_parent(parent)?;
+    if is_reparse_or_symlink(dest)? { return Err("备份目标不能是重解析点".into()); }
+    let temp=private_stage()?;let db=temp.0.join("snapshot.db");snapshot(storage,&db)?;
     let conn=Connection::open(&db).map_err(error)?;
-    // 导出快照绝不打包或外泄待物理擦除的敏感截图墓碑（deleted_at = 1）与本机认证令牌
+    // 导出快照绝不打包或外泄待物理擦除的敏感截图墓碑（deleted_at = 1）与本机认证令牌/历史执行路径备份
     conn.execute("DELETE FROM clips WHERE deleted_at = 1", []).map_err(error)?;
     conn.execute(
-        "DELETE FROM settings WHERE key IN ('machine_db_id', 'machine_settings_mac', ?1, ?2, ?3)",
+        "DELETE FROM settings WHERE key IN ('machine_db_id', 'machine_settings_mac', 'legacy_custom_exec_backup', ?1, ?2, ?3)",
         [crate::secrets::POLICY_DB_INSTANCE_KEY, crate::secrets::POLICY_TX_ANCHOR_KEY, RELOC_TX_ANCHOR_KEY],
     )
     .map_err(error)?;
@@ -221,7 +382,7 @@ pub fn export(storage:&Storage,dest:&Path,password:Zeroizing<String>)->Result<()
     let mut written=std::collections::HashSet::new();
     let mut entries = 0usize;
     let mut remaining = MAX_TOTAL;
-    let cfg_dir = storage.config_dir.as_deref();
+    let cfg_dir = storage.paths.config_dir.as_deref();
     for column in ["image_path","thumb_path","source_exe"] {
         let mut stmt=conn.prepare(&format!("SELECT id,{column} FROM clips WHERE {column}!=''")).map_err(error)?;let mut rows=stmt.query([]).map_err(error)?;
         while let Some(row)=rows.next().map_err(error)? {
@@ -276,14 +437,24 @@ pub fn export(storage:&Storage,dest:&Path,password:Zeroizing<String>)->Result<()
     let manifest_bytes = br#"{"format":1,"application":"LitePaste"}"#;
     entries += 2;
     check_archive_size(entries, None)?;
+    let options = options.compression_method(zip::CompressionMethod::Deflated);
     zip.start_file("manifest.json",options).map_err(error)?;
     copy_entry(&mut &manifest_bytes[..],&mut zip,&mut remaining)?;
     zip.start_file("db/litepaste.db",options).map_err(error)?;
     copy_entry(&mut File::open(db).map_err(error)?,&mut zip,&mut remaining)?;
     zip.finish().map_err(error)?.flush().map_err(error)?;
-    let complete=temp.0.join("complete.lpbackup");if password.is_empty(){fs::rename(&zip_path,&complete).map_err(error)?;}else{encrypt(&zip_path,&complete,&password)?;}
-    // 只在全部写入成功后替换用户选择的备份文件。
-    replace_file(&complete,dest)
+    let complete = parent.join(format!(".litepaste-{}.tmp", hex(&random::<16>()?)));
+    let mut output = File::create_new(&complete).map_err(error)?;
+    let result = (move || {
+        if password.is_empty() {
+            std::io::copy(&mut File::open(zip_path).map_err(error)?, &mut output).map_err(error)?;
+        } else {
+            encrypt(&zip_path, &mut output, &password)?;
+        }
+        output.sync_all().map_err(error)
+    })().and_then(|_| replace_file(&complete, dest));
+    if result.is_err() { cleanup_stage(&complete, false); }
+    result
 }
 const MAX_ENTRY: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 2 * 1024 * 1024 * 1024;
@@ -334,6 +505,14 @@ fn unpack(src:&Path,password:&str,temp:&Path)->Result<PathBuf,String> {
     let manifest:serde_json::Value=serde_json::from_reader(File::open(root.join("manifest.json")).map_err(error)?.take(8192)).map_err(error)?;
     if manifest["format"]!=1||manifest["application"]!="LitePaste" {return Err("不支持的备份格式".into());}
     let conn=Connection::open_with_flags(root.join("db/litepaste.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(error)?;
+    // 在执行 PRAGMA quick_check 前先拒绝未知表、异常 FTS、视图及非白名单触发器。
+    let safe_schema: bool = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' OR
+            (type='trigger' AND (tbl_name!='clips' OR name NOT IN
+                ('clips_ai','clips_ad','clips_au','clips_payload_delete'))))
+         AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='clips')",
+        [], |r|r.get(0)).map_err(error)?;
+    if !safe_schema || has_unknown_user_tables(&conn)? { return Err(INTEGRITY.into()); }
     let check:String=conn.query_row("PRAGMA quick_check",[],|r|r.get(0)).map_err(error)?;if check!="ok"{return Err(INTEGRITY.into());}drop(conn);
     fs::rename(root.join("db/litepaste.db"),root.join("litepaste.db")).map_err(error)?;
     // 在临时目录完成旧版本迁移，不改动当前数据库。
@@ -353,12 +532,7 @@ fn unpack(src:&Path,password:&str,temp:&Path)->Result<PathBuf,String> {
 }
 #[derive(Clone,Copy)] pub enum RestoreMode { Merge, Overwrite }
 pub fn restore(storage:&Storage,src:&Path,password:Zeroizing<String>,mode:RestoreMode)->Result<(),String> {
-    #[cfg(not(test))]
-    let bootstrap = Storage::bootstrap_dir()?;
-    // 测试恢复不能裁决用户实际引导目录中的迁移日志。
-    #[cfg(test)]
-    let bootstrap = storage.data_dir();
-    restore_at(storage, src, password, mode, &bootstrap)
+    restore_at(storage, src, password, mode, &storage.paths.bootstrap)
 }
 
 fn restore_at(
@@ -369,7 +543,7 @@ fn restore_at(
     }
     let _files = storage.file_gate.lock().map_err(error)?;
     if relocation_pending(bootstrap) {
-        let cfg = storage.config_dir.clone().or_else(|| Storage::app_config_dir().ok());
+        let cfg = storage.paths.config_dir.clone();
         let conn = storage.conn.lock().map_err(error)?;
         let recovery = reconcile_relocation_with_conn(
             bootstrap, cfg.as_deref(), Some(&conn), RelocationPass::Strict,
@@ -379,7 +553,7 @@ fn restore_at(
         }
         recovery?;
     }
-    let temp=TempDir::new(&std::env::temp_dir())?;let unpacked=unpack(src,&password,&temp.0)?;
+    let temp=private_stage()?;let unpacked=unpack(src,&password,&temp.0)?;
     let root=storage.data_dir();let staged=Connection::open(unpacked.join("litepaste.db")).map_err(error)?;remap_paths(&staged,&root,&unpacked)?;drop(staged);
     match mode {RestoreMode::Merge=>merge(storage,&unpacked),RestoreMode::Overwrite=>overwrite(storage,&unpacked)}?;
     storage.conn.lock().map_err(error)?.execute("UPDATE clips SET hash_ver=0 WHERE kind='image' AND hash_ver=1",[]).map_err(error)?;
@@ -392,20 +566,40 @@ fn merge(storage:&Storage,unpacked:&Path)->Result<(),String> {
     conn.execute("ATTACH DATABASE ?1 AS imported",[unpacked.join("litepaste.db").to_string_lossy().as_ref()]).map_err(error)?;
     let result=(|| {
         let tx=conn.unchecked_transaction().map_err(error)?;
+        let content_conflict: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM imported.clips ic
+                    JOIN clips tc ON tc.hash = ic.hash
+                    WHERE ic.deleted_at != 1
+                      AND (ic.kind != tc.kind
+                        OR (ic.kind IN ('text', 'files') AND ic.content != tc.content)
+                        OR (ic.kind = 'image' AND (ic.width != tc.width OR ic.height != tc.height)))
+                )",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(error)?;
+        if content_conflict {
+            return Err("备份归档中存在同哈希但内容不一致的冲突记录，为保护原数据已中止合并".into());
+        }
         tx.execute_batch("INSERT INTO groups(name,sort_order,created_at) SELECT name,sort_order,created_at FROM imported.groups WHERE true ON CONFLICT(name) DO NOTHING;
             INSERT INTO clips(kind,content,preview,ocr_text,note,sub_kind,source_exe,deleted_at,hash,image_path,thumb_path,width,height,char_count,source_app,pinned,created_at,updated_at,top_pinned,group_id,use_count,rich_flags,is_sensitive,hash_ver)
             SELECT c.kind,c.content,c.preview,c.ocr_text,c.note,c.sub_kind,c.source_exe,c.deleted_at,c.hash,c.image_path,c.thumb_path,c.width,c.height,c.char_count,c.source_app,c.pinned,c.created_at,c.updated_at,c.top_pinned,COALESCE(g.id,0),c.use_count,c.rich_flags,c.is_sensitive,c.hash_ver
-            FROM imported.clips c LEFT JOIN imported.groups ig ON ig.id=c.group_id LEFT JOIN groups g ON g.name=ig.name WHERE true
+            FROM imported.clips c LEFT JOIN imported.groups ig ON ig.id=c.group_id LEFT JOIN groups g ON g.name=ig.name WHERE c.deleted_at != 1
             ON CONFLICT(hash) DO UPDATE SET pinned=MAX(clips.pinned,excluded.pinned),top_pinned=MAX(clips.top_pinned,excluded.top_pinned),use_count=MAX(clips.use_count,excluded.use_count),
             note=CASE WHEN trim(clips.note)='' OR (trim(excluded.note)!='' AND excluded.updated_at>clips.updated_at)
                 THEN excluded.note ELSE clips.note END,
             ocr_text=CASE WHEN trim(clips.ocr_text)='' AND trim(excluded.ocr_text)!='' THEN excluded.ocr_text ELSE clips.ocr_text END,
             rich_flags=clips.rich_flags|excluded.rich_flags,is_sensitive=MAX(clips.is_sensitive,excluded.is_sensitive),
-            group_id=CASE WHEN clips.group_id=0 THEN excluded.group_id ELSE clips.group_id END,deleted_at=MIN(clips.deleted_at,excluded.deleted_at),updated_at=MAX(clips.updated_at,excluded.updated_at);
-            INSERT INTO clip_payloads(clip_id,html_blob,rtf_blob) SELECT c.id,p.html_blob,p.rtf_blob FROM imported.clip_payloads p JOIN imported.clips old ON old.id=p.clip_id JOIN clips c ON c.hash=old.hash WHERE true
-            ON CONFLICT(clip_id) DO UPDATE SET html_blob=CASE WHEN length(excluded.html_blob)>0 THEN excluded.html_blob ELSE html_blob END,rtf_blob=CASE WHEN length(excluded.rtf_blob)>0 THEN excluded.rtf_blob ELSE rtf_blob END;").map_err(error)?;
+            group_id=CASE WHEN clips.group_id=0 THEN excluded.group_id ELSE clips.group_id END,deleted_at=MIN(clips.deleted_at,excluded.deleted_at),updated_at=MAX(clips.updated_at,excluded.updated_at) WHERE clips.deleted_at != 1;
+            INSERT INTO clip_payloads(clip_id,html_blob,rtf_blob) SELECT c.id,p.html_blob,p.rtf_blob FROM imported.clip_payloads p JOIN imported.clips old ON old.id=p.clip_id JOIN clips c ON c.hash=old.hash WHERE c.deleted_at != 1 AND old.deleted_at != 1
+            ON CONFLICT(clip_id) DO UPDATE SET html_blob=CASE WHEN length(clip_payloads.html_blob)=0 THEN excluded.html_blob ELSE clip_payloads.html_blob END,rtf_blob=CASE WHEN length(clip_payloads.rtf_blob)=0 THEN excluded.rtf_blob ELSE clip_payloads.rtf_blob END;").map_err(error)?;
+        // 墓碑冲突时也不能把已擦除的原图、缩略图重新复制到本机。
+        let referenced = collect_referenced_image_filenames_in_root(&tx, &root)?;
         for dir in ["images","app_icons"] {
-            copy_verified_archive_tree(&unpacked.join(dir), &root.join(dir), dir == "images", Some(&mut asset_guard))?;
+            copy_verified_archive_tree(&unpacked.join(dir), &root.join(dir), dir == "images", Some(&mut asset_guard), Some(&referenced))?;
         }
         tx.commit().map_err(error)?;
         // P1-03: SQLite 事务一旦不可逆提交，立即确认提交本次复制的资源守卫，绝不因后续 DETACH 清理异常误删新库已引用的图片
@@ -445,7 +639,7 @@ fn retain_local_settings(storage: &Storage, local: &Connection, staged: &Path) -
     ).map_err(error)?;
     Storage::ensure_db_instance_id(&tx).map_err(error)?;
     let local_anchor = storage.policy_anchor(local);
-    let auth_map = if let Some(cfg) = storage.config_dir.as_deref() {
+    let auth_map = if let Some(cfg) = storage.paths.config_dir.as_deref() {
         let policy = crate::secrets::load_authoritative_machine_policy_with_anchor(cfg, &local_anchor)
             .inspect_err(|_| storage.policy_untrusted.store(true, Ordering::Release))?;
         match policy {
@@ -477,14 +671,14 @@ enum PureDirCheck {
     TransientIo,
 }
 
-fn is_pure_managed_data_dir(dir: &Path) -> bool {
+fn is_pure_managed_data_dir(dir: &Path, is_bootstrap: bool) -> bool {
     matches!(
-        check_pure_managed_data_dir_for_roots(dir, &[dir]),
+        check_pure_managed_data_dir_for_roots(dir, &[dir], is_bootstrap),
         PureDirCheck::Pure
     )
 }
 
-fn check_pure_managed_data_dir_for_roots(dir: &Path, logical_bases: &[&Path]) -> PureDirCheck {
+fn check_pure_managed_data_dir_for_roots(dir: &Path, logical_bases: &[&Path], is_bootstrap_root: bool) -> PureDirCheck {
     if !dir.is_dir() {
         return PureDirCheck::NotPure;
     }
@@ -493,10 +687,6 @@ fn check_pure_managed_data_dir_for_roots(dir: &Path, logical_bases: &[&Path]) ->
         Ok(false) => {}
         Err(_) => return PureDirCheck::TransientIo,
     }
-    // 仅引导目录中的指针、卷凭证和迁移日志属于受管文件。
-    let is_bootstrap_root = Storage::bootstrap_dir()
-        .ok()
-        .is_some_and(|b| logical_bases.iter().any(|base| same_local_path(base, &b)));
     let db_file = dir.join("litepaste.db");
     let (ref_imgs, ref_icons) = if db_file.exists() {
         if !is_regular_non_reparse_file(&db_file) {
@@ -641,7 +831,7 @@ fn write_orphan_assets(root: &Path, items: &[OrphanAsset]) -> Result<(), String>
         "v":2, "root":normalize_local_key(root), "items":entries
     })).map_err(error)?;
     let sealed = crate::secrets::dpapi_seal_local_receipt(&plain)?;
-    crate::secrets::write_exclusive_temp_and_replace(root, ORPHAN_ASSETS_PENDING, &marker, &sealed)
+    write_exclusive_temp_and_replace(root, ORPHAN_ASSETS_PENDING, &marker, &sealed)
 }
 
 fn record_pending_orphan_assets(
@@ -786,6 +976,7 @@ fn build_sealed_cleanup_receipt(
     logical_root: &Path,
     expected_prev: &Path,
     installed_db_instance_id: &str,
+    is_bootstrap_root: bool,
 ) -> Result<Vec<u8>, String> {
     use std::os::windows::fs::MetadataExt;
     if installed_db_instance_id.is_empty() {
@@ -800,9 +991,6 @@ fn build_sealed_cleanup_receipt(
     if dir_ctime == 0 {
         return Err("无法读取目录创建时间".into());
     }
-    let is_bootstrap_root = Storage::bootstrap_dir()
-        .ok()
-        .is_some_and(|b| same_local_path(logical_root, &b));
     let mut root_aux = Vec::new();
     let mut db = None;
     for entry in fs::read_dir(source_dir).map_err(error)? {
@@ -880,15 +1068,16 @@ fn issue_cleanup_marker(root: &Path, previous: &Path) -> Result<(), String> {
         .map_err(error)?;
     Storage::ensure_db_instance_id(&conn).map_err(error)?;
     let installed = Storage::db_instance_id(&conn)?;
-    let sealed = build_sealed_cleanup_receipt(previous, root, previous, &installed)?;
+    let sealed = build_sealed_cleanup_receipt(previous, root, previous, &installed, false)?;
     let marker = root.join(CLEANUP_PENDING);
-    crate::secrets::write_exclusive_temp_and_replace(root, CLEANUP_PENDING, &marker, &sealed)
+    write_exclusive_temp_and_replace(root, CLEANUP_PENDING, &marker, &sealed)
 }
 
 fn parse_cleanup_receipt(
     cipher: &[u8],
     root: &Path,
     previous: &Path,
+    bootstrap: bool,
 ) -> Option<VerifiedCleanupReceipt> {
     let plain = crate::secrets::dpapi_open_local_receipt(cipher).ok()?;
     let val: serde_json::Value = serde_json::from_slice(&plain).ok()?;
@@ -903,7 +1092,6 @@ fn parse_cleanup_receipt(
     let expected_ctime = val.get("ctime")?.as_u64().filter(|&c| c > 0)?;
     let expected_db_len = val.get("db_len")?.as_u64()?;
     let expected_db_hash = unhex::<32>(val.get("db_sha256")?.as_str()?).ok()?;
-    let bootstrap = Storage::bootstrap_dir().ok().is_some_and(|b| same_local_path(root, &b));
     let parse_items = |key: &str| -> Option<Vec<CleanupItem>> {
         let arr = val.get(key)?.as_array()?;
         let mut out = Vec::with_capacity(arr.len());
@@ -1075,16 +1263,16 @@ fn active_db_is_healthy_and_matches_receipt(
         && Storage::db_instance_id(conn).is_ok_and(|id| id == expected_instance_id)
 }
 
-pub(crate) fn retry_cleanup(root: &Path) {
-    retry_cleanup_inner(root, None, false);
+pub(crate) fn retry_cleanup(root: &Path, is_bootstrap: bool) {
+    retry_cleanup_inner(root, None, false, is_bootstrap);
 }
 
-pub(crate) fn retry_cleanup_with_conn(root: &Path, already_open_conn: Option<&Connection>) {
+pub(crate) fn retry_cleanup_with_conn(root: &Path, already_open_conn: Option<&Connection>, is_bootstrap: bool) {
     // 启动和换库期间只在回滚目录已清空后撤销凭证。
-    retry_cleanup_inner(root, already_open_conn, true);
+    retry_cleanup_inner(root, already_open_conn, true, is_bootstrap);
 }
 
-fn retry_cleanup_inner(root: &Path, already_open_conn: Option<&Connection>, preserve_pending: bool) {
+fn retry_cleanup_inner(root: &Path, already_open_conn: Option<&Connection>, preserve_pending: bool, is_bootstrap: bool) {
     use std::os::windows::fs::MetadataExt;
     let marker = root.join(CLEANUP_PENDING);
     if !marker.exists() && fs::symlink_metadata(&marker).is_err() {
@@ -1113,7 +1301,7 @@ fn retry_cleanup_inner(root: &Path, already_open_conn: Option<&Connection>, pres
             return;
         }
     };
-    let Some(receipt) = parse_cleanup_receipt(&cipher, root, &previous) else {
+    let Some(receipt) = parse_cleanup_receipt(&cipher, root, &previous, is_bootstrap) else {
         clear_marker();
         return;
     };
@@ -1177,7 +1365,7 @@ fn retry_cleanup_inner(root: &Path, already_open_conn: Option<&Connection>, pres
         }
         RemoveOutcome::TransientBusy => return,
     }
-    match check_pure_managed_data_dir_for_roots(&previous, &[&previous, root]) {
+    match check_pure_managed_data_dir_for_roots(&previous, &[&previous, root], is_bootstrap) {
         PureDirCheck::Pure => {}
         PureDirCheck::NotPure => {
             clear_marker();
@@ -1206,7 +1394,8 @@ fn overwrite(storage:&Storage,unpacked:&Path)->Result<(),String> {
         sweep_pending_orphan_assets(&conn, &root, true)?;
         sweep_tombstones_under_lock(&conn, &root, true)?;
     }
-    if !is_pure_managed_data_dir(&root) {
+    let is_bootstrap = !storage.is_custom_data_dir();
+    if !is_pure_managed_data_dir(&root, is_bootstrap) {
         // P0-05 & P0-06: 含个人文件、未引用资源或历史恢复备份的目录执行原地受管替换，并复用 RelocateRollbackGuard 保全回滚材料
         let mut rollback = RelocateRollbackGuard::new(&root, true);
         let stage = TempDir::new(&root)?;
@@ -1222,21 +1411,36 @@ fn overwrite(storage:&Storage,unpacked:&Path)->Result<(),String> {
                 &root.join(dir),
                 dir == "images",
                 Some(&mut rollback),
+                None,
             )?;
         }
         let (placed_len, placed_hash) = sha256_file(&staged_db)?;
         let prev_db = stage_dir.join("prev.db");
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")
-            .map_err(error)?;
+        checkpoint_for_relocation(&conn)?;
         let target_db = root.join("litepaste.db");
+        if has_db_sidecars(&target_db) {
+            return Err("目标数据库仍存在未归并的附属日志，已中止覆盖恢复".into());
+        }
         fs::copy(&target_db, &prev_db).map_err(error)?;
         let empty = Connection::open_in_memory().map_err(error)?;
         drop(std::mem::replace(&mut *conn, empty));
+        if has_db_sidecars(&target_db) {
+            return match Storage::open_connection(&target_db) {
+                Ok(reopened) => {
+                    *conn = reopened;
+                    Err("目标数据库出现并发附属日志，已中止覆盖恢复".into())
+                }
+                Err(reopen_err) => Err(format!("覆盖恢复中止且重新打开原库失败，请立即重启应用：{reopen_err}")),
+            };
+        }
         if let Err(e) = replace_file(&staged_db, &target_db) {
-            if let Ok(reopened) = Storage::open_connection(&target_db) {
-                *conn = reopened;
-            }
-            return Err(e);
+            return match Storage::open_connection(&target_db) {
+                Ok(reopened) => {
+                    *conn = reopened;
+                    Err(e)
+                }
+                Err(reopen_err) => Err(format!("{e}（重新打开原库失败，请立即重启应用：{reopen_err}）")),
+            };
         }
         rollback.prev_target_backup = Some((prev_db, target_db.clone(), placed_len, placed_hash));
         match Storage::open_connection(&target_db).map_err(error) {
@@ -1248,35 +1452,39 @@ fn overwrite(storage:&Storage,unpacked:&Path)->Result<(),String> {
             }
             Err(reason) => {
                 let full_err = rollback.rollback_now(reason);
-                if let Ok(reopened) = Storage::open_connection(&target_db) {
-                    *conn = reopened;
-                }
-                return Err(full_err);
+                return match Storage::open_connection(&target_db) {
+                    Ok(reopened) => {
+                        *conn = reopened;
+                        Err(full_err)
+                    }
+                    Err(reopen_err) => Err(format!("{full_err}（重新打开数据库失败，请立即重启应用：{reopen_err}）")),
+                };
             }
         }
     }
     let parent=root.parent().ok_or("数据目录无父目录")?;let stage=TempDir::new(parent)?;
     fs::copy(unpacked.join("litepaste.db"),stage.0.join("litepaste.db")).map_err(error)?;
     for dir in ["images","app_icons"]{
-        copy_verified_archive_tree(&unpacked.join(dir), &stage.0.join(dir), dir == "images", None)?;
+        copy_verified_archive_tree(&unpacked.join(dir), &stage.0.join(dir), dir == "images", None, None)?;
     }
     let previous = crate::storage::previous_dir(&root);
-    retry_cleanup(&root);
+    retry_cleanup(&root, is_bootstrap);
     if previous.exists(){return Err("已有 .bak_prev 回滚目录，请先检查它".into());}
     let mut conn=storage.conn.lock().map_err(error)?;
     let installed_db_instance_id = retain_local_settings(storage, &conn, &stage.0.join("litepaste.db"))?;
     ensure_managed_root_marker(&stage.0)?;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;").map_err(error)?;
+    checkpoint_for_relocation(&conn)?;
     let empty=Connection::open_in_memory().map_err(error)?;
     drop(std::mem::replace(&mut *conn,empty));
     // P1-01: 在整目录交换之前预先为当前已关闭的纯受管目录签发 DPAPI 白名单清理凭证并写入 `stage.0`，若签发失败直接重新打开原库返回错误，绝不产生无标记 `.bak_prev`
-    let pre_sealed_cleanup = match build_sealed_cleanup_receipt(&root, &root, &previous, &installed_db_instance_id).and_then(|sealed| {
+    let pre_sealed_cleanup = match build_sealed_cleanup_receipt(&root, &root, &previous, &installed_db_instance_id, is_bootstrap).and_then(|sealed| {
         let stage_marker = stage.0.join(CLEANUP_PENDING);
-        crate::secrets::write_exclusive_temp_and_replace(&stage.0, CLEANUP_PENDING, &stage_marker, &sealed)
+        write_exclusive_temp_and_replace(&stage.0, CLEANUP_PENDING, &stage_marker, &sealed)
     }) {
         Ok(()) => Ok(()),
         Err(e) => {
-            *conn = Storage::open_connection(&root.join("litepaste.db")).map_err(error)?;
+            *conn = Storage::open_connection(&root.join("litepaste.db"))
+                .map_err(|reopen_err| format!("{e}（重新打开原库失败，请立即重启应用：{reopen_err}）"))?;
             Err(e)
         }
     };
@@ -1296,7 +1504,8 @@ fn overwrite(storage:&Storage,unpacked:&Path)->Result<(),String> {
                 if root.exists() { fs::rename(&root, &stage.0).map_err(error)?; }
                 fs::rename(&previous,&root).map_err(error)?;
             }
-            *conn = Storage::open_connection(&root.join("litepaste.db")).map_err(error)?;
+            *conn = Storage::open_connection(&root.join("litepaste.db"))
+                .map_err(|reopen_err| format!("{reason}（重新打开原库失败，请立即重启应用：{reopen_err}）"))?;
             return Err(reason);
         }
     }
@@ -1306,7 +1515,7 @@ fn overwrite(storage:&Storage,unpacked:&Path)->Result<(),String> {
             run(&previous);
         }
     });
-    retry_cleanup_with_conn(&root, Some(&conn));
+    retry_cleanup_with_conn(&root, Some(&conn), is_bootstrap);
     Ok(())
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1324,91 +1533,6 @@ pub struct RelocateReport {
     pub kind: RelocateKind,
     pub cleanup_incomplete: bool,
     pub rich_conflict_preserved: bool,
-}
-
-pub(crate) fn is_unc_like(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
-    if let Some(Component::Prefix(prefix)) = path.components().next() {
-        return !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_));
-    }
-    let raw = path.to_string_lossy().replace('/', "\\");
-    raw.starts_with(r"\\") || raw.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("unc\\"))
-}
-
-pub(crate) fn clean_local_path(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if !raw.to_ascii_lowercase().starts_with(r"\\?\unc\") {
-        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-            if stripped.len() < 240 {
-                return PathBuf::from(stripped);
-            }
-        }
-    }
-    path.to_path_buf()
-}
-
-pub(crate) fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
-    if let Ok(canon) = path.canonicalize() {
-        return canon;
-    }
-    use std::path::Component;
-    let mut tail = Vec::new();
-    let mut cur = path;
-    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
-        if matches!(Path::new(name).components().next(), Some(Component::Normal(_))) {
-            tail.push(name.to_os_string());
-            if let Ok(mut base_canon) = parent.canonicalize() {
-                for seg in tail.into_iter().rev() {
-                    base_canon.push(seg);
-                }
-                return base_canon;
-            }
-            cur = parent;
-        } else {
-            break;
-        }
-    }
-    path.to_path_buf()
-}
-
-pub(crate) fn normalize_local_key(path: &Path) -> String {
-    let resolved = canonicalize_with_missing_tail(path);
-    let mut s = resolved.to_string_lossy().replace('/', "\\").to_lowercase();
-    if let Some(unc) = s.strip_prefix(r"\\?\unc\") {
-        s = format!(r"\\{unc}");
-    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        s = stripped.to_string();
-    }
-    while s.len() > 3 && s.ends_with('\\') {
-        s.pop();
-    }
-    if s.len() == 2 && s.ends_with(':') {
-        s.push('\\');
-    }
-    s
-}
-
-pub(crate) fn same_local_path(a: &Path, b: &Path) -> bool {
-    normalize_local_key(a) == normalize_local_key(b)
-}
-
-fn is_drive_root(path: &Path) -> bool {
-    let raw = path.to_string_lossy().replace('/', "\\");
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    let trimmed = stripped.trim_end_matches('\\');
-    trimmed.len() <= 2 && trimmed.ends_with(':')
-}
-
-const ATTR_REPARSE_POINT: u32 = 0x0400;
-
-pub(crate) fn is_reparse_or_symlink(path: &Path) -> Result<bool, String> {
-    use std::os::windows::fs::MetadataExt;
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(meta.file_type().is_symlink()
-            || (meta.file_attributes() & ATTR_REPARSE_POINT) != 0),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(error(e)),
-    }
 }
 
 /// 严格校验并独占创建 `.litepaste-managed-root` 标记：
@@ -1457,22 +1581,6 @@ pub(crate) fn ensure_managed_root_marker(dir: &Path) -> Result<(), String> {
         }
         Err(e) => Err(error(e)),
     }
-}
-
-fn is_regular_non_reparse_file(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    fs::symlink_metadata(path).is_ok_and(|meta| {
-        meta.is_file()
-            && !meta.file_type().is_symlink()
-            && (meta.file_attributes() & ATTR_REPARSE_POINT) == 0
-    })
-}
-
-pub(crate) fn ensure_dir_not_reparse(path: &Path, label: &str) -> Result<(), String> {
-    if is_reparse_or_symlink(path)? {
-        return Err(format!("{label}包含符号链接或 NTFS 目录联接，已拒绝操作"));
-    }
-    Ok(())
 }
 
 fn managed_asset_target(sub_dir: &Path, filename: &str, is_images: bool) -> Result<PathBuf, String> {
@@ -1562,7 +1670,7 @@ pub(crate) fn write_managed_asset_bytes(
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
     let target = managed_asset_target(sub_dir, filename, is_images)?;
-    crate::secrets::write_exclusive_temp_and_replace(sub_dir, filename, &target, bytes)?;
+    write_exclusive_temp_and_replace(sub_dir, filename, &target, bytes)?;
     Ok(target)
 }
 
@@ -1580,19 +1688,6 @@ pub(crate) fn encode_png_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, Str
     img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
         .map_err(error)?;
     Ok(png_bytes)
-}
-
-fn sha256_file(path: &Path) -> Result<(u64, [u8; 32]), String> {
-    if !is_regular_non_reparse_file(path) {
-        return Err("受管资源不是普通文件或包含重解析点".into());
-    }
-    sha256_handle(&mut File::open(path).map_err(error)?)
-}
-
-fn sha256_handle(file: &mut File) -> Result<(u64, [u8; 32]), String> {
-    let mut hasher = Sha256::new();
-    let len = std::io::copy(file, &mut hasher).map_err(error)?;
-    Ok((len, hasher.finalize().into()))
 }
 
 fn try_strip_against_one_base(full_clean: &str, base: &Path) -> Option<PathBuf> {
@@ -1663,104 +1758,6 @@ fn strip_local_managed_prefix(full: &str, base: &Path) -> Option<PathBuf> {
         let base_resolved = canonicalize_with_missing_tail(base);
         try_strip_against_one_base(full_res_clean, &base_resolved)
     })
-}
-
-fn is_hex_len(s: &str, expected: usize) -> bool {
-    expected > 0 && s.len() == expected && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-pub(crate) fn is_managed_image_filename(name: &str) -> bool {
-    if !name.is_ascii() {
-        return false;
-    }
-    let lower = name.to_ascii_lowercase();
-    if lower.len() == 77
-        && lower.starts_with("th_")
-        && lower.ends_with("_thumb.png")
-        && is_hex_len(&lower[3..67], 64)
-    {
-        return true;
-    }
-    if lower.len() == 74 && lower.ends_with("_thumb.png") && is_hex_len(&lower[..64], 64) {
-        return true;
-    }
-    if let Some(rest) = lower.strip_prefix("clip_") {
-        if let Some(core) = rest
-            .strip_suffix("_thumb.png")
-            .or_else(|| rest.strip_suffix(".png"))
-        {
-            if (12..=64).contains(&core.len()) && is_hex_len(core, core.len()) {
-                return true;
-            }
-        }
-    }
-    if let Some((stem, ext)) = lower.split_once('.') {
-        if !ext.contains('.')
-            && is_hex_len(stem, 64)
-            && matches!(
-                ext,
-                "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "apng" | "bin"
-            )
-        {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn is_managed_app_icon_filename(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.len() == 32
-        && lower.starts_with("app_")
-        && lower.ends_with(".png")
-        && is_hex_len(&lower[4..28], 24)
-    {
-        return true;
-    }
-    if let Some((stem, ext)) = lower.split_once('.') {
-        if !ext.contains('.') && is_hex_len(stem, 64) && matches!(ext, "png" | "ico" | "bin") {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn is_strict_managed_child_file(
-    file_path: &Path,
-    expected_parent_dir: &Path,
-    is_images: bool,
-) -> bool {
-    use std::path::Component;
-    if is_unc_like(file_path) || is_unc_like(expected_parent_dir) {
-        return false;
-    }
-    if file_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return false;
-    }
-    let Some(fname) = file_path.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let valid_name = if is_images {
-        is_managed_image_filename(fname)
-    } else {
-        is_managed_app_icon_filename(fname)
-    };
-    if !valid_name
-        || !expected_parent_dir.is_dir()
-        || is_reparse_or_symlink(expected_parent_dir).unwrap_or(true)
-        || !is_regular_non_reparse_file(file_path)
-    {
-        return false;
-    }
-    let (Ok(file_canon), Ok(parent_canon)) =
-        (file_path.canonicalize(), expected_parent_dir.canonicalize())
-    else {
-        return false;
-    };
-    file_canon.parent() == Some(parent_canon.as_path())
 }
 
 pub(crate) fn is_trusted_ecopaste_asset_path(
@@ -2475,7 +2472,7 @@ fn sanitize_and_heal_external_target_db(
     Ok(())
 }
 
-fn reconcile_target_cleanup(root: &Path, conn: Option<&Connection>) -> Result<(), String> {
+fn reconcile_target_cleanup(root: &Path, conn: Option<&Connection>, is_bootstrap: bool) -> Result<(), String> {
     let marker = root.join(CLEANUP_PENDING);
     if is_reparse_or_symlink(&marker)? {
         return Err("目标目录包含重解析点清理标记，已拒绝操作".into());
@@ -2493,12 +2490,12 @@ fn reconcile_target_cleanup(root: &Path, conn: Option<&Connection>) -> Result<()
     if !marker.try_exists().map_err(error)? {
         return Err("目标目录存在缺少清理凭证的历史回滚备份，已中止合并".into());
     }
-    let receipt = parse_cleanup_receipt(&fs::read(&marker).map_err(error)?, root, &previous)
+    let receipt = parse_cleanup_receipt(&fs::read(&marker).map_err(error)?, root, &previous, is_bootstrap)
         .ok_or("目标目录的历史回滚凭证无效，已保留回滚备份")?;
     if Storage::db_instance_id(conn)? != receipt.installed_db_instance_id {
         return Err("目标数据库实例与清理凭证不匹配，已保留历史回滚备份".into());
     }
-    retry_cleanup_with_conn(root, Some(conn));
+    retry_cleanup_with_conn(root, Some(conn), is_bootstrap);
     if may_exist(&marker) || may_exist(&previous) {
         return Err("目标目录存在尚未完成清理的历史回滚备份（文件仍被占用），请关闭占用程序后重试".into());
     }
@@ -2524,7 +2521,7 @@ fn is_dir_ready_for_direct_migrate(dir: &Path, is_bootstrap: bool) -> Result<boo
     Ok(true)
 }
 
-fn validate_relocate_destination(effective: &Path, old_root: &Path) -> Result<(), String> {
+fn validate_relocate_destination(effective: &Path, old_root: &Path, config_dir: Option<&Path>) -> Result<(), String> {
     if !effective.is_absolute() {
         return Err("存储目录必须为本机绝对路径".into());
     }
@@ -2568,8 +2565,8 @@ fn validate_relocate_destination(effective: &Path, old_root: &Path) -> Result<()
             }
         }
     }
-    if let Ok(cfg_dir) = Storage::app_config_dir() {
-        if local_path_under_dir(effective, &cfg_dir) {
+    if let Some(cfg_dir) = config_dir {
+        if local_path_under_dir(effective, cfg_dir) {
             return Err("不能将存储目录设在应用安全配置目录 (config) 内".into());
         }
     }
@@ -2625,133 +2622,6 @@ pub(crate) fn verify_configured_root_volume(bootstrap: &Path, configured_path: &
     doc["v"].as_u64() == Some(1) && doc["boot"] == normalize_local_key(bootstrap)
         && volume_serial_for_existing_dir(configured_path) == Some(serial)
         && doc["root"] == normalize_local_key(configured_path)
-}
-
-pub(crate) enum RemoveFileOutcome {
-    Deleted,
-    NotFound,
-    TransientBusy,
-    ForeignMismatch,
-}
-
-impl RemoveFileOutcome {
-    pub(crate) fn removed_or_absent(self) -> bool {
-        matches!(self, Self::Deleted | Self::NotFound)
-    }
-}
-
-// 只读校验时禁止写入和更名，删除时独占打开。所有校验都针对返回的句柄。
-fn open_verified_file(
-    path: &Path,
-    expected_len: u64,
-    expected_hash: &[u8; 32],
-    delete: bool,
-) -> Result<File, RemoveFileOutcome> {
-    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
-        HANDLE,
-    };
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileInformationByHandle,
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-        FILE_SHARE_NONE, FILE_SHARE_READ, OPEN_EXISTING,
-    };
-    use RemoveFileOutcome::*;
-
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let read = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
-    let (access, share, mut retries) = if delete {
-        (read | DELETE, FILE_SHARE_NONE, 3)
-    } else {
-        (read, FILE_SHARE_READ, 0)
-    };
-    let handle = loop {
-        let result = unsafe {
-            CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                access.0,
-                share,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                HANDLE::default(),
-            )
-        };
-        match result {
-            Ok(handle) => break handle,
-            Err(e) => {
-                let code = e.code();
-                if code == ERROR_FILE_NOT_FOUND.to_hresult() || code == ERROR_PATH_NOT_FOUND.to_hresult() {
-                    return Err(NotFound);
-                }
-                if retries == 0 || (code != ERROR_SHARING_VIOLATION.to_hresult()
-                    && code != ERROR_LOCK_VIOLATION.to_hresult())
-                {
-                    return Err(TransientBusy);
-                }
-                retries -= 1;
-                std::thread::sleep(std::time::Duration::from_millis(15));
-            }
-        }
-    };
-    // CreateFileW 成功后由 File 独占句柄，所有提前返回路径均会关闭它。
-    let mut file = unsafe { File::from_raw_handle(handle.0) };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(handle, &mut info) }.is_err() {
-        return Err(TransientBusy);
-    }
-    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
-    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT).0 != 0
-        || size != expected_len
-    {
-        return Err(ForeignMismatch);
-    }
-    match sha256_handle(&mut file) {
-        Ok((len, hash)) if len == expected_len && &hash == expected_hash => {}
-        Ok(_) => return Err(ForeignMismatch),
-        Err(_) => return Err(TransientBusy),
-    }
-    Ok(file)
-}
-
-fn open_verified_readonly_pin(path: &Path, expected_len: u64, expected_hash: &[u8; 32]) -> Option<File> {
-    open_verified_file(path, expected_len, expected_hash, false).ok()
-}
-
-fn set_delete_disposition(file: &File, delete: bool) -> windows::core::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{
-        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
-    };
-
-    let handle = HANDLE(file.as_raw_handle());
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: delete.into() };
-    unsafe {
-        SetFileInformationByHandle(
-            handle,
-            FileDispositionInfo,
-            std::ptr::from_ref(&disposition).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    }
-}
-
-pub(crate) fn remove_verified_file_atomic(path: &Path, expected_len: u64, expected_hash: &[u8; 32]) -> RemoveFileOutcome {
-    let file = match open_verified_file(path, expected_len, expected_hash, true) {
-        Ok(file) => file,
-        Err(outcome) => return outcome,
-    };
-    let result = set_delete_disposition(&file, true);
-    drop(file);
-    if result.is_ok() {
-        RemoveFileOutcome::Deleted
-    } else {
-        RemoveFileOutcome::TransientBusy
-    }
 }
 
 fn remove_file_with_retry(path: &Path) -> bool {
@@ -3033,7 +2903,7 @@ fn same_image_payload_for_hash(a: &Path, b: &Path, expected_hash: &str) -> bool 
     let decode_hash = |p: &Path| -> Option<String> {
         let bytes = crate::clipboard::read_image_bytes(p).ok()?;
         match crate::clipboard::image_snapshot(
-            &bytes,
+            bytes,
             String::new(),
             String::new(),
             crate::clipboard::SourceTrust::Relay,
@@ -3049,25 +2919,19 @@ fn same_image_payload_for_hash(a: &Path, b: &Path, expected_hash: &str) -> bool 
 }
 
 pub fn relocate_data_dir(storage: &Storage, target: &Path) -> Result<RelocateReport, String> {
-    let cfg_dir = storage
-        .config_dir
-        .clone()
-        .or_else(|| Storage::app_config_dir().ok());
+    let cfg_dir = storage.paths.config_dir.clone();
     relocate_to_target(
         storage,
         target,
-        &Storage::bootstrap_dir()?,
+        &storage.paths.bootstrap,
         cfg_dir.as_deref(),
         false,
     )
 }
 
 pub fn reset_data_dir_to_default(storage: &Storage) -> Result<RelocateReport, String> {
-    let bootstrap = Storage::bootstrap_dir()?;
-    let cfg_dir = storage
-        .config_dir
-        .clone()
-        .or_else(|| Storage::app_config_dir().ok());
+    let bootstrap = storage.paths.bootstrap.clone();
+    let cfg_dir = storage.paths.config_dir.clone();
     relocate_to_target(storage, &bootstrap, &bootstrap, cfg_dir.as_deref(), true)
 }
 
@@ -3354,7 +3218,7 @@ fn restore_pointer_bytes(bootstrap: &Path, next: &PointerBytes) -> Result<(), St
         }
         let path = bootstrap.join(name);
         if let Some(bytes) = new {
-            return crate::secrets::write_exclusive_temp_and_replace(bootstrap, name, &path, bytes);
+            return write_exclusive_temp_and_replace(bootstrap, name, &path, bytes);
         }
         if let Some(bytes) = old {
             let hash = Sha256::digest(bytes).into();
@@ -3454,7 +3318,7 @@ fn write_relocation_document(
         return Err(pending_relocation_error(bootstrap));
     }
     let sealed = crate::secrets::dpapi_seal_local_receipt(&serde_json::to_vec(doc).map_err(error)?)?;
-    crate::secrets::write_exclusive_temp_and_replace(bootstrap, DATA_ROOT_PENDING_FILE, &path, &sealed)?;
+    write_exclusive_temp_and_replace(bootstrap, DATA_ROOT_PENDING_FILE, &path, &sealed)?;
     Ok((sealed.len() as u64, Sha256::digest(&sealed).into()))
 }
 
@@ -4245,7 +4109,7 @@ fn relocate_to_target(
         });
     }
 
-    validate_relocate_destination(&raw_effective, &old_root)?;
+    validate_relocate_destination(&raw_effective, &old_root, config_dir)?;
 
     let target_is_bootstrap = same_local_path(&raw_effective, bootstrap);
     if is_reparse_or_symlink(&raw_effective.join("litepaste.db"))? {
@@ -4270,7 +4134,7 @@ fn relocate_to_target(
     let directory_guard = RelocateRollbackGuard::new(&effective, target_existed_before);
     let mut journal = RelocationJournal::new(bootstrap, &effective, config_dir, existing_db)?;
     let mut rollback = directory_guard;
-    validate_relocate_destination(&effective, &old_root)?;
+    validate_relocate_destination(&effective, &old_root, config_dir)?;
     if !crate::storage::writable_root(&effective) {
         return Err("所选目录无写入权限或数据库文件被只读锁定".into());
     }
@@ -4333,7 +4197,7 @@ fn relocate_to_target(
     } else {
         None
     };
-    reconcile_target_cleanup(&effective, target_conn.as_ref())?;
+    reconcile_target_cleanup(&effective, target_conn.as_ref(), target_is_bootstrap)?;
     let mut planned = Vec::new();
     for (sub, images, refs) in [("images", true, &ref_imgs), ("app_icons", false, &ref_icons)] {
         plan_managed_subdir(&old_root, &effective, sub, images, refs, &mut planned, &mut verified_assets)?;
@@ -4630,6 +4494,43 @@ mod tests {
     use super::*;
     fn password(s:&str)->Zeroizing<String>{Zeroizing::new(s.into())}
     #[test]
+    fn private_backup_stage_is_local_unique_and_scoped() {
+        let first = private_stage().unwrap();
+        let second = private_stage().unwrap();
+        assert_ne!(first.0, second.0);
+        assert_eq!(first.0.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(!is_reparse_or_symlink(&first.0).unwrap());
+        let path = first.0.clone();
+        fs::write(path.join("snapshot.db"), b"test").unwrap();
+        drop(first);
+        assert!(!path.exists());
+        assert!(second.0.exists());
+        assert!(validate_stage_parent(Path::new(r"\\server\share")).is_err());
+    }
+
+    #[test]
+    fn merge_preserves_tombstone_and_skips_erased_assets() {
+        let store = crate::storage::tests::fixture();
+        let (id, path, _) = store.upsert_image(&[21,22,23,255], None, 1, 1, "test").unwrap();
+        store.update_ocr_text(id, "old OCR").unwrap();
+        let archive = store.data_dir().with_extension("zip");
+        export(&store, &archive, password("")).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        for name in ["manifest.json", "db/litepaste.db"] {
+            assert_eq!(zip.by_name(name).unwrap().compression(), zip::CompressionMethod::Deflated);
+        }
+        let image = format!("images/{}", path.file_name().unwrap().to_str().unwrap());
+        assert_eq!(zip.by_name(&image).unwrap().compression(), zip::CompressionMethod::Stored);
+        drop(zip);
+        store.conn.lock().unwrap().execute("UPDATE clips SET deleted_at=1,is_sensitive=1,ocr_text='' WHERE id=?1", [id]).unwrap();
+        fs::remove_file(&path).unwrap();
+        restore(&store, &archive, password(""), RestoreMode::Merge).unwrap();
+        assert!(!path.exists());
+        assert!(store.get_by_id(id).unwrap().is_none());
+        assert_eq!(store.conn.lock().unwrap().query_row("SELECT count(*) FROM clips WHERE deleted_at=1 AND ocr_text=''", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
     fn plain_and_encrypted_roundtrip_merge_overwrite_and_relocate() {
         let store=crate::storage::tests::fixture();let files=TempDir::new(store.data_dir().parent().unwrap()).unwrap();
         let html=vec![b'x';180000];let id=store.upsert_text_full("alpha rich","Editor","",Some(&html),Some(b"{\\rtf1 alpha}"),true).unwrap();
@@ -4680,7 +4581,9 @@ mod tests {
     #[test]
     fn wrong_password_tamper_truncation_and_reordering_are_atomic() {
         let source=crate::storage::tests::fixture();let files=TempDir::new(source.data_dir().parent().unwrap()).unwrap();
-        source.upsert_text_full("payload","test","",Some(&vec![b'z';200000]),None,false).unwrap();let original=files.0.join("good.lpbackup");export(&source,&original,password("correct")).unwrap();
+        // 压缩后仍须有多个完整帧，才能验证删帧、调序和截断。
+        let payload: Vec<u8> = (0..6500u32).flat_map(|i| Sha256::digest(i.to_le_bytes())).collect();
+        source.upsert_text_full("payload","test","",Some(&payload),None,false).unwrap();let original=files.0.join("good.lpbackup");export(&source,&original,password("correct")).unwrap();
         let target=crate::storage::tests::fixture();target.upsert_text("keep me","test").unwrap();
         assert_eq!(restore(&target,&original,password("wrong"),RestoreMode::Overwrite).unwrap_err(),INTEGRITY);
         let bytes=fs::read(&original).unwrap();let first=16+u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;let frame_len=u32::from_le_bytes(bytes[first..first+4].try_into().unwrap()) as usize+4;
@@ -4795,7 +4698,7 @@ mod tests {
             let old_cipher = fs::read(cfg.join("machine_policy.dpapi")).unwrap();
             let open_offline = || {
                 let mut fallback = Storage::open_at(sandbox.0.join("fallback")).unwrap();
-                fallback.config_dir = Some(cfg.clone());
+                fallback.paths.config_dir = Some(cfg.clone());
                 fallback.set_degraded_for_test(true);
                 fallback
             };
@@ -4821,7 +4724,7 @@ mod tests {
             fs::rename(&db, &original).unwrap();
             {
                 let mut fresh = Storage::open_at(usb.clone()).unwrap();
-                fresh.config_dir = Some(cfg.clone());
+                fresh.paths.config_dir = Some(cfg.clone());
                 fresh.load_settings();
                 assert!(fresh.is_policy_untrusted());
                 assert_eq!(fs::read(&staged).unwrap(), pending);
@@ -4855,7 +4758,7 @@ mod tests {
                 fallback
             } else {
                 let mut reopened = Storage::open_at(usb).unwrap();
-                reopened.config_dir = Some(cfg.clone());
+                reopened.paths.config_dir = Some(cfg.clone());
                 reopened
             };
             let settings = recovered.load_settings();
@@ -4892,28 +4795,28 @@ mod tests {
         let journal = previous.join("litepaste.db-journal");
         fs::write(&journal, b"late journal").unwrap();
         let installed = Storage::db_instance_id(&store.conn.lock().unwrap()).unwrap();
-        assert!(build_sealed_cleanup_receipt(&previous, &root, &previous, &installed).is_err());
-        retry_cleanup(&root);
+        assert!(build_sealed_cleanup_receipt(&previous, &root, &previous, &installed, false).is_err());
+        retry_cleanup(&root, false);
         assert_eq!(fs::read(&journal).unwrap(), b"late journal");
         assert!(db.is_file() && img.is_file() && aux.is_file() && !marker.exists());
 
         fs::remove_file(journal).unwrap();
         issue_cleanup_marker(&root, &previous).unwrap();
         let hold = File::options().read(true).share_mode(1).open(&img).unwrap();
-        retry_cleanup(&root);
+        retry_cleanup(&root, false);
         assert!(db.is_file() && img.is_file() && marker.is_file());
         drop(hold);
         let mut altered = fs::read(&img).unwrap();
         altered[0] ^= 1;
         fs::remove_file(&img).unwrap();
         fs::write(&img, &altered).unwrap();
-        retry_cleanup(&root);
+        retry_cleanup(&root, false);
         assert_eq!(fs::read(&img).unwrap(), altered);
         assert!(db.is_file() && !marker.exists());
 
         issue_cleanup_marker(&root, &previous).unwrap();
         fs::write(&aux, b"OtherFile\n").unwrap();
-        retry_cleanup(&root);
+        retry_cleanup(&root, false);
         assert_eq!(fs::read(&aux).unwrap(), b"OtherFile\n");
         assert!(db.is_file() && !marker.exists());
     }
@@ -5875,7 +5778,7 @@ mod tests {
             let target = sandbox.0.join("destination");
             fs::create_dir(&target).unwrap();
             let mut fallback = Storage::open_at(sandbox.0.join("fallback")).unwrap();
-            fallback.config_dir = Some(cfg.clone());
+            fallback.paths.config_dir = Some(cfg.clone());
             fallback.set_degraded_for_test(true);
             let stage = sandbox.0.join("migrated.db");
             let db = Storage::open_connection(&stage).unwrap();
@@ -5898,7 +5801,7 @@ mod tests {
             assert!(!relocation_pending(&boot));
             if installed {
                 let mut active = Storage::open_bootstrap(&boot).unwrap();
-                active.config_dir = Some(cfg.clone());
+                active.paths.config_dir = Some(cfg.clone());
                 assert!(same_local_path(&active.data_dir(), &target));
                 assert_eq!(active.load_settings().secret_policy, "skip");
                 assert!(!active.is_policy_untrusted());
@@ -6146,14 +6049,14 @@ mod tests {
         })));
         restore(&dest, &archive, password(""), RestoreMode::Overwrite).unwrap();
         let sealed = fs::read(&marker).unwrap();
-        let receipt = parse_cleanup_receipt(&sealed, &target, &previous).unwrap();
+        let receipt = parse_cleanup_receipt(&sealed, &target, &previous, false).unwrap();
         assert_eq!(receipt.installed_db_instance_id, Storage::db_instance_id(&dest.conn.lock().unwrap()).unwrap());
         let prev_db = previous.join("litepaste.db");
         let before = sha256_file(&prev_db).unwrap();
         drop(dest);
         fs::write(target.join("litepaste.db"), b"corrupt").unwrap();
         HOLD.with(|hold| drop(hold.take()));
-        retry_cleanup(&target);
+        retry_cleanup(&target, false);
         assert!(relocate_at(&source, &target, &boot).is_err());
         assert_eq!(fs::read(&marker).unwrap(), sealed);
         assert_eq!(sha256_file(&prev_db).unwrap(), before);
@@ -6163,7 +6066,7 @@ mod tests {
         {
             let conn = rebuilt.conn.lock().unwrap();
             assert_ne!(Storage::db_instance_id(&conn).unwrap(), receipt.installed_db_instance_id);
-            retry_cleanup_with_conn(&target, Some(&conn));
+            retry_cleanup_with_conn(&target, Some(&conn), false);
         }
         drop(rebuilt);
         let err = relocate_at(&source, &target, &boot).unwrap_err();
@@ -6200,7 +6103,7 @@ mod tests {
             assert!(Storage::db_instance_id(&raw).is_err());
         }
         let mut fallback = Storage::open_at(sandbox.0.join("fallback")).unwrap();
-        fallback.config_dir = Some(cfg.clone());
+        fallback.paths.config_dir = Some(cfg.clone());
         fallback.set_degraded_for_test(true);
         AFTER_MODE_B_COPY.with(|hook| hook.set(Some(|dir| {
             let parent = dir.parent().unwrap();
@@ -6214,7 +6117,7 @@ mod tests {
         assert!(!relocation_pending(&boot));
         assert!(Storage::db_instance_id(&Connection::open(&db).unwrap()).is_err());
         let mut reopened = Storage::open_at(target.clone()).unwrap();
-        reopened.config_dir = Some(cfg.clone());
+        reopened.paths.config_dir = Some(cfg.clone());
         let id = Storage::db_instance_id(&reopened.conn.lock().unwrap()).unwrap();
         assert_eq!(id.len(), 32);
         assert_eq!(reopened.load_settings().secret_policy, "skip");
@@ -6496,18 +6399,18 @@ mod tests {
             fs::copy(entry.path(), previous.join("images").join(entry.file_name())).unwrap();
         }
         // 1. 无标记时不删除
-        retry_cleanup(&root);
+        retry_cleanup(&root, false);
         assert!(previous.exists());
         // 2. P0-05: 空白标记或伪造明文标记一律拒绝删除，并自动清除无效标记
         fs::write(root.join(CLEANUP_PENDING), []).unwrap();
-        retry_cleanup(&root);
+        retry_cleanup(&root, false);
         assert!(previous.exists() && !root.join(CLEANUP_PENDING).exists());
         fs::write(root.join(CLEANUP_PENDING), b"forged-token").unwrap();
-        retry_cleanup(&root);
+        retry_cleanup(&root, false);
         assert!(previous.exists() && !root.join(CLEANUP_PENDING).exists());
         // 3. 本机 DPAPI 签发且绑定 ctime + db_sha256 的合法回滚目录正常清理（含原根前缀图片 P1-01）
         issue_cleanup_marker(&root, &previous).unwrap();
-        retry_cleanup(&root);
+        retry_cleanup(&root, false);
         assert!(!previous.exists() && !root.join(CLEANUP_PENDING).exists());
         // 4. 含图片的纯受管目录连续两次 Overwrite 覆盖恢复均不残留 `.bak_prev`
         restore(&store, &archive, password(""), RestoreMode::Overwrite).unwrap();
@@ -6698,7 +6601,7 @@ mod tests {
         let cfg_dir = sandbox.0.join("app_config");
         let boot = sandbox.0.join("boot_src");
         let mut store = Storage::open_at(boot.clone()).unwrap();
-        store.config_dir = Some(cfg_dir.clone());
+        store.paths.config_dir = Some(cfg_dir.clone());
         let (untrusted, warn) =
             reconcile_startup_machine_policy(&store.conn.lock().unwrap(), &cfg_dir, false);
         assert!(!untrusted && warn.is_none());
@@ -6846,7 +6749,7 @@ mod tests {
         }
         let degraded_temp = sandbox.0.join("degraded_tmp");
         let mut degraded_store = Storage::open_at(degraded_temp).unwrap();
-        degraded_store.config_dir = Some(cfg_dir.clone());
+        degraded_store.paths.config_dir = Some(cfg_dir.clone());
         let dup_b = degraded_store.upsert_text("shared memo text", "AppB").unwrap();
         degraded_store.update_note(dup_b, "批准").unwrap();
         let dup_num_b = degraded_store.upsert_text("shared amount text", "AppB").unwrap();
@@ -6944,7 +6847,7 @@ mod tests {
         }
         // 即便直接在离线篡改库上按默认目录模式重启，reconcile_startup_machine_policy 与 load_settings 仍强制回填本机 DPAPI 权威策略
         let mut reopened_tampered = Storage::open_at(replayed_dir.clone()).unwrap();
-        reopened_tampered.config_dir = Some(cfg_dir.clone());
+        reopened_tampered.paths.config_dir = Some(cfg_dir.clone());
         let (untrusted_reopen, _) = reconcile_startup_machine_policy(
             &reopened_tampered.conn.lock().unwrap(),
             &cfg_dir,
@@ -6973,7 +6876,7 @@ mod tests {
                  INSERT OR REPLACE INTO settings(key, value) VALUES('run_as_admin', '1');",
             )
             .unwrap();
-        legacy_store.config_dir = Some(legacy_cfg_dir.clone());
+        legacy_store.paths.config_dir = Some(legacy_cfg_dir.clone());
         let (legacy_untrusted, legacy_warn) = reconcile_startup_machine_policy(
             &legacy_store.conn.lock().unwrap(),
             &legacy_cfg_dir,
@@ -7010,7 +6913,7 @@ mod tests {
             .unwrap();
         let mut eco_store = Storage::open_at(sandbox.0.join("EcoExportSrc")).unwrap();
         let eco_cfg = sandbox.0.join("eco_cfg");
-        eco_store.config_dir = Some(eco_cfg.clone());
+        eco_store.paths.config_dir = Some(eco_cfg.clone());
         // 未登记 EcoPaste 根目录前绝不信任
         let (eco_cid, _, _) = eco_store
             .upsert_image(&[20, 140, 220, 255], None, 1, 1, "EcoPaste导入")
@@ -7114,7 +7017,7 @@ mod tests {
                 .unwrap();
         }
         let mut p03_degraded = Storage::open_at(sandbox.0.join("p03_temp_fallback")).unwrap();
-        p03_degraded.config_dir = Some(p03_cfg.clone());
+        p03_degraded.paths.config_dir = Some(p03_cfg.clone());
         p03_degraded.set_degraded_for_test(true);
         let mut init_s = p03_degraded.load_settings();
         p03_degraded.migrate_window_dip(&mut init_s, 1.5).unwrap();
@@ -7276,13 +7179,13 @@ mod tests {
                 .share_mode(1)
                 .open(&prev_img_files[0])
                 .unwrap();
-            retry_cleanup(&lc_root);
+            retry_cleanup(&lc_root, false);
             // 图像被占期间，`litepaste.db` 验证锚点与 `.litepaste-cleanup-pending` 授权标记均须完整保留
             assert!(lc_prev.join("litepaste.db").is_file());
             assert!(lc_root.join(CLEANUP_PENDING).is_file());
         }
         // 解锁后重试一次，`.bak_prev` 与标记均被彻底清除
-        retry_cleanup(&lc_root);
+        retry_cleanup(&lc_root, false);
         assert!(!lc_prev.exists() && !lc_root.join(CLEANUP_PENDING).exists());
 
         // (d) Round 6 P0-01: 验证预写 `.staged.dpapi` + SQLite `__policy_tx_id` 唯一原子提交点：
@@ -7388,8 +7291,8 @@ mod tests {
             )
             .unwrap();
         let installed = Storage::db_instance_id(&wl_store.conn.lock().unwrap()).unwrap();
-        let sealed_wl = build_sealed_cleanup_receipt(&wl_prev, &wl_root, &wl_prev, &installed).unwrap();
-        let parsed_wl = parse_cleanup_receipt(&sealed_wl, &wl_root, &wl_prev).unwrap();
+        let sealed_wl = build_sealed_cleanup_receipt(&wl_prev, &wl_root, &wl_prev, &installed, false).unwrap();
+        let parsed_wl = parse_cleanup_receipt(&sealed_wl, &wl_root, &wl_prev, false).unwrap();
         let late_personal = wl_prev.join("app_icons/my_late_personal_note.txt");
         fs::write(&late_personal, b"never delete late personal file").unwrap();
         assert!(matches!(
@@ -7510,5 +7413,166 @@ mod tests {
                 Some(PathBuf::from("images").join(&fname))
             );
         }
+    }
+
+    #[test]
+    fn overwrite_aborts_cleanly_while_external_reader_holds_wal() {
+        let src = crate::storage::tests::fixture();
+        src.upsert_text("incoming", "Editor").unwrap();
+        let archive = src.data_dir().with_extension("zip");
+        export(&src, &archive, password("")).unwrap();
+        for non_pure in [false, true] {
+            let target = crate::storage::tests::fixture();
+            target.upsert_text("original", "Editor").unwrap();
+            if non_pure {
+                fs::write(target.data_dir().join("personal.txt"), b"keep").unwrap();
+            }
+            let db_path = target.data_dir().join("litepaste.db");
+            let reader = Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let _read_tx = reader.unchecked_transaction().unwrap();
+            let _hold: i64 = _read_tx
+                .query_row("SELECT count(*) FROM clips", [], |r| r.get(0))
+                .unwrap();
+            assert!(restore(&target, &archive, password(""), RestoreMode::Overwrite).is_err());
+            drop(_read_tx);
+            drop(reader);
+            assert_eq!(target.query("all", "", "original", 10).unwrap().1, 1);
+            assert_eq!(target.query("all", "", "incoming", 10).unwrap().1, 0);
+        }
+    }
+
+    #[test]
+    fn merge_rejects_hash_content_collision_and_preserves_local_rich_payload() {
+        let target = crate::storage::tests::fixture();
+        let local_html = b"<p>local</p>";
+        target
+            .upsert_text_full("same text", "Editor", "", Some(local_html), None, false)
+            .unwrap();
+        let archive = target.data_dir().with_extension("merge-rich.zip");
+        let source = crate::storage::tests::fixture();
+        source
+            .upsert_text_full("same text", "Editor", "", Some(b"<p>evil</p>"), None, false)
+            .unwrap();
+        export(&source, &archive, password("")).unwrap();
+        restore(&target, &archive, password(""), RestoreMode::Merge).unwrap();
+        let row = target.query("all", "", "same text", 10).unwrap().0.remove(0);
+        assert_eq!(target.get_rich_payload(row.id).unwrap().0, local_html);
+
+        let bad_src = crate::storage::tests::fixture();
+        bad_src.upsert_text("same text", "Editor").unwrap();
+        bad_src
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE clips SET content='tampered'", [])
+            .unwrap();
+        let bad_archive = target.data_dir().with_extension("merge-bad.zip");
+        export(&bad_src, &bad_archive, password("")).unwrap();
+        assert!(restore(&target, &bad_archive, password(""), RestoreMode::Merge).is_err());
+    }
+
+    #[test]
+    fn v2_header_mutation_fails_and_v1_remains_readable() {
+        let src = crate::storage::tests::fixture();
+        src.upsert_text("secret note", "Editor").unwrap();
+        let files = TempDir::new(src.data_dir().parent().unwrap()).unwrap();
+        let v2_path = files.0.join("v2.lpbackup");
+        export(&src, &v2_path, password("pw")).unwrap();
+        let raw = fs::read(&v2_path).unwrap();
+        assert_eq!(&raw[..12], MAGIC);
+        let hlen = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        let mut header_json: serde_json::Value =
+            serde_json::from_slice(&raw[16..16 + hlen]).unwrap();
+        header_json["extra"] = serde_json::json!(1);
+        let mutated_header = serde_json::to_vec(&header_json).unwrap();
+        let mut mutated = Vec::new();
+        mutated.extend_from_slice(MAGIC);
+        mutated.extend_from_slice(&(mutated_header.len() as u32).to_le_bytes());
+        mutated.extend_from_slice(&mutated_header);
+        mutated.extend_from_slice(&raw[16 + hlen..]);
+        let mutated_path = files.0.join("mutated.lpbackup");
+        fs::write(&mutated_path, mutated).unwrap();
+        let target = crate::storage::tests::fixture();
+        assert_eq!(
+            restore(&target, &mutated_path, password("pw"), RestoreMode::Overwrite).unwrap_err(),
+            INTEGRITY
+        );
+
+        // 构造合法 LPBACKUP0001 密文，确认向后兼容解密。
+        let plain = files.0.join("plain.bin");
+        fs::write(&plain, b"legacy-v1-payload").unwrap();
+        let salt = [7u8; 16];
+        let prefix = [9u8; 16];
+        let key = derive("pw", &salt).unwrap();
+        let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref()).unwrap();
+        let hdr = serde_json::json!({
+            "kdf": {"memory_kib": 19456, "time_cost": 2, "parallelism": 1, "salt_hex": hex(&salt)},
+            "base_nonce_hex": hex(&prefix)
+        })
+        .to_string();
+        let mut v1_bytes = Vec::new();
+        v1_bytes.extend_from_slice(MAGIC_V1);
+        v1_bytes.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        v1_bytes.extend_from_slice(hdr.as_bytes());
+        let mut frame0 = b"legacy-v1-payload".to_vec();
+        cipher
+            .encrypt_in_place(XNonce::from_slice(&nonce(&prefix, 0)), &aad_v1(0, false), &mut frame0)
+            .unwrap();
+        v1_bytes.extend_from_slice(&(frame0.len() as u32).to_le_bytes());
+        v1_bytes.extend_from_slice(&frame0);
+        let mut fin = Vec::new();
+        cipher
+            .encrypt_in_place(XNonce::from_slice(&nonce(&prefix, 1)), &aad_v1(1, true), &mut fin)
+            .unwrap();
+        v1_bytes.extend_from_slice(&(fin.len() as u32).to_le_bytes());
+        v1_bytes.extend_from_slice(&fin);
+        let v1_path = files.0.join("v1.lpbackup");
+        let v1_out = files.0.join("v1.out");
+        fs::write(&v1_path, v1_bytes).unwrap();
+        decrypt(&v1_path, &v1_out, "pw").unwrap();
+        assert_eq!(fs::read(&v1_out).unwrap(), b"legacy-v1-payload");
+    }
+
+    #[test]
+    fn export_strips_legacy_exec_backup_and_sweep_is_conservative() {
+        let src = crate::storage::tests::fixture();
+        src.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings(key, value) VALUES('legacy_custom_exec_backup', '{\"ocr_rapidocr_exe\":\"C:/secret\"}')",
+                [],
+            )
+            .unwrap();
+        let out = src.data_dir().with_extension("strip.zip");
+        export(&src, &out, password("")).unwrap();
+        assert!(is_dest_inside_data_root(&src.data_dir().join("x.zip"), &src.data_dir()));
+        assert!(!is_dest_inside_data_root(&out, &src.data_dir()));
+        assert!(!is_dest_inside_data_root(&out, &src.data_dir().join("nonexistent-root")));
+
+        let temp = private_stage().unwrap();
+        let unpacked = unpack(&out, "", &temp.0).unwrap();
+        let conn = Connection::open(unpacked.join("litepaste.db")).unwrap();
+        let leaked: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM settings WHERE key='legacy_custom_exec_backup'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0);
+
+        let sandbox = TempDir::new(&std::env::temp_dir()).unwrap();
+        let matching = sandbox.0.join(format!("litepaste-{}", "a".repeat(32)));
+        let non_matching = sandbox.0.join("litepaste-user-dir");
+        fs::create_dir(&matching).unwrap();
+        fs::create_dir(&non_matching).unwrap();
+        assert_eq!(sweep_stale_private_stages_in(&sandbox.0, std::time::Duration::from_secs(3600)), 0);
+        assert_eq!(sweep_stale_private_stages_in(&sandbox.0, std::time::Duration::ZERO), 1);
+        assert!(!matching.exists() && non_matching.exists());
     }
 }

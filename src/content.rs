@@ -86,7 +86,8 @@ pub fn detect_text_sub_kind(text: &str) -> &'static str {
         }
     }
     if parse_css_color(s).is_some() { return "color"; }
-    if !s.starts_with(r"\\") && !s.starts_with("//") && std::path::Path::new(s).is_absolute() && std::path::Path::new(s).exists() { return "path"; }
+    let path = std::path::Path::new(s);
+    if !crate::fs_guard::is_unc_like(path) && path.is_absolute() && path.exists() { return "path"; }
     ""
 }
 /// 仅生成可读文本，不执行 HTML，也不加载外部资源。
@@ -142,6 +143,23 @@ pub fn format_html_readable(raw: &[u8]) -> String {
 
 #[cfg(test)]
 mod html_tests {
+    #[test]
+    fn color_ranges_and_text_classification() {
+        use super::{detect_text_sub_kind, parse_css_color};
+        assert_eq!(parse_css_color("#1aF8"), Some((17, 170, 255, 136)));
+        assert_eq!(parse_css_color("hsla(-120deg,100%,50%,50%)"), Some((0,0,255,128)));
+        for bad in ["#abcdé", "rgb(256,0,0)", "rgba(1,2,3,NaN)", "hsl(inf,0%,0%)"] {
+            assert_eq!(parse_css_color(bad), None);
+        }
+        assert_eq!(detect_text_sub_kind("HTTPS://example.org"), "url");
+        assert_eq!(detect_text_sub_kind("用户+test@example.org"), "email");
+        assert_eq!(detect_text_sub_kind("a..b@example.org"), "");
+        assert_eq!(detect_text_sub_kind("https://example.org\ntext"), "");
+        assert_eq!(detect_text_sub_kind("#112233"), "color");
+        assert_eq!(detect_text_sub_kind(r"\\?\UNC\offline-host\share\a.txt"), "");
+        assert_eq!(detect_text_sub_kind(r"UNC\offline-host\share\a.txt"), "");
+    }
+
     #[test]
     fn self_closing_blocks_and_uppercase_entities() {
         assert_eq!(super::format_html_readable(br#"<script src="x"/><head/><p>A&NBSP;&AMP;B</p>"#),"A &B");

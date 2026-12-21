@@ -166,6 +166,28 @@ impl StagedImageFilesGuard {
             .chain(self.stage_names.iter().map(String::as_str)).collect();
         let _ = crate::backup::remove_pending_orphan_asset_entries(&self.data_dir, &self.db_instance_id, &names);
     }
+    fn rollback_entries(&mut self, file_from: usize, stage_from: usize) {
+        let mut cleaned: Vec<String> = self.stage_names.drain(stage_from..).collect();
+        let removed: Vec<_> = self.files.drain(file_from..).collect();
+        for (path, len, hash) in removed.into_iter().rev() {
+            if matches!(crate::fs_guard::remove_verified_file_atomic(&path, len, &hash),
+                crate::fs_guard::RemoveFileOutcome::TransientBusy)
+            {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                cleaned.push(name.to_owned());
+            }
+        }
+        let refs: Vec<&str> = cleaned.iter().map(String::as_str).collect();
+        let _ = crate::backup::remove_pending_orphan_asset_entries(&self.data_dir, &self.db_instance_id, &refs);
+    }
+
+    fn rollback_since(&mut self, file_from: usize, stage_from: usize) {
+        if self.files.len() > file_from || self.stage_names.len() > stage_from {
+            self.rollback_entries(file_from, stage_from);
+        }
+    }
 }
 
 impl Drop for StagedImageFilesGuard {
@@ -173,19 +195,16 @@ impl Drop for StagedImageFilesGuard {
         if self.committed {
             return;
         }
-        let mut cleaned: Vec<_> = self.stage_names.iter().map(String::as_str).collect();
-        for (path, len, hash) in self.files.iter().rev() {
-            if matches!(crate::backup::remove_verified_file_atomic(path, *len, hash),
-                crate::backup::RemoveFileOutcome::TransientBusy)
-            {
-                continue;
-            }
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                cleaned.push(name);
-            }
-        }
-        let _ = crate::backup::remove_pending_orphan_asset_entries(&self.data_dir, &self.db_instance_id, &cleaned);
+        self.rollback_entries(0, 0);
     }
+}
+
+use crate::runtime_state::PauseState;
+
+#[derive(Clone)]
+pub(crate) struct StoragePaths {
+    pub bootstrap: PathBuf,
+    pub config_dir: Option<PathBuf>,
 }
 
 /// 本地 SQLite + 图片磁盘缓存存储层
@@ -193,7 +212,8 @@ impl Drop for StagedImageFilesGuard {
 pub struct Storage {
     warning: Option<String>,
     degraded: Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) config_dir: Option<PathBuf>,
+    pub(crate) paths: StoragePaths,
+    pause: Arc<PauseState>,
     pub(crate) policy_untrusted: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) root: Arc<RwLock<PathBuf>>,
@@ -204,6 +224,28 @@ pub struct Storage {
 
 #[derive(Debug)]
 pub struct ClipGroup { pub id: i64, pub name: String, pub item_count: usize }
+
+// 在 file_gate 和 conn 同时持有期间构建和使用，包含已软删除记录及交叉引用。
+#[derive(Default)]
+struct ImageReferences(std::collections::HashMap<String, std::collections::HashSet<i64>>);
+
+impl ImageReferences {
+    fn load(conn: &Connection, root: &Path) -> Result<Self, String> {
+        let mut refs = Self::default();
+        let mut stmt = conn.prepare("SELECT id,image_path,thumb_path FROM clips WHERE image_path!='' OR thumb_path!=''").map_err(migration_error)?;
+        let mut rows = stmt.query([]).map_err(migration_error)?;
+        while let Some(row) = rows.next().map_err(migration_error)? {
+            let id = row.get(0).map_err(migration_error)?;
+            for index in [1, 2] {
+                let raw = row.get_ref(index).map_err(migration_error)?.as_str().map_err(migration_error)?;
+                if !raw.is_empty() && !crate::fs_guard::is_unc_like(Path::new(raw)) {
+                    refs.0.entry(crate::fs_guard::normalize_local_key(&root.join(raw))).or_default().insert(id);
+                }
+            }
+        }
+        Ok(refs)
+    }
+}
 
 fn group_name(name: &str) -> Result<&str, String> {
     let name = name.trim();
@@ -263,14 +305,14 @@ pub(crate) fn migrate_v04_schema(conn: &Connection) -> rusqlite::Result<()> {
 
 fn migration_error(err:impl std::fmt::Display)->String {err.to_string()}
 fn decode_file(path:&Path)->Option<ClipboardSnapshot>{
-    clipboard::image_snapshot(&clipboard::read_image_bytes(path).ok()?,String::new(),String::new(),SourceTrust::Relay)
+    clipboard::image_snapshot(clipboard::read_image_bytes(path).ok()?,String::new(),String::new(),SourceTrust::Relay)
 }
 fn store_original(root:&Path,snapshot:&ClipboardSnapshot)->Result<PathBuf,String>{
     let ClipboardSnapshot::Image{raw_original,hash,rgba,width,height,..}=snapshot else {return Err("不是图像".into());};
     let images_dir = root.join("images");
     let fname = format!("{hash}.{}", raw_original.as_ref().map_or("png", |(_, ext)| *ext));
     let target = images_dir.join(&fname);
-    if crate::backup::is_strict_managed_child_file(&target, &images_dir, true) {
+    if crate::fs_guard::is_strict_managed_child_file(&target, &images_dir, true) {
         return Ok(target);
     }
     if let Some((bytes, _)) = raw_original {
@@ -282,6 +324,47 @@ fn store_original(root:&Path,snapshot:&ClipboardSnapshot)->Result<PathBuf,String
         let dyn_img = image::DynamicImage::ImageRgba8(buf);
         crate::backup::encode_png_to_managed_asset(&images_dir, &fname, true, &dyn_img)
     }
+}
+fn store_original_staged(staged:&mut StagedImageFilesGuard,snapshot:&ClipboardSnapshot)->Result<PathBuf,String>{
+    let ClipboardSnapshot::Image{raw_original,hash,rgba,width,height,..}=snapshot else {return Err("不是图像".into());};
+    let images_dir = staged.data_dir.join("images");
+    let fname = format!("{hash}.{}", raw_original.as_ref().map_or("png", |(_, ext)| *ext));
+    let target = images_dir.join(&fname);
+    if crate::fs_guard::is_strict_managed_child_file(&target, &images_dir, true) {
+        return Ok(target);
+    }
+    let bytes: std::borrow::Cow<'_, [u8]> = if let Some((bytes, _)) = raw_original {
+        std::borrow::Cow::Borrowed(bytes.as_slice())
+    } else {
+        let buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_raw(*width, *height, rgba.clone())
+                .ok_or_else(|| "构造 RGBA 图像缓冲区失败".to_string())?;
+        let dyn_img = image::DynamicImage::ImageRgba8(buf);
+        std::borrow::Cow::Owned(crate::backup::encode_png_bytes(&dyn_img)?)
+    };
+    staged.stage(&fname, &bytes, |path| {
+        clipboard::detect_animated_format(&bytes).is_none()
+            && matches!(decode_file(path), Some(ClipboardSnapshot::Image {
+                hash: disk_hash, width: w, height: h, is_animated: false, ..
+            }) if disk_hash == *hash && w == *width && h == *height)
+    })
+}
+fn decode_image_bounded(path: &Path) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+fn thumb_content_matches(item: &ClipItem, current: &ClipItem) -> bool {
+    if item.kind != current.kind { return false; }
+    if item.kind == "image" && item.content.is_empty() {
+        return current.image_path == item.image_path;
+    }
+    current.content == item.content
+        || (item.content.chars().count() == 32768 && current.content.starts_with(&item.content))
 }
 fn authoritative(app:&str)->bool { !app.is_empty() && app!="EcoPaste导入" && !app.eq_ignore_ascii_case("litepaste") && !app.eq_ignore_ascii_case("litepaste.exe") && !clipboard::is_clipboard_relay_app(app) }
 type FileHashCache=HashMap<[u8;32],(String,u32,u32,bool)>;
@@ -362,11 +445,27 @@ impl Storage {
 
     /// 打开或初始化本地数据库与图片缓存目录
     pub fn open() -> Result<Self, String> {
-        let base_dir = Self::bootstrap_dir()?;
-        let cfg_dir = Self::app_config_dir()?;
-        crate::backup::reconcile_pending_relocation_for_startup(&base_dir, Some(&cfg_dir))?;
-        let mut storage = Self::open_bootstrap(&base_dir)?;
-        storage.config_dir = Some(cfg_dir.clone());
+        // 只有生产入口探测旧版本默认资源根，注入环境只使用显式导入的目录。
+        if let Some(modern) = std::env::var_os("LOCALAPPDATA")
+            .and_then(|p| detect_modern_ecopaste_root_at(&PathBuf::from(p).join("com.ayangweb.eco-paste")))
+        {
+            Self::register_trusted_ecopaste_root(&modern, None);
+        }
+        if let Some(legacy) = detect_ecopaste_data_dir() {
+            Self::register_trusted_ecopaste_root(&legacy, None);
+        }
+        Self::open_with_env(StoragePaths {
+            bootstrap: Self::bootstrap_dir()?,
+            config_dir: Some(Self::app_config_dir()?),
+        }, crate::runtime_state::PAUSE.clone())
+    }
+
+    pub(crate) fn open_with_env(paths: StoragePaths, pause: Arc<PauseState>) -> Result<Self, String> {
+        let cfg_dir = paths.config_dir.clone().ok_or("缺少配置目录")?;
+        crate::backup::reconcile_pending_relocation_for_startup(&paths.bootstrap, Some(&cfg_dir))?;
+        let mut storage = Self::open_bootstrap(&paths.bootstrap)?;
+        storage.paths = paths;
+        storage.pause = pause;
         if !storage.is_degraded_fallback() {
             let is_custom = storage.is_custom_data_dir();
             let _files = storage.file_gate.lock().map_err(migration_error)?;
@@ -383,7 +482,7 @@ impl Storage {
                     storage.warning = warn;
                 }
                 if storage.warning.is_none() {
-                    crate::backup::retry_cleanup_with_conn(&storage.data_dir(), Some(&conn));
+                    crate::backup::retry_cleanup_with_conn(&storage.data_dir(), Some(&conn), !is_custom);
                 }
             }
         }
@@ -417,13 +516,15 @@ impl Storage {
                 return Self::open_at(root);
             }
             // 盘符可能在权限检查与实际打开之间失效。
-            if let Ok(store) = Self::open_at(root) {
+            if let Ok(mut store) = Self::open_at(root) {
+                store.paths.bootstrap = bootstrap.to_owned();
                 return Ok(store);
             }
         }
         let temp = std::env::temp_dir().join(format!("LitePaste-offline-fallback-{}-{}", std::process::id(), Local::now().timestamp_nanos_opt().unwrap_or_default()));
         fs::create_dir(&temp).map_err(migration_error)?;
         let mut store = Self::open_at(temp)?;
+        store.paths.bootstrap = bootstrap.to_owned();
         store.degraded.store(true, Ordering::Release);
         store.warning = Some("自定义数据目录当前不可用，已进入临时保护模式，请检查磁盘或重新指定目录".into());
         crate::diagnostics::event("storage", "fallback", "unavailable", 0);
@@ -433,14 +534,14 @@ impl Storage {
     pub(crate) fn open_at(data_dir: PathBuf) -> Result<Self, String> {
         recover_previous(&data_dir)?;
         if data_dir.exists() {
-            crate::backup::ensure_dir_not_reparse(&data_dir, "数据目录")?;
+            crate::fs_guard::ensure_dir_not_reparse(&data_dir, "数据目录")?;
         }
         let app_icons_dir = data_dir.join("app_icons");
         fs::create_dir_all(&app_icons_dir).map_err(|e| e.to_string())?;
-        crate::backup::ensure_dir_not_reparse(&app_icons_dir, "受管图标目录")?;
+        crate::fs_guard::ensure_dir_not_reparse(&app_icons_dir, "受管图标目录")?;
         let images_dir = data_dir.join("images");
         fs::create_dir_all(&images_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
-        crate::backup::ensure_dir_not_reparse(&images_dir, "受管图片目录")?;
+        crate::fs_guard::ensure_dir_not_reparse(&images_dir, "受管图片目录")?;
         crate::backup::ensure_managed_root_marker(&data_dir)?;
 
         let db_path = data_dir.join("litepaste.db");
@@ -458,7 +559,8 @@ impl Storage {
         Ok(Self {
             warning,
             degraded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            config_dir: None,
+            paths: StoragePaths { bootstrap: data_dir.clone(), config_dir: None },
+            pause: Arc::default(),
             policy_untrusted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             conn: Arc::new(Mutex::new(conn)),
             root: Arc::new(RwLock::new(data_dir)),
@@ -545,7 +647,7 @@ impl Storage {
         win_height: i32,
         mark_dip_migrated: bool,
     ) -> Result<(), String> {
-        if crate::win_hooks::is_maintenance_paused() || self.is_degraded_fallback() {
+        if self.pause.is_maintenance_paused() || self.is_degraded_fallback() {
             return Ok(());
         }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -606,6 +708,7 @@ impl Storage {
     pub fn run_phase_a_fast_clean(&self)->Result<usize,String>{
         fn paths_in(content:&str)->impl Iterator<Item=&str> {content.lines().map(str::trim).filter(|p|!p.is_empty())}
         let files=self.file_gate.lock().map_err(migration_error)?;
+        let generation=self.generation();
         let rows={let conn=self.conn.lock().map_err(migration_error)?;let mut stmt=conn.prepare("SELECT id,content,thumb_path,pinned=0 AND top_pinned=0 AND trim(note)='' AND group_id=0,hash_ver FROM clips WHERE kind='files' AND hash_ver < 2").map_err(migration_error)?;
             let rows=stmt.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,i64>(4)?))).map_err(migration_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(migration_error)?;
             if rows.iter().any(|(_,content,_,eligible,ver)|{let mut paths=paths_in(content);*ver==0 && *eligible && paths.next().is_some_and(clipboard::is_ephemeral_clipboard_image) && paths.next().is_none()}) || conn.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE kind='image' AND hash_ver=0 AND hash_ver < 2)",[],|r|r.get::<_,bool>(0)).map_err(migration_error)?{self.pre_v06_snapshot(&conn)?;}rows};
@@ -635,11 +738,20 @@ impl Storage {
                 tx.execute("UPDATE clips SET kind='image',content=?2,image_path=?2,preview=?3,width=?4,height=?5,char_count=0,hash_ver=2 WHERE id=?1",params![id,path.to_string_lossy(),format!("图片 {width} × {height}"),width,height]).map_err(migration_error)?;
                 Self::merge_images(&tx,&root,&hash,width,height,&candidates,&mut garbage).map_err(migration_error)?;
             }else{tx.execute("UPDATE clips SET preview=?1,hash_ver=?2 WHERE id=?3",params![preview,if ver==1 {3} else {2},id]).map_err(migration_error)?;}changed+=1;
-        }tx.commit().map_err(migration_error)?;}drop(files);for path in garbage {self.remove_managed_file(&path);}Ok(changed)
+        }tx.commit().map_err(migration_error)?;}
+        if !garbage.is_empty() && !self.pause.is_maintenance_paused() && self.generation()==generation {
+            if let Ok(conn)=self.conn.lock() {
+                if let Ok(refs)=ImageReferences::load(&conn,&self.data_dir()) {
+                    for path in garbage { let _=self.remove_managed_file_locked(&path,None,Some(generation),&refs); }
+                }
+            }
+        }
+        drop(files);Ok(changed)
     }
     fn merge_images(conn:&Connection,root:&Path,hash:&str,width:u32,height:u32,candidates:&[i64],garbage:&mut Vec<String>)->rusqlite::Result<Vec<(i64,i64)>>{
         let mut ids=candidates.to_vec();if let Some(id)=conn.query_row("SELECT id FROM clips WHERE hash=?1",[hash],|r|r.get(0)).optional()? {if !ids.contains(&id){ids.push(id);}}
         let mut rows=Vec::new();for id in ids {if let Some(row)=conn.query_row("SELECT deleted_at,source_app,created_at,source_exe,image_path,thumb_path,pinned,top_pinned,is_sensitive,use_count,updated_at,group_id,note,ocr_text,rich_flags FROM clips WHERE id=?1",[id],|r|Ok((id,r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,i64>(6)?,r.get::<_,i64>(7)?,r.get::<_,i64>(8)?,r.get::<_,i64>(9)?,r.get::<_,i64>(10)?,r.get::<_,i64>(11)?,r.get::<_,String>(12)?,r.get::<_,String>(13)?,r.get::<_,i64>(14)?))).optional()? {rows.push(row);}}
+        if rows.iter().any(|row| row.1 == 1) { return Ok(vec![]); }
         rows.sort_by_key(|r|(r.1!=0,!authoritative(&r.2),r.3,r.0));let Some(first)=rows.first() else{return Ok(vec![]);};let winner=first.0;
         let source=rows.iter().find(|r|authoritative(&r.2)).or_else(||rows.iter().find(|r|!r.2.is_empty())).unwrap_or(first);
         let choose=|thumb:bool|{rows.iter().map(|r|if thumb{&r.6}else{&r.5}).filter(|p|!p.is_empty()).map(|p|root.join(p)).filter(|p|p.is_file()).min_by_key(|p|!clipboard::path_under_dir(p,&root.join("images"))).map(|p|p.to_string_lossy().into_owned()).unwrap_or_else(||if thumb{first.6.clone()}else{first.5.clone()})};let image=choose(false);let thumb=choose(true);
@@ -648,18 +760,20 @@ impl Storage {
         conn.execute("UPDATE clips SET hash=?1,hash_ver=2,content=?2,image_path=?2,thumb_path=?3,width=?4,height=?5,source_app=?6,source_exe=?7,deleted_at=?8,pinned=?9,top_pinned=?10,is_sensitive=?11,use_count=?12,created_at=?13,updated_at=?14,group_id=?15,note=?16,ocr_text=?17,rich_flags=?18,preview=?19 WHERE id=?20",params![hash,image,thumb,width,height,source.2,source.4,rows.iter().map(|r|r.1).min(),rows.iter().map(|r|r.7).max(),rows.iter().map(|r|r.8).max(),rows.iter().map(|r|r.9).max(),rows.iter().map(|r|r.10).max(),rows.iter().map(|r|r.3).min(),rows.iter().map(|r|r.11).max(),rows.iter().map(|r|r.12).find(|v|*v!=0).unwrap_or(0),notes.join(" | "),rows.iter().map(|r|&r.14).max_by_key(|v|v.chars().count()),rows.iter().fold(0,|flags,r|flags|r.15),format!("图片 {width} × {height}"),winner])?;Ok(losers.into_iter().map(|id|(id,winner)).collect())
     }
     pub fn run_phase_b_batch(&self,batch_size:usize,cache:&mut FileHashCache)->Result<(usize,Vec<(i64,i64)>),String>{
+        if self.pause.is_maintenance_paused() { return Ok((0, vec![])); }
         let generation=self.generation();let root=self.data_dir();let cutoff=Local::now().timestamp_millis()-30_000;
         let rows={let conn=self.conn.lock().map_err(migration_error)?;let mut stmt=conn.prepare("WITH eligible AS (SELECT id,width,height,image_path,hash,hash_ver FROM clips WHERE kind='image' AND hash_ver=0 AND deleted_at=0 AND (created_at<=?1 OR trim(ocr_text)!='')), buckets AS (SELECT width,height,count(*) n,sum(hash_ver=0) legacy FROM eligible GROUP BY width,height HAVING legacy>0), ranked AS (SELECT *,coalesce(sum(min(n,?2)) OVER (ORDER BY (n>1) DESC,width,height ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) prior FROM buckets) SELECT c.id,c.image_path,c.hash FROM eligible c JOIN ranked b USING(width,height) WHERE (b.prior=0 OR b.prior+b.n<=?2) AND (b.n<=?2 OR c.hash_ver=0) ORDER BY b.prior,c.hash_ver,c.id LIMIT ?2").map_err(migration_error)?;
             let rows=stmt.query_map(params![cutoff,batch_size],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(migration_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(migration_error)?;if !rows.is_empty(){self.pre_v06_snapshot(&conn)?;}rows};
         if rows.is_empty(){return Ok((0,vec![]));}
-        let mut decoded=Vec::new();{let _heavy=crate::backup::HEAVY_LOCK.lock().map_err(migration_error)?;
+        let mut decoded=Vec::new();{let _heavy=crate::runtime_state::HEAVY_LOCK.lock().map_err(migration_error)?;
+        if self.pause.is_maintenance_paused() || self.generation()!=generation { return Ok((0, vec![])); }
         for (id,path,old_hash) in rows {let disk=root.join(&path);
             let value=(|| {let mut file=fs::File::open(&disk).ok()?;let mut digest=Sha256::new();std::io::copy(&mut file,&mut digest).ok()?;
                 let key:[u8;32]=digest.finalize().into();if let Some(hit)=cache.get(&key){return Some(hit.clone());}
                 let ClipboardSnapshot::Image{hash,width,height,is_animated,..}=decode_file(&disk)? else{return None;};
                 let entry=(hash,width,height,is_animated);cache.insert(key,entry.clone());Some(entry)
             })();decoded.push((id,path,old_hash,value));}}
-        let files=self.file_gate.lock().map_err(migration_error)?;if self.generation()!=generation{return Ok((0,vec![]));}
+        let files=self.file_gate.lock().map_err(migration_error)?;if self.pause.is_maintenance_paused() || self.generation()!=generation{return Ok((0,vec![]));}
         let mut garbage=Vec::new();let mut losers=Vec::new();let mut count=0;
         {let mut conn=self.conn.lock().map_err(migration_error)?;let tx=conn.transaction().map_err(migration_error)?;let mut groups=BTreeMap::new();
         for (id,path,old_hash,value) in decoded {if !tx.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE id=?1 AND image_path=?2 AND hash=?3 AND deleted_at=0 AND hash_ver=0)",params![id,path,old_hash],|r|r.get::<_,bool>(0)).map_err(migration_error)?{continue;}
@@ -668,24 +782,42 @@ impl Storage {
             let mut check=tx.prepare("SELECT created_at,ocr_text,deleted_at FROM clips WHERE hash=?1 OR id=?2").map_err(migration_error)?;
             let mut hot=false;
             for id in &ids {let mut rows=check.query(params![hash,id]).map_err(migration_error)?;while let Some(row)=rows.next().map_err(migration_error)? {
+                if row.get::<_,i64>(2).map_err(migration_error)? == 1 { hot=true; break; }
                 if row.get::<_,i64>(2).map_err(migration_error)?==0 && row.get::<_,i64>(0).map_err(migration_error)?>cutoff && row.get::<_,String>(1).map_err(migration_error)?.trim().is_empty(){hot=true;break;}
             }if hot{break;}}
-            if hot{continue;}count+=ids.len();losers.extend(Self::merge_images(&tx,&root,&hash,width,height,&ids,&mut garbage).map_err(migration_error)?);}tx.commit().map_err(migration_error)?;}drop(files);
-        for path in garbage{self.remove_managed_file(&path);}Ok((count,losers))
+            if hot{continue;}count+=ids.len();losers.extend(Self::merge_images(&tx,&root,&hash,width,height,&ids,&mut garbage).map_err(migration_error)?);}tx.commit().map_err(migration_error)?;}
+        if !garbage.is_empty() && !self.pause.is_maintenance_paused() && self.generation()==generation {
+            if let Ok(conn)=self.conn.lock() {
+                if let Ok(refs)=ImageReferences::load(&conn,&self.data_dir()) {
+                    for path in garbage { let _=self.remove_managed_file_locked(&path,None,Some(generation),&refs); }
+                }
+            }
+        }
+        drop(files);Ok((count,losers))
     }
     pub fn spawn_phase_b_worker(&self,changed:impl Fn(u64,Vec<(i64,i64)>)+Send+'static){
-        let (sender,receiver)=std::sync::mpsc::sync_channel(1);*self.phase_b_wake.lock().unwrap()=Some(sender);let store=self.clone();
-        std::thread::spawn(move ||{use std::time::Duration;std::thread::sleep(Duration::from_millis(1500));let mut cache=HashMap::new();loop {let generation=store.generation();match store.run_phase_b_batch(14,&mut cache){Ok((0,_))|Err(_)=>{let hot=store.conn.lock().ok().and_then(|conn|conn.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE kind='image' AND hash_ver=0 AND deleted_at=0)",[],|r|r.get::<_,bool>(0)).ok()).unwrap_or(false);if hot {let _=receiver.recv_timeout(Duration::from_secs(30));}else if receiver.recv().is_err(){break;}cache.clear();},Ok((_,ids))=>{if !ids.is_empty(){changed(generation,ids);}std::thread::sleep(Duration::from_millis(40));}}}});
+        let (sender,receiver)=std::sync::mpsc::sync_channel(1);*self.phase_b_wake.lock().unwrap_or_else(|e| e.into_inner())=Some(sender);
+        let mut store=self.clone();
+        // 不在工作线程内持有 sender 所在的 Arc，避免引用环阻止外部 Storage 释放后线程退出。
+        store.phase_b_wake=Arc::default();
+        let _=std::thread::Builder::new().name("litepaste-phase-b".into()).spawn(move ||{
+            use std::sync::mpsc::RecvTimeoutError;
+            use std::time::Duration;
+            std::thread::sleep(Duration::from_millis(1500));let mut cache=HashMap::new();
+            loop {let generation=store.generation();match store.run_phase_b_batch(14,&mut cache){
+                Ok((0,_))|Err(_)=>{let hot=store.conn.lock().ok().and_then(|conn|conn.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE kind='image' AND hash_ver=0 AND deleted_at=0)",[],|r|r.get::<_,bool>(0)).ok()).unwrap_or(false);
+                    if hot {if matches!(receiver.recv_timeout(Duration::from_secs(30)),Err(RecvTimeoutError::Disconnected)){break;}}
+                    else if receiver.recv().is_err(){break;}
+                    cache.clear();},
+                Ok((_,ids))=>{if !ids.is_empty(){changed(generation,ids);}std::thread::sleep(Duration::from_millis(40));}}}});
     }
-    pub(crate) fn wake_phase_b(&self){if let Some(sender)=self.phase_b_wake.lock().unwrap().as_ref(){let _=sender.try_send(());}}
-    pub fn data_dir(&self) -> PathBuf { self.root.read().unwrap().clone() }
+    pub(crate) fn wake_phase_b(&self){if let Some(sender)=self.phase_b_wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref(){let _=sender.try_send(());}}
+    pub fn data_dir(&self) -> PathBuf { self.root.read().unwrap_or_else(|e| e.into_inner()).clone() }
     pub fn is_custom_data_dir(&self) -> bool {
         if self.is_degraded_fallback() {
             return true;
         }
-        Self::bootstrap_dir()
-            .map(|b| !crate::backup::same_local_path(&self.data_dir(), &b))
-            .unwrap_or(false)
+        !crate::fs_guard::same_local_path(&self.data_dir(), &self.paths.bootstrap)
     }
     pub fn data_dir_mode_label(&self) -> &'static str {
         if self.is_degraded_fallback() {
@@ -721,23 +853,13 @@ impl Storage {
     }
     /// 返回独立于 data/ 的配置根目录（用于存放 DPAPI 加密凭据，不随数据覆盖恢复或明文备份导出）
     pub fn app_config_dir() -> Result<PathBuf, String> {
-        #[cfg(test)]
-        {
-            Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join("test-app-config"))
+        if let Some(root) = Self::portable_root() {
+            return Ok(root.join("config"));
         }
-        #[cfg(not(test))]
-        {
-            if let Some(root) = Self::portable_root() {
-                return Ok(root.join("config"));
-            }
-            ProjectDirs::from("dev", "LitePaste", "LitePaste")
-                .map(|p| p.config_local_dir().to_path_buf())
-                .ok_or_else(|| "无法定位本地配置目录".into())
-        }
+        ProjectDirs::from("dev", "LitePaste", "LitePaste")
+            .map(|p| p.config_local_dir().to_path_buf())
+            .ok_or_else(|| "无法定位本地配置目录".into())
     }
-
 
     fn apply_setting_kv(s: &mut AppSettings, k: &str, v: String) {
         match k {
@@ -955,7 +1077,7 @@ impl Storage {
         }
         if self.is_policy_untrusted() {
             Self::enforce_fail_closed_policy(&mut s);
-        } else if let Some(ref cfg_dir) = self.config_dir {
+        } else if let Some(ref cfg_dir) = self.paths.config_dir {
             match crate::secrets::load_authoritative_machine_policy_with_anchor(cfg_dir, &anchor_state) {
                 Ok(crate::secrets::MachinePolicyLoad::Loaded(auth_map)) => {
                     for (def_k, def_v) in Self::machine_policy_map_from_settings(&AppSettings::default()) {
@@ -988,18 +1110,18 @@ impl Storage {
     /// - 维护/迁移期间、策略文件校验异常（untrusted）期间或离线降级回退期间一律拒绝覆写本机权威策略；
     /// - 采用预写 `.staged.dpapi` + SQLite `__policy_tx_id` 唯一原子提交点协议，SQLite 提交前崩溃自动回滚、提交后崩溃自动前滚。
     pub fn save_settings(&self, s: &AppSettings) -> Result<(), String> {
-        if crate::win_hooks::is_maintenance_paused() {
+        if self.pause.is_maintenance_paused() {
             return Err("正在执行数据迁移或备份维护，请稍候再修改设置".into());
         }
         if self.is_policy_untrusted() {
             return Err("本机安全配置文件校验异常，当前处于严格隐私保护模式，已禁止覆写安全策略".into());
         }
-        if self.is_degraded_fallback() && self.config_dir.is_some() {
+        if self.is_degraded_fallback() && self.paths.config_dir.is_some() {
             return Err("当前处于自定义目录离线保护模式，请先恢复磁盘或重新指定存储目录后再修改设置".into());
         }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let prev_anchor = self.policy_anchor(&conn);
-        let policy_guard = if let Some(ref cfg_dir) = self.config_dir {
+        let policy_guard = if let Some(ref cfg_dir) = self.paths.config_dir {
             let auth_map = Self::machine_policy_map_from_settings(s);
             Some(crate::secrets::save_authoritative_machine_policy_staged(
                 cfg_dir,
@@ -1104,20 +1226,24 @@ impl Storage {
 
     /// 按历史上限与保留天数清理超限未收藏记录（数据迁移与备份维护期间立即跳过，防止并发删改旧库）
     pub fn prune_history(&self, max_count: i32, retention_days: i32) -> Result<(), String> {
-        if crate::win_hooks::is_maintenance_paused() {
+        if self.pause.is_maintenance_paused() {
             return Ok(());
         }
         let gen_before = self.generation();
         self.purge_expired_deleted(300_000, 200)?;
-        if crate::win_hooks::is_maintenance_paused() || self.generation() != gen_before {
+        if self.pause.is_maintenance_paused() || self.generation() != gen_before {
             return Ok(());
         }
         let mut files = Vec::new();
+        let _files = self.file_gate.lock().map_err(|e| e.to_string())?;
+        if self.pause.is_maintenance_paused() || self.generation() != gen_before {
+            return Ok(());
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if self.pause.is_maintenance_paused() || self.generation() != gen_before {
+            return Ok(());
+        }
         {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            if crate::win_hooks::is_maintenance_paused() || self.generation() != gen_before {
-                return Ok(());
-            }
             let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
             if retention_days > 0 {
                 let cutoff = Local::now().timestamp_millis() - (retention_days as i64) * 86_400_000;
@@ -1132,9 +1258,12 @@ impl Storage {
                     .map_err(|e| e.to_string())?
                     .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
                 for (id, img, thumb) in rows {
-                    tx.execute("DELETE FROM clips WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
                     if !img.is_empty() || !thumb.is_empty() {
-                        files.push((img, thumb));
+                        // 先落入 deleted_at = 1 持久化待擦除队列，文件被占用或中断后下次清理自动重试。
+                        tx.execute("UPDATE clips SET deleted_at = 1, ocr_text = '' WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+                        files.push((id, img, thumb));
+                    } else {
+                        tx.execute("DELETE FROM clips WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -1154,28 +1283,33 @@ impl Storage {
                     .map_err(|e| e.to_string())?
                     .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
                 for (id, img, thumb) in rows {
-                    tx.execute("DELETE FROM clips WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
                     if !img.is_empty() || !thumb.is_empty() {
-                        files.push((img, thumb));
+                        tx.execute("UPDATE clips SET deleted_at = 1, ocr_text = '' WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+                        files.push((id, img, thumb));
+                    } else {
+                        tx.execute("DELETE FROM clips WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
                     }
                 }
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
-        let _files = self.file_gate.lock().map_err(|e| e.to_string())?;
-        if crate::win_hooks::is_maintenance_paused() || self.generation() != gen_before {
+        if files.is_empty() || self.pause.is_maintenance_paused() || self.generation() != gen_before {
             return Ok(());
         }
-        for (img, thumb) in files {
-            let _ = self.remove_managed_file_locked(&img, None, Some(gen_before));
-            let _ = self.remove_managed_file_locked(&thumb, None, Some(gen_before));
+        let mut refs = ImageReferences::load(&conn, &self.data_dir())?;
+        for (id, img, thumb) in files {
+            let _ = self.erase_tombstone_with_mode(&conn, &mut refs, id, &img, &thumb, gen_before, false);
         }
         Ok(())
     }
 
     /// 计算文本/文件列表记录的规范去重哈希（`text:<content>` / `files:<content>`）
     pub(crate) fn compute_kind_content_hash(kind: &str, content: &str) -> String {
-        Self::sha256_hex(format!("{kind}:{content}").as_bytes())
+        let mut hash = Sha256::new();
+        hash.update(kind);
+        hash.update(b":");
+        hash.update(content);
+        format!("{:x}", hash.finalize())
     }
 
     /// 计算十六进制 SHA-256 哈希
@@ -1212,10 +1346,10 @@ impl Storage {
 
     fn check_live_capture_generation(&self, expected_generation: Option<u64>) -> Result<(), String> {
         if expected_generation.is_some_and(|expected| {
-            crate::win_hooks::is_maintenance_paused()
+            self.pause.is_maintenance_paused()
                 || self.is_degraded_fallback()
                 || self.is_policy_untrusted()
-                || crate::win_hooks::is_capture_paused()
+                || self.pause.is_capture_paused()
                 || self.generation() != expected
         }) {
             return Err("剪贴板采集跨越了数据库切换或保护状态变更，已丢弃过期快照".into());
@@ -1254,7 +1388,7 @@ impl Storage {
             ON CONFLICT(hash) DO UPDATE SET updated_at=excluded.updated_at,source_app=excluded.source_app,
             source_exe=CASE WHEN excluded.source_exe!='' THEN excluded.source_exe ELSE clips.source_exe END,
             deleted_at=0,sub_kind=excluded.sub_kind,rich_flags=excluded.rich_flags,is_sensitive=excluded.is_sensitive RETURNING id",
-            params![text,Self::make_preview(text,240),Self::sha256_hex(format!("text:{text}").as_bytes()),text.chars().count() as i32,
+            params![text,Self::make_preview(text,240),Self::compute_kind_content_hash("text", text),text.chars().count() as i32,
                 source_app,source_exe,Local::now().timestamp_millis(),sub,flags,is_sensitive], |r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?;
         if flags != 0 {
             tx.execute("INSERT OR REPLACE INTO clip_payloads(clip_id,html_blob,rtf_blob) VALUES(?1,?2,?3)",params![id,html.unwrap_or_default(),rtf.unwrap_or_default()]).map_err(|e|e.to_string())?;
@@ -1292,7 +1426,7 @@ impl Storage {
     ) -> Result<i64, String> {
         let now = Local::now().timestamp_millis();
         let joined = paths.join("\n");
-        let hash = Self::sha256_hex(format!("files:{joined}").as_bytes());
+        let hash = Self::compute_kind_content_hash("files", &joined);
 
         let preview=Self::format_files_preview(paths);
 
@@ -1337,7 +1471,7 @@ impl Storage {
         let hash=crate::clipboard::compute_static_rgba_hash(width,height,rgba);
         match self.upsert_image_snapshot(rgba,raw_png.map(|p|(p,"png")),width,height,&hash,source_app,source_exe,crate::clipboard::SourceTrust::Authoritative)? {
             UpsertImageOutcome::Inserted{id,image_path,need_ocr}|UpsertImageOutcome::UpdatedVisible{id,image_path,need_ocr}=>Ok((id,image_path,need_ocr)),
-            UpsertImageOutcome::AbsorbedSilent{..}=>unreachable!(),
+            UpsertImageOutcome::AbsorbedSilent{..}=>Err("敏感截图正在清理".into()),
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -1349,7 +1483,7 @@ impl Storage {
 
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_image_snapshot_at_generation(
-        &self, rgba: &[u8], original: Option<(&[u8], &str)>, width: u32, height: u32,
+        &self, rgba: impl Into<Vec<u8>>, original: Option<(&[u8], &str)>, width: u32, height: u32,
         hash: &str, source_app: &str, source_exe: &str, trust: crate::clipboard::SourceTrust,
         expected_generation: Option<u64>,
     ) -> Result<UpsertImageOutcome, String> {
@@ -1362,8 +1496,13 @@ impl Storage {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             self.check_live_capture_generation(expected_generation)?;
             if let Some((id,path,ocr,thumb,previous,updated,deleted))=conn.query_row("SELECT id,image_path,ocr_text,thumb_path,source_app,updated_at,deleted_at FROM clips WHERE hash=?1",[hash],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).optional().map_err(|e|e.to_string())? {
-                let has_original=Path::new(&path).is_file();
-                let intact=has_original && Path::new(&thumb).is_file();
+                if deleted == 1 { return Ok(UpsertImageOutcome::AbsorbedSilent { id }); }
+                let resolve_local = |raw: &str| {
+                    let p = Path::new(raw);
+                    if p.is_absolute() { p.to_path_buf() } else { self.data_dir().join(p) }
+                };
+                let has_original=!path.is_empty() && resolve_local(&path).is_file();
+                let intact=has_original && !thumb.is_empty() && resolve_local(&thumb).is_file();
                 if has_original && deleted==0 && trust!=SourceTrust::Authoritative {
                     if let Some(touch)=check_image_writeback(hash).or_else(||(0..10_000).contains(&now.saturating_sub(updated)).then_some(false)) {
                         if touch {conn.execute("UPDATE clips SET updated_at=?1 WHERE id=?2",params![now,id]).map_err(|e|e.to_string())?;}
@@ -1383,7 +1522,7 @@ impl Storage {
 
         // 两份内容均编码完成后再落盘，缩短敏感图片未关联数据库的时间。
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_raw(width, height, rgba.to_vec())
+            ImageBuffer::from_raw(width, height, rgba.into())
                 .ok_or_else(|| "构造 RGBA 图像缓冲区失败".to_string())?;
         let dyn_img = image::DynamicImage::ImageRgba8(img);
 
@@ -1430,7 +1569,7 @@ impl Storage {
                 "UPDATE clips SET content=?1,image_path=?1,thumb_path=?2,updated_at=?3,deleted_at=0,hash_ver=2,
                     source_app=CASE WHEN ?4 THEN ?5 ELSE source_app END,
                     source_exe=CASE WHEN ?4 AND (?6!='' OR source_app!=?5 COLLATE NOCASE) THEN ?6 ELSE source_exe END
-                 WHERE id=?7 AND hash=?8",
+                 WHERE id=?7 AND hash=?8 AND deleted_at != 1",
                 params![img_str, thumb_str, now, replace, source_app, source_exe, id, hash],
             ).map_err(|e| e.to_string())?;
             if updated != 1 {
@@ -1471,50 +1610,50 @@ impl Storage {
     }
 
     /// 持久化 OCR 识别结果；当策略为 `skip` 且自动 OCR 在未收藏/未备注的新截图中检出敏感凭据时，彻底移除该记录及托管图片文件并返回 `Ok(true)`。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn store_ocr_result(&self, id: i64, text: &mut String, generation: u64, policy: &str, manual: bool) -> Result<bool, String> {
         let sensitive = policy != "off" && crate::secrets::contains_secret(text);
-        if !manual && sensitive && policy == "skip" {
-            let tombstone_paths = {
-                let conn = self.conn.lock().map_err(|e| e.to_string())?;
-                if self.generation() != generation { return Err("旧数据目录的 OCR 任务已取消".into()); }
-                let row: Option<(String, String, bool)> = conn.query_row(
-                    "SELECT image_path, thumb_path, pinned != 0 OR top_pinned != 0 OR trim(note) != '' OR group_id != 0 FROM clips WHERE id = ?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                ).optional().map_err(migration_error)?;
-                match row {
-                    Some((img, thumb, false)) => {
-                        // 先打上不可撤销墓碑（deleted_at=1）并清空识别正文，确保界面瞬间隐藏且即使物理删除失败仍留在重试清理队列
-                        conn.execute(
-                            "UPDATE clips SET ocr_text = '', is_sensitive = 1, deleted_at = 1 WHERE id = ?1",
-                            [id],
-                        ).map_err(migration_error)?;
-                        Some((img, thumb))
-                    }
-                    Some((_, _, true)) => {
-                        conn.execute(
-                            "UPDATE clips SET ocr_text = ?1, is_sensitive = 1 WHERE id = ?2",
-                            params![text.trim(), id],
-                        ).map_err(migration_error)?;
-                        None
-                    }
-                    None => {
-                        text.clear();
-                        return Ok(false);
-                    }
+        self.store_ocr_result_classified(id, text, generation, policy, manual, sensitive)
+    }
+
+    pub fn store_ocr_result_classified(&self, id: i64, text: &mut String, generation: u64, policy: &str, manual: bool, sensitive: bool) -> Result<bool, String> {
+        if sensitive && policy == "skip" {
+            let _files = self.file_gate.lock().map_err(migration_error)?;
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            if self.generation() != generation { return Err("旧数据目录的 OCR 任务已取消".into()); }
+            let row: Option<(String, String, bool)> = conn.query_row(
+                "SELECT image_path, thumb_path, pinned != 0 OR top_pinned != 0 OR trim(note) != '' OR group_id != 0 FROM clips WHERE id = ?1 AND deleted_at != 1 AND kind = 'image'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).optional().map_err(migration_error)?;
+            let tombstone_paths = match row {
+                Some((img, thumb, false)) if !manual => {
+                    // 先打上不可撤销墓碑（deleted_at=1）并清空识别正文，确保界面瞬间隐藏且即使物理删除失败仍留在重试清理队列
+                    conn.execute(
+                        "UPDATE clips SET ocr_text = '', is_sensitive = 1, deleted_at = 1 WHERE id = ?1",
+                        [id],
+                    ).map_err(migration_error)?;
+                    Some((img, thumb))
+                }
+                Some(_) => {
+                    conn.execute(
+                        "UPDATE clips SET ocr_text = '', is_sensitive = 1 WHERE id = ?1 AND deleted_at != 1",
+                        [id],
+                    ).map_err(migration_error)?;
+                    None
+                }
+                None => {
+                    text.clear();
+                    return Ok(false);
                 }
             };
             if let Some((img, thumb)) = tombstone_paths {
                 text.clear();
-                let r1 = self.remove_managed_file_checked(&img, Some(id));
-                let r2 = self.remove_managed_file_checked(&thumb, Some(id));
-                if r1.is_ok() && r2.is_ok() {
-                    if let Ok(conn) = self.conn.lock() {
-                        let _ = conn.execute("DELETE FROM clips WHERE id = ?1 AND deleted_at = 1", [id]);
-                    }
-                    return Ok(true);
-                }
-                return Err("敏感截图物理文件当前被占用，记录已隐藏并排入重试清理队列".into());
+                let mut refs = ImageReferences::load(&conn, &self.data_dir())?;
+                return match self.erase_tombstone(&conn, &mut refs, id, &img, &thumb, generation) {
+                    Ok(()) => Ok(true),
+                    Err(e) => Err(format!("敏感截图已隐藏并排入重试清理队列：{e}")),
+                };
             }
             return Ok(false);
         }
@@ -1526,7 +1665,7 @@ impl Storage {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         if self.generation()!=generation {return Err("旧数据目录的 OCR 任务已取消".into());}
         conn.execute(
-            "UPDATE clips SET ocr_text = ?1, is_sensitive = CASE WHEN ?3 THEN 1 ELSE is_sensitive END WHERE id = ?2",
+            "UPDATE clips SET ocr_text = ?1, is_sensitive = CASE WHEN ?3 THEN 1 ELSE is_sensitive END WHERE id = ?2 AND deleted_at != 1",
             params![ocr_text.trim(), id, mark_sensitive],
         ).map_err(migration_error)?;
         Ok(())
@@ -1547,7 +1686,7 @@ impl Storage {
     #[allow(clippy::too_many_arguments)]
     pub fn query_filtered(&self, range: &str, category: &str, group_id: i64, sort_mode: &str, source_app: &str, keyword: &str, limit: usize) -> Result<(Vec<ClipItem>, usize), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let kw = keyword.to_lowercase();
+        let kw = keyword.trim();
         let mut conditions = vec!["deleted_at = 0".to_string()];
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
         if matches!(range, "favorite" | "pinned") {
@@ -1569,13 +1708,13 @@ impl Storage {
         };
         let mut match_column = "''".to_string();
         if !kw.is_empty() {
-            values.push(kw.clone().into());
+            values.push(kw.to_owned().into());
             let n = values.len();
             match_column = format!("match_window_icase(content, ocr_text, note, ?{n})");
-            conditions.push(format!("(contains_icase(content, ?{n}) OR contains_ocr_icase(ocr_text, ?{n}) OR contains_icase(source_app, ?{n}) OR contains_icase(note, ?{n}))"));
-            if keyword.chars().count() >= 3 && !kw.contains('\0') {
+            conditions.push(format!("(contains_icase(source_app, ?{n}) OR contains_icase(note, ?{n}) OR contains_icase(content, ?{n}) OR contains_ocr_icase(ocr_text, ?{n}))"));
+            if kw.chars().count() >= 3 && !kw.contains('\0') {
                 // 双引号转义为 FTS 短语，所有符号都按字面值处理。
-                values.push(format!("\"{}\"", keyword.replace('"', "\"\"")).into());
+                values.push(format!("\"{}\"", kw.replace('"', "\"\"")).into());
                 let indexed = format!("clips.id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?{})", values.len());
                 conditions.push(if kw.chars().any(is_cjk_script) {
                     format!("({indexed} OR (kind='image' AND ocr_text!='' AND contains_ocr_icase(ocr_text, ?{n})))")
@@ -1583,9 +1722,8 @@ impl Storage {
             }
         }
         let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
-        let filtered_count: usize = conn.query_row(
-            &format!("SELECT COUNT(*) FROM clips{filter}"), rusqlite::params_from_iter(values.iter()), |r| r.get(0)
-        ).map_err(|e| e.to_string())?;
+        let filtered_count: usize = conn.prepare_cached(&format!("SELECT COUNT(*) FROM clips{filter}"))
+            .map_err(migration_error)?.query_row(rusqlite::params_from_iter(values.iter()), |r| r.get(0)).map_err(|e| e.to_string())?;
         values.push((limit as i64).into());
         let sql = format!(
             "SELECT clips.id, kind,
@@ -1593,7 +1731,7 @@ impl Storage {
                   WHEN kind = 'text' AND char_count <= 64 THEN substr(content, 1, 64) ELSE '' END,
              preview, substr(ocr_text, 1, 240), image_path, thumb_path, width, height, char_count, source_app, pinned, updated_at, {match_column}, sub_kind, note, source_exe, top_pinned, group_id, COALESCE(g.name,''), use_count, rich_flags, is_sensitive, clips.hash, clips.hash_ver
              FROM clips LEFT JOIN groups g ON g.id=clips.group_id{filter} ORDER BY {order} LIMIT ?{}", values.len());
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
 
         let rows = stmt
             .query_map(
@@ -1670,7 +1808,7 @@ impl Storage {
     pub fn toggle_pin(&self, id: i64) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE clips SET pinned = CASE WHEN pinned = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+            "UPDATE clips SET pinned = CASE WHEN pinned = 0 THEN 1 ELSE 0 END WHERE id = ?1 AND deleted_at = 0",
             params![id],
         )
         .map_err(|e| e.to_string())?;
@@ -1703,12 +1841,55 @@ impl Storage {
 
     /// 仅删除位于 LitePaste 自身缓存目录下的文件，防止误删从 EcoPaste 引用过来的原图
     fn remove_managed_file(&self, path_str: &str) {
-        let _ = self.remove_managed_file_checked(path_str, None);
+        let Ok(_files) = self.file_gate.lock() else { return };
+        let Ok(conn) = self.conn.lock() else { return };
+        if let Ok(refs) = ImageReferences::load(&conn, &self.data_dir()) {
+            let _ = self.remove_managed_file_checked(path_str, None, None, &refs);
+        }
     }
 
-    fn remove_managed_file_checked(&self, path_str: &str, exclude_id: Option<i64>) -> Result<(), String> {
-        let _files = self.file_gate.lock().map_err(|e| e.to_string())?;
-        self.remove_managed_file_locked(path_str, exclude_id, None)
+    fn erase_tombstone(&self, conn: &Connection, refs: &mut ImageReferences, id: i64,
+        img: &str, thumb: &str, generation: u64) -> Result<(), String> {
+        self.erase_tombstone_with_mode(conn, refs, id, img, thumb, generation, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn erase_tombstone_with_mode(&self, conn: &Connection, refs: &mut ImageReferences, id: i64,
+        img: &str, thumb: &str, generation: u64, strict_tombstone: bool) -> Result<(), String> {
+        let identity = "id=?1 AND deleted_at=1 AND image_path=?2 AND thumb_path=?3";
+        let current: bool = conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM clips WHERE {identity})"),
+            params![id, img, thumb], |r| r.get(0)).map_err(migration_error)?;
+        if !current { return Err("待擦除墓碑记录状态已变更".into()); }
+        for path in [img, thumb] {
+            self.remove_managed_file_checked_mode(path, Some(id), Some(generation), refs, strict_tombstone)?;
+        }
+        if self.generation() != generation || self.pause.is_maintenance_paused() {
+            return Err("数据目录正在维护或代际已切换".into());
+        }
+        conn.execute(&format!("DELETE FROM clips WHERE {identity}"), params![id, img, thumb]).map_err(migration_error)?;
+        for path in [img, thumb] {
+            if !path.is_empty() {
+                if let Some(ids) = refs.0.get_mut(&crate::fs_guard::normalize_local_key(&self.data_dir().join(path))) {
+                    ids.remove(&id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_managed_file_checked(&self, path_str: &str, exclude_id: Option<i64>,
+        expected_gen: Option<u64>, refs: &ImageReferences) -> Result<(), String> {
+        self.remove_managed_file_checked_mode(path_str, exclude_id, expected_gen, refs, true)
+    }
+
+    fn remove_managed_file_checked_mode(&self, path_str: &str, exclude_id: Option<i64>,
+        expected_gen: Option<u64>, refs: &ImageReferences, strict_tombstone: bool) -> Result<(), String> {
+        if let Some(gen) = expected_gen {
+            if self.pause.is_maintenance_paused() || self.generation() != gen {
+                return Err("数据目录正在维护或代际已切换".into());
+            }
+        }
+        self.remove_managed_file_locked_mode(path_str, exclude_id, expected_gen, refs, strict_tombstone)
     }
 
     /// 在调用方已持有 `self.file_gate` 的前提下安全删除受管图片文件：
@@ -1719,23 +1900,35 @@ impl Storage {
         path_str: &str,
         exclude_id: Option<i64>,
         expected_gen: Option<u64>,
+        refs: &ImageReferences,
+    ) -> Result<(), String> {
+        self.remove_managed_file_locked_mode(path_str, exclude_id, expected_gen, refs, true)
+    }
+
+    fn remove_managed_file_locked_mode(
+        &self,
+        path_str: &str,
+        exclude_id: Option<i64>,
+        expected_gen: Option<u64>,
+        refs: &ImageReferences,
+        strict_tombstone: bool,
     ) -> Result<(), String> {
         use std::path::Component;
         if path_str.is_empty() {
             return Ok(());
         }
         if let Some(gen) = expected_gen {
-            if crate::win_hooks::is_maintenance_paused() || self.generation() != gen {
+            if self.pause.is_maintenance_paused() || self.generation() != gen {
                 return Err("数据目录正在维护或代际已切换".into());
             }
         }
         let raw_path = Path::new(path_str);
-        if crate::backup::is_unc_like(raw_path)
+        if crate::fs_guard::is_unc_like(raw_path)
             || raw_path
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
         {
-            return if exclude_id.is_some() {
+            return if exclude_id.is_some() && strict_tombstone {
                 crate::diagnostics::event("storage", "tombstone_untrusted", "traversal", 1);
                 Err("待擦除墓碑路径包含 UNC 或越界组件，已拒绝物理删除".into())
             } else {
@@ -1744,24 +1937,24 @@ impl Storage {
         }
         let root = self.data_dir();
         let images_dir = root.join("images");
-        if crate::backup::is_reparse_or_symlink(&images_dir)? {
+        if crate::fs_guard::is_reparse_or_symlink(&images_dir)? {
             return Err("受管图片目录包含符号链接或重解析点".into());
         }
         let candidate = root.join(raw_path);
-        if crate::backup::is_reparse_or_symlink(&candidate)? {
+        if crate::fs_guard::is_reparse_or_symlink(&candidate)? {
             return Err("待删除图片路径包含符号链接或重解析点".into());
         }
         let Some(raw_fname) = candidate.file_name().and_then(|name| name.to_str()) else {
-            return if exclude_id.is_some() {
+            return if exclude_id.is_some() && strict_tombstone {
                 Err("待擦除墓碑文件名无效".into())
             } else {
                 Ok(())
             };
         };
-        let valid_managed_name = crate::backup::is_managed_image_filename(raw_fname);
+        let valid_managed_name = crate::fs_guard::is_managed_image_filename(raw_fname);
         match candidate.try_exists() {
             Ok(false) => {
-                if !valid_managed_name && exclude_id.is_some() {
+                if !valid_managed_name && exclude_id.is_some() && strict_tombstone {
                     crate::diagnostics::event("storage", "tombstone_untrusted", "non_managed", 1);
                     return Err("待擦除墓碑指向非受管命名文件，已保留记录以供排查".into());
                 }
@@ -1771,9 +1964,9 @@ impl Storage {
             Ok(true) => {}
         }
         if !valid_managed_name
-            || !crate::backup::is_strict_managed_child_file(&candidate, &images_dir, true)
+            || !crate::fs_guard::is_strict_managed_child_file(&candidate, &images_dir, true)
         {
-            return if exclude_id.is_some() {
+            return if exclude_id.is_some() && strict_tombstone {
                 crate::diagnostics::event("storage", "tombstone_untrusted", "blocked", 1);
                 Err("待擦除墓碑指向非受管图片文件，已拒绝物理删除以保护本地文件".into())
             } else {
@@ -1783,65 +1976,15 @@ impl Storage {
         let path = candidate
             .canonicalize()
             .map_err(|e| format!("无法解析受管图片路径: {e}"))?;
-        let target_name = raw_fname.to_lowercase();
-        let excluded = exclude_id.unwrap_or(-1);
-        let aliases = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            if let Some(gen) = expected_gen {
-                if crate::win_hooks::is_maintenance_paused() || self.generation() != gen {
-                    return Err("数据目录正在维护或代际已切换".into());
-                }
-            }
-            if let Some(ex_id) = exclude_id {
-                let still_tombstone: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM clips WHERE id = ?1 AND deleted_at = 1)",
-                        [ex_id],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| e.to_string())?;
-                if !still_tombstone {
-                    return Err("待擦除墓碑记录状态已变更，已取消物理删除".into());
-                }
-            }
-            if conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM clips WHERE id != ?2 AND (image_path=?1 OR thumb_path=?1))",
-                    params![path_str, excluded],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(|e| e.to_string())?
-            {
-                return Ok(());
-            }
-            let mut stmt = conn
-                .prepare("SELECT image_path,thumb_path FROM clips WHERE id != ?1 AND (image_path!='' OR thumb_path!='')")
-                .map_err(|e| e.to_string())?;
-            let mut rows = stmt.query([excluded]).map_err(|e| e.to_string())?;
-            let mut aliases = Vec::new();
-            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                for index in [0, 1] {
-                    let value = row.get::<_, String>(index).map_err(|e| e.to_string())?;
-                    if !crate::backup::is_unc_like(Path::new(&value))
-                        && Path::new(&value)
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.to_lowercase() == target_name)
-                    {
-                        aliases.push(value);
-                    }
-                }
-            }
-            aliases
-        };
-        if aliases
-            .iter()
-            .any(|value| root.join(value).canonicalize().is_ok_and(|p| p == path))
-        {
+        if refs.0.get(&crate::fs_guard::normalize_local_key(&path))
+            .is_some_and(|ids| ids.iter().any(|id| Some(*id) != exclude_id)) {
             return Ok(());
         }
         for attempt in 0..4 {
-            if crate::backup::is_reparse_or_symlink(&candidate)? {
+            if expected_gen.is_some_and(|gen| self.generation() != gen || self.pause.is_maintenance_paused()) {
+                return Err("数据目录正在维护或代际已切换".into());
+            }
+            if crate::fs_guard::is_reparse_or_symlink(&candidate)? {
                 return Err("待删除图片被替换为重解析点，已中止删除".into());
             }
             let _ = fs::remove_file(&candidate);
@@ -1866,7 +2009,7 @@ impl Storage {
         use std::path::Component;
         if item.kind == "image" && !item.image_path.is_empty() {
             let raw = Path::new(&item.image_path);
-            if crate::backup::is_unc_like(raw)
+            if crate::fs_guard::is_unc_like(raw)
                 || raw.components().any(|c| matches!(c, Component::ParentDir))
             {
                 return None;
@@ -1877,8 +2020,8 @@ impl Storage {
                 self.data_dir().join(raw)
             };
             let managed_images = self.data_dir().join("images");
-            if crate::backup::is_strict_managed_child_file(&p, &managed_images, true)
-                || crate::backup::is_trusted_ecopaste_asset_path(&p, self.config_dir.as_deref(), true)
+            if crate::fs_guard::is_strict_managed_child_file(&p, &managed_images, true)
+                || crate::backup::is_trusted_ecopaste_asset_path(&p, self.paths.config_dir.as_deref(), true)
             {
                 return Some(p);
             }
@@ -1887,7 +2030,7 @@ impl Storage {
             if let (Some(first), None) = (lines.next(), lines.next()) {
                 let first = first.trim();
                 let p = PathBuf::from(first);
-                if crate::backup::is_unc_like(&p)
+                if crate::fs_guard::is_unc_like(&p)
                     || p.components().any(|c| matches!(c, Component::ParentDir))
                 {
                     return None;
@@ -1908,18 +2051,27 @@ impl Storage {
     }
 
     /// 按需为缺少缩略图的图片记录（含 EcoPaste 旧图及单张图片文件记录）懒生成缩略图并缓存路径
+    #[cfg(test)]
     pub fn ensure_thumb_for_item(&self, item: &ClipItem) -> Option<PathBuf> {
-        let _files=self.file_gate.lock().ok()?;
-        if self.get_by_id(item.id).ok()??.content != item.content { return None; }
-        let managed_images = self.data_dir().join("images");
-        if !item.thumb_path.is_empty() {
-            let p = PathBuf::from(&item.thumb_path);
-            if crate::backup::is_strict_managed_child_file(&p, &managed_images, true) {
+        self.ensure_thumb_at_generation(item, self.generation())
+    }
+
+    pub fn ensure_thumb_at_generation(&self, item: &ClipItem, generation: u64) -> Option<PathBuf> {
+        if self.generation() != generation || self.pause.is_maintenance_paused() { return None; }
+        let current = self.get_by_id(item.id).ok()??;
+        if !thumb_content_matches(item, &current) { return None; }
+        let root = self.data_dir();
+        let managed_images = root.join("images");
+        if !current.thumb_path.is_empty() {
+            let raw = Path::new(&current.thumb_path);
+            let p = if raw.is_absolute() { raw.to_path_buf() } else { root.join(raw) };
+            if crate::fs_guard::is_strict_managed_child_file(&p, &managed_images, true) {
                 return Some(p);
             }
         }
-        let src = self.resolve_image_source_path(item)?;
-        let dyn_img = image::ImageReader::open(&src).ok()?.with_guessed_format().ok()?.decode().ok()?;
+        let src = self.resolve_image_source_path(&current)?;
+        // 外部图片解码不持有 file_gate，避免慢磁盘或大图阻塞采集与敏感擦除。
+        let dyn_img = decode_image_bounded(&src)?;
         let src_str = src.to_string_lossy().to_string();
         let hash = Self::sha256_hex(src_str.as_bytes());
         let thumb_fname = format!("th_{hash}_thumb.png");
@@ -1928,6 +2080,16 @@ impl Storage {
         } else {
             dyn_img
         };
+        let _files = self.file_gate.lock().ok()?;
+        if self.generation() != generation || self.pause.is_maintenance_paused() { return None; }
+        let conn = self.conn.lock().ok()?;
+        let live: Option<(String, String)> = conn.query_row(
+            "SELECT content, image_path FROM clips WHERE id = ?1 AND deleted_at = 0",
+            [item.id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().ok()?;
+        let (live_content, live_image) = live?;
+        if live_content != current.content || live_image != current.image_path { return None; }
+        let managed_images = self.data_dir().join("images");
         let thumb_path = crate::backup::encode_png_to_managed_asset(
             &managed_images,
             &thumb_fname,
@@ -1935,14 +2097,11 @@ impl Storage {
             &thumb,
         )
         .ok()?;
-
         let thumb_str = thumb_path.to_string_lossy().to_string();
-        if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute(
-                "UPDATE clips SET thumb_path = ?1 WHERE id = ?2",
-                params![thumb_str, item.id],
-            );
-        }
+        let _ = conn.execute(
+            "UPDATE clips SET thumb_path = ?1 WHERE id = ?2 AND deleted_at = 0",
+            params![thumb_str, item.id],
+        );
         Some(thumb_path)
     }
 
@@ -2008,31 +2167,26 @@ impl Storage {
     }
 
     pub fn purge_expired_deleted(&self, max_age_ms: i64, max_keep: usize) -> Result<usize, String> {
-        #[cfg(not(test))]
-        let bootstrap = Self::bootstrap_dir().ok();
-        // 测试仅清扫临时目录，不能访问用户的引导日志。
-        #[cfg(test)]
-        let bootstrap = Some(self.data_dir());
-        self.purge_deleted_inner(max_age_ms, max_keep, true, bootstrap.as_deref())
+        self.purge_deleted_inner(max_age_ms, max_keep, true, Some(&self.paths.bootstrap))
     }
 
     fn purge_deleted_inner(
         &self, max_age_ms: i64, max_keep: usize, sweep_assets: bool, bootstrap: Option<&Path>,
     ) -> Result<usize, String> {
-        if crate::win_hooks::is_maintenance_paused() {
+        if self.pause.is_maintenance_paused() {
             return Ok(0);
         }
         let _files = self.file_gate.lock().map_err(|e| e.to_string())?;
         let gen_before = self.generation();
-        if crate::win_hooks::is_maintenance_paused() {
+        if self.pause.is_maintenance_paused() {
             return Ok(0);
         }
         if let Some(boot) = bootstrap {
-            crate::backup::sweep_deferred_relocation_if_any(boot, self.config_dir.as_deref());
+            crate::backup::sweep_deferred_relocation_if_any(boot, self.paths.config_dir.as_deref());
         }
+        let conn = self.conn.lock().map_err(migration_error)?;
         let tombstones: Vec<(i64, String, String)> = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            if crate::win_hooks::is_maintenance_paused() || self.generation() != gen_before {
+            if self.pause.is_maintenance_paused() || self.generation() != gen_before {
                 return Ok(0);
             }
             if sweep_assets {
@@ -2047,70 +2201,76 @@ impl Storage {
             list
         };
         let mut purged_tombstones = 0usize;
-        for (id, img, thumb) in tombstones {
-            if crate::win_hooks::is_maintenance_paused() || self.generation() != gen_before {
-                return Ok(purged_tombstones);
-            }
-            if self
-                .remove_managed_file_locked(&img, Some(id), Some(gen_before))
-                .is_ok()
-                && self
-                    .remove_managed_file_locked(&thumb, Some(id), Some(gen_before))
-                    .is_ok()
-            {
-                if let Ok(conn) = self.conn.lock() {
-                    if !crate::win_hooks::is_maintenance_paused() && self.generation() == gen_before {
-                        purged_tombstones += conn
-                            .execute("DELETE FROM clips WHERE id = ?1 AND deleted_at = 1", [id])
-                            .unwrap_or(0);
-                    }
-                }
-            }
-        }
-        let (paths, removed) = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            if crate::win_hooks::is_maintenance_paused() || self.generation() != gen_before {
+        let mut pending_soft = Vec::new();
+        let mut removed = 0usize;
+        {
+            if self.pause.is_maintenance_paused() || self.generation() != gen_before {
                 return Ok(purged_tombstones);
             }
             let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
             let cutoff = Local::now().timestamp_millis().saturating_sub(max_age_ms);
             // 容量按完整批次回收；deleted_at = 1 为物理擦除墓碑队列，仅在磁盘文件确认删除后移除。
             let predicate = "deleted_at > 1 AND (deleted_at <= ?1 OR ?2 = 0 OR (deleted_at < (SELECT MAX(deleted_at) FROM clips WHERE deleted_at > 1) AND deleted_at <= COALESCE((SELECT deleted_at FROM clips WHERE deleted_at > 1 ORDER BY deleted_at DESC,id DESC LIMIT 1 OFFSET ?2),0)))";
-            let paths = tx.prepare(&format!("SELECT image_path,thumb_path FROM clips WHERE {predicate}")).map_err(|e| e.to_string())?
-                .query_map(params![cutoff,max_keep as i64], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(|e| e.to_string())?
-                .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
-            let removed = tx.execute(&format!("DELETE FROM clips WHERE {predicate}"), params![cutoff,max_keep as i64]).map_err(|e| e.to_string())?;
+            let rows: Vec<(i64, String, String)> = tx
+                .prepare(&format!("SELECT id,image_path,thumb_path FROM clips WHERE {predicate}"))
+                .map_err(|e| e.to_string())?
+                .query_map(params![cutoff, max_keep as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
+            for (id, img, thumb) in rows {
+                if !img.is_empty() || !thumb.is_empty() {
+                    tx.execute("UPDATE clips SET deleted_at = 1, ocr_text = '' WHERE id = ?1", params![id])
+                        .map_err(|e| e.to_string())?;
+                    pending_soft.push((id, img, thumb));
+                } else {
+                    removed += tx.execute("DELETE FROM clips WHERE id = ?1", params![id])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             tx.commit().map_err(|e| e.to_string())?;
-            (paths, removed)
-        };
-        for (image, thumb) in paths {
-            let _ = self.remove_managed_file_locked(&image, None, Some(gen_before));
-            let _ = self.remove_managed_file_locked(&thumb, None, Some(gen_before));
+        }
+        if pending_soft.is_empty() && tombstones.is_empty() { return Ok(removed); }
+        let mut refs = ImageReferences::load(&conn, &self.data_dir())?;
+        for (id, img, thumb) in tombstones {
+            if self.erase_tombstone(&conn, &mut refs, id, &img, &thumb, gen_before).is_ok() {
+                purged_tombstones += 1;
+            }
+        }
+        for (id, image, thumb) in pending_soft {
+            if self.erase_tombstone_with_mode(&conn, &mut refs, id, &image, &thumb, gen_before, false).is_ok() {
+                removed += 1;
+            }
         }
         Ok(removed + purged_tombstones)
     }
 
+    #[cfg(test)]
     pub fn ensure_app_icon(&self, source_exe: &str) -> Option<PathBuf> {
+        self.ensure_icon_at_generation(source_exe, self.generation())
+    }
+
+    pub fn ensure_icon_at_generation(&self, source_exe: &str, generation: u64) -> Option<PathBuf> {
         use std::path::Component;
-        let _files = self.file_gate.lock().ok()?;
-        if source_exe.is_empty() {
+        if self.generation() != generation || self.pause.is_maintenance_paused() || source_exe.is_empty() {
             return None;
         }
         let path = Path::new(source_exe);
-        if crate::backup::is_unc_like(path)
+        if crate::fs_guard::is_unc_like(path)
             || path.components().any(|c| matches!(c, Component::ParentDir))
         {
             return None;
         }
+        let data_dir = self.data_dir();
         if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
         {
-            let managed_icons = self.data_dir().join("app_icons");
-            if crate::backup::is_strict_managed_child_file(path, &managed_icons, false)
+            let managed_icons = data_dir.join("app_icons");
+            if crate::fs_guard::is_strict_managed_child_file(path, &managed_icons, false)
                 || crate::backup::is_trusted_ecopaste_asset_path(
                     path,
-                    self.config_dir.as_deref(),
+                    self.paths.config_dir.as_deref(),
                     false,
                 )
             {
@@ -2125,15 +2285,25 @@ impl Storage {
             return None;
         }
         let hash = Self::sha256_hex(source_exe.to_lowercase().as_bytes());
-        let icons_dir = self.data_dir().join("app_icons");
+        let icons_dir = data_dir.join("app_icons");
         let icon_fname = format!("app_{}.png", &hash[..24]);
         let target = icons_dir.join(&icon_fname);
-        if crate::backup::is_strict_managed_child_file(&target, &icons_dir, false) {
+        if crate::fs_guard::is_strict_managed_child_file(&target, &icons_dir, false) {
             return Some(target);
         }
+        // 外部 EXE 图标提取不持有 file_gate，防止慢盘或挂起磁盘阻塞剪贴板采集。
         let (w, h, pixels) = crate::clipboard::extract_exe_icon_rgba(path)?;
         let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, pixels)?;
         let dyn_img = image::DynamicImage::ImageRgba8(buf);
+        let _files = self.file_gate.lock().ok()?;
+        if self.generation() != generation || self.pause.is_maintenance_paused() {
+            return None;
+        }
+        let icons_dir = self.data_dir().join("app_icons");
+        let target = icons_dir.join(&icon_fname);
+        if crate::fs_guard::is_strict_managed_child_file(&target, &icons_dir, false) {
+            return Some(target);
+        }
         crate::backup::encode_png_to_managed_asset(&icons_dir, &icon_fname, false, &dyn_img).ok()
     }
 
@@ -2147,8 +2317,16 @@ impl Storage {
     }
 
     fn import_ecopaste_at(&self, root: &Path, modern: bool) -> Result<ImportReport, String> {
-        Self::register_trusted_ecopaste_root(root, self.config_dir.as_deref());
+        if self.pause.is_maintenance_paused() || self.is_degraded_fallback() || self.is_policy_untrusted() {
+            return Err("当前处于维护或保护模式，暂不可导入 EcoPaste 历史".into());
+        }
+        let gen_before = self.generation();
+        if crate::fs_guard::is_unc_like(root) { return Err("不支持远程导入目录".into()); }
+        crate::fs_guard::ensure_dir_not_reparse(root, "EcoPaste 目录")?;
         let db = root.join(if modern { "db/clipboard.db" } else { "EcoPaste.db" });
+        if (modern && crate::fs_guard::is_reparse_or_symlink(&root.join("db"))?) || crate::fs_guard::is_reparse_or_symlink(&db)? {
+            return Err("拒绝导入重解析路径".into());
+        }
         let src = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
         src.busy_timeout(std::time::Duration::from_millis(3000)).map_err(|e| e.to_string())?;
         let cols = if modern { src.prepare("PRAGMA table_info(clipboard_items)").map_err(|e|e.to_string())?.query_map([],|r|r.get::<_,String>(1)).map_err(|e|e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())? } else { Vec::new() };
@@ -2164,7 +2342,19 @@ impl Storage {
         let mut statement = src.prepare(&sql).map_err(|e| format!("读取 EcoPaste 表失败: {e}"))?;
         let mut rows = statement.query([]).map_err(|e| e.to_string())?;
         let files=self.file_gate.lock().map_err(migration_error)?;
+        let policy = self.load_settings().secret_policy;
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if self.pause.is_maintenance_paused() || self.is_degraded_fallback() || self.is_policy_untrusted() || self.generation() != gen_before {
+            return Err("数据目录已切换或进入保护模式，已中止 EcoPaste 导入".into());
+        }
+        Self::ensure_db_instance_id(&conn).map_err(migration_error)?;
+        let mut staged = StagedImageFilesGuard {
+            data_dir: self.data_dir(),
+            db_instance_id: Self::db_instance_id(&conn)?,
+            stage_names: Vec::new(),
+            files: Vec::new(),
+            committed: false,
+        };
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut group_map = std::collections::HashMap::new();
         if modern && src.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='clipboard_groups')",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
@@ -2182,9 +2372,9 @@ impl Storage {
         }
         let mut report = ImportReport { imported: 0, skipped: 0, total_scanned: 0 };
         {
-            let mut insert = tx.prepare("INSERT INTO clips(kind,sub_kind,content,preview,ocr_text,note,hash,image_path,thumb_path,width,height,char_count,source_app,source_exe,pinned,deleted_at,created_at,updated_at,top_pinned,use_count,group_id,hash_ver)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,?10,?11,?12,?13,?14,0,?15,?16,?17,?18,?19,?20)
-                ON CONFLICT(hash) DO UPDATE SET deleted_at=0,pinned=MAX(clips.pinned,excluded.pinned),
+            let mut insert = tx.prepare("INSERT INTO clips(kind,sub_kind,content,preview,ocr_text,note,hash,image_path,thumb_path,width,height,char_count,source_app,source_exe,pinned,deleted_at,created_at,updated_at,top_pinned,use_count,group_id,hash_ver,is_sensitive)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,?10,?11,?12,?13,?14,0,?15,?16,?17,?18,?19,?20,?23)
+                ON CONFLICT(hash) DO UPDATE SET deleted_at=0,is_sensitive=MAX(clips.is_sensitive,excluded.is_sensitive),pinned=MAX(clips.pinned,excluded.pinned),
                 top_pinned=MAX(clips.top_pinned,excluded.top_pinned),use_count=MAX(clips.use_count,excluded.use_count),
                 group_id=CASE WHEN clips.group_id=0 THEN excluded.group_id ELSE clips.group_id END,
                 note=CASE WHEN excluded.note!='' THEN excluded.note ELSE clips.note END,
@@ -2196,7 +2386,7 @@ impl Storage {
                 content=CASE WHEN ?22 THEN excluded.content ELSE clips.content END,
                 source_app=CASE WHEN ?21 THEN excluded.source_app ELSE clips.source_app END,
                 source_exe=CASE WHEN ?21 THEN excluded.source_exe ELSE clips.source_exe END,
-                updated_at=MAX(clips.updated_at,excluded.updated_at)").map_err(|e| e.to_string())?;
+                updated_at=MAX(clips.updated_at,excluded.updated_at) WHERE clips.deleted_at != 1").map_err(|e| e.to_string())?;
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
                 report.total_scanned += 1;
                 let string = |n| row.get::<_,String>(n).map_err(|e| e.to_string());
@@ -2227,27 +2417,37 @@ impl Storage {
                     let icon_path = root.join("resources/app-icons").join(Path::new(&icon).file_name().unwrap_or_default());
                     if icon_path.is_file() { source_exe = icon_path.to_string_lossy().into_owned(); }
                 }
+                let sensitive = policy != "off" && [&content, &search, &summary, &note]
+                    .iter().any(|v| crate::secrets::contains_secret(v));
+                if policy == "skip" && sensitive { report.skipped += 1; continue; }
                 let rich_kind = if kind == "html" || sub == "html" { 1 } else if kind == "rtf" || sub == "rtf" { 2 } else { 0 };
                 let payload = (rich_kind != 0 && content.len() <= crate::clipboard::RICH_LIMIT).then(||content.as_bytes().to_vec());
                 if kind == "html" || kind == "rtf" { sub = kind.clone(); kind = "text".into(); }
+                let staged_mark = (staged.files.len(), staged.stage_names.len());
                 let mut managed_original=false;let mut version=0;let (hash,preview,image_path,ocr,chars) = match kind.as_str() {
                     "text" => {
                         if sub == "html" || sub == "rtf" { content = if !search.trim().is_empty() { search.clone() } else if !summary.trim().is_empty() { summary } else if sub == "html" { crate::content::format_html_readable(content.as_bytes()) } else { content }; }
                         if content.trim().is_empty() { report.skipped += 1; continue; }
                         let detected=detect_text_sub_kind(&content);
                         if !detected.is_empty() { sub=detected.into(); }
-                        (Self::sha256_hex(format!("text:{content}").as_bytes()),Self::make_preview(&content,240),String::new(),String::new(),content.chars().count() as i32)
+                        (Self::compute_kind_content_hash("text", &content),Self::make_preview(&content,240),String::new(),String::new(),content.chars().count() as i32)
                     }
                     "files" => {
                         let paths = if modern { content.lines().filter(|p| !p.trim().is_empty()).map(str::to_owned).collect() } else { parse_json_string_array(&content) };
                         if paths.is_empty() { report.skipped += 1; continue; }
                         let ephemeral=paths.len()==1 && clipboard::is_ephemeral_clipboard_image(&paths[0]);
                         if let Some(snap)=ephemeral.then(||decode_file(Path::new(&paths[0]))).flatten() {
-                            let path=store_original(&self.data_dir(),&snap)?;let ClipboardSnapshot::Image{hash,width:w,height:h,..}=snap else{unreachable!()};
+                            if let ClipboardSnapshot::Image { hash, .. } = &snap {
+                                if tx.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE hash=?1 AND deleted_at=1)", [hash], |r| r.get::<_,bool>(0)).map_err(migration_error)? {
+                                    report.skipped += 1;
+                                    continue;
+                                }
+                            }
+                            let path=store_original_staged(&mut staged,&snap)?;let ClipboardSnapshot::Image{hash,width:w,height:h,..}=snap else{unreachable!()};
                             managed_original=true;kind="image".into();content=path.to_string_lossy().into_owned();width=w as i32;height=h as i32;version=2;
                             (hash,format!("图片 {width} × {height}"),content.clone(),search,0)
                         }else if ephemeral && pinned==0 && top_pinned==0 && note.trim().is_empty() && group_id==0 && !Path::new(&paths[0]).is_file(){report.skipped+=1;continue;}
-                        else{version=2;content=paths.join("\n");(Self::sha256_hex(format!("files:{content}").as_bytes()),Self::format_files_preview(&paths),String::new(),String::new(),paths.len() as i32)}
+                        else{version=2;content=paths.join("\n");(Self::compute_kind_content_hash("files", &content),Self::format_files_preview(&paths),String::new(),String::new(),paths.len() as i32)}
                     }
                     "image" => {
                         let path = if modern {
@@ -2257,15 +2457,21 @@ impl Storage {
                         } else if Path::new(&content).is_absolute() { PathBuf::from(&content) } else { root.join("images").join(&content) };
                         if !path.is_file() { report.skipped += 1; continue; }
                         content = path.to_string_lossy().into_owned();
-                        let hash=if let Some(ClipboardSnapshot::Image{hash,width:w,height:h,..})=decode_file(&path){version=2;width=w as i32;height=h as i32;hash}else{Self::sha256_hex(format!("ecoimg:{content}").as_bytes())};
+                        let hash=if let Some(ClipboardSnapshot::Image{hash,width:w,height:h,..})=decode_file(&path){version=2;width=w as i32;height=h as i32;hash}else{Self::compute_kind_content_hash("ecoimg", &content)};
                         (hash,format!("图片 {width} × {height}"),content.clone(),search,0)
                     }
                     _ => { report.skipped += 1; continue; }
                 };
+                let sensitive = sensitive || (policy != "off" && crate::secrets::contains_secret(&content));
+                if policy == "skip" && sensitive { staged.rollback_since(staged_mark.0, staged_mark.1); report.skipped += 1; continue; }
                 let previous=tx.query_row("SELECT source_app,source_exe,image_path FROM clips WHERE hash=?1",[&hash],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional().map_err(migration_error)?;let exists=previous.is_some();
                 let replace_source=previous.as_ref().is_none_or(|(app,exe,_)|(!authoritative(app) && (authoritative(&source) || app.is_empty() || app=="EcoPaste导入")) || (app==&source && exe.is_empty()));
                 let adopt=managed_original && previous.as_ref().is_none_or(|(_,_,old)|!Path::new(old).is_file() || !clipboard::path_under_dir(Path::new(old),&self.data_dir().join("images")));
-                insert.execute(params![kind,sub,content,preview,ocr,note.trim(),hash,image_path,width,height,chars,source,source_exe,pinned,created,updated,top_pinned,use_count.max(0),group_id,version,replace_source,adopt]).map_err(|e| e.to_string())?;
+                if insert.execute(params![kind,sub,content,preview,ocr,note.trim(),hash,image_path,width,height,chars,source,source_exe,pinned,created,updated,top_pinned,use_count.max(0),group_id,version,replace_source,adopt,sensitive]).map_err(|e| e.to_string())? == 0 {
+                    staged.rollback_since(staged_mark.0, staged_mark.1);
+                    report.skipped += 1;
+                    continue;
+                }
                 if let Some(payload)=payload {
                     let id=tx.query_row("SELECT id FROM clips WHERE hash=?1",[&hash],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?;
                     let (html,rtf)=if rich_kind==1 { (payload.as_slice(),&[][..]) } else { (&[][..],payload.as_slice()) };
@@ -2275,8 +2481,20 @@ impl Storage {
                 if exists { report.skipped += 1; } else { report.imported += 1; }
             }
         }
+        if self.pause.is_maintenance_paused() || self.is_degraded_fallback() || self.is_policy_untrusted() || self.generation() != gen_before {
+            return Err("数据目录已切换或进入保护模式，已取消 EcoPaste 导入事务".into());
+        }
         tx.commit().map_err(|e| e.to_string())?;
-        drop(conn);drop(files);let _=self.run_phase_a_fast_clean();self.wake_phase_b();Ok(report)
+        staged.commit();
+        let trust_res = if self.generation() == gen_before && !self.is_degraded_fallback() {
+            Self::try_register_trusted_ecopaste_root(root, self.paths.config_dir.as_deref())
+                .map_err(|e| format!("历史已导入，但保存 EcoPaste 资源信任记录失败：{e}"))
+        } else {
+            Ok(())
+        };
+        drop(conn);drop(files);let _=self.run_phase_a_fast_clean();self.wake_phase_b();
+        trust_res?;
+        Ok(report)
     }
 }
 
@@ -2286,32 +2504,33 @@ const TRUSTED_ECOPASTE_ROOTS_FILE: &str = "trusted_ecopaste_roots.dpapi";
 
 impl Storage {
     pub(crate) fn register_trusted_ecopaste_root(root: &Path, config_dir: Option<&Path>) {
-        let Ok(canon) = root.canonicalize() else {
-            return;
-        };
+        let _ = Self::try_register_trusted_ecopaste_root(root, config_dir);
+    }
+
+    fn try_register_trusted_ecopaste_root(root: &Path, config_dir: Option<&Path>) -> Result<(), String> {
+        let canon = root.canonicalize().map_err(|e| format!("解析 EcoPaste 目录失败: {e}"))?;
+        if let Some(cfg) = config_dir {
+            let mut list = Self::load_persisted_ecopaste_roots(cfg);
+            if !list.iter().any(|p| p == &canon) {
+                list.push(canon.clone());
+                let bytes = serde_json::to_vec(&list).map_err(|e| format!("序列化信任目录失败: {e}"))?;
+                let enc = crate::secrets::dpapi_seal_local_receipt(&bytes)?;
+                let target = cfg.join(TRUSTED_ECOPASTE_ROOTS_FILE);
+                crate::fs_guard::write_exclusive_temp_and_replace(
+                    cfg,
+                    TRUSTED_ECOPASTE_ROOTS_FILE,
+                    &target,
+                    &enc,
+                )?;
+            }
+        }
         if let Ok(mut set) = IMPORTED_ECOPASTE_ROOTS
             .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
             .lock()
         {
-            set.insert(canon.clone());
+            set.insert(canon);
         }
-        if let Some(cfg) = config_dir {
-            let mut list = Self::load_persisted_ecopaste_roots(cfg);
-            if !list.iter().any(|p| p == &canon) {
-                list.push(canon);
-                if let Ok(bytes) = serde_json::to_vec(&list) {
-                    if let Ok(enc) = crate::secrets::dpapi_seal_local_receipt(&bytes) {
-                        let target = cfg.join(TRUSTED_ECOPASTE_ROOTS_FILE);
-                        let _ = crate::secrets::write_exclusive_temp_and_replace(
-                            cfg,
-                            TRUSTED_ECOPASTE_ROOTS_FILE,
-                            &target,
-                            &enc,
-                        );
-                    }
-                }
-            }
-        }
+        Ok(())
     }
 
     fn load_persisted_ecopaste_roots(config_dir: &Path) -> Vec<PathBuf> {
@@ -2344,14 +2563,6 @@ impl Storage {
                 }
             }
         };
-        if let Some(modern) = std::env::var_os("LOCALAPPDATA")
-            .and_then(|p| detect_modern_ecopaste_root_at(&PathBuf::from(p).join("com.ayangweb.eco-paste")))
-        {
-            push_unique(modern);
-        }
-        if let Some(legacy) = detect_ecopaste_data_dir() {
-            push_unique(legacy);
-        }
         if let Some(lock) = IMPORTED_ECOPASTE_ROOTS.get() {
             if let Ok(set) = lock.lock() {
                 for p in set.iter() {
@@ -2442,9 +2653,20 @@ fn parse_ecopaste_time(s: &str) -> i64 {
     Local::now().timestamp_millis()
 }
 
-// 保留原文 UTF-8 边界，Unicode 小写展开也能定位；内存只随关键词长度增长。
-pub(crate) fn match_range_icase(text: &str, keyword: &str) -> Option<(usize, usize)> {
-    let needle: Vec<char> = keyword.to_lowercase().chars().collect();
+struct MatchNeedle {
+    chars: Vec<char>,
+    cjk: bool,
+}
+
+impl MatchNeedle {
+    fn new(keyword: &str) -> Self {
+        let chars: Vec<char> = keyword.to_lowercase().chars().collect();
+        let cjk = chars.iter().copied().any(is_cjk_script);
+        Self { chars, cjk }
+    }
+}
+
+fn match_range_with_needle(text: &str, needle: &[char]) -> Option<(usize, usize)> {
     if needle.is_empty() { return None; }
     let mut window = std::collections::VecDeque::with_capacity(needle.len());
     for (start, ch) in text.char_indices() {
@@ -2459,15 +2681,21 @@ pub(crate) fn match_range_icase(text: &str, keyword: &str) -> Option<(usize, usi
     None
 }
 
-fn match_window_icase(content: &str, ocr: &str, note: &str, keyword: &str) -> String {
+// 保留原文 UTF-8 边界，Unicode 小写展开也能定位；内存只随关键词长度增长。
+pub(crate) fn match_range_icase(text: &str, keyword: &str) -> Option<(usize, usize)> {
+    let needle: Vec<char> = keyword.to_lowercase().chars().collect();
+    match_range_with_needle(text, &needle)
+}
+
+fn match_window_with_needle(content: &str, ocr: &str, note: &str, needle: &MatchNeedle) -> String {
     let window = |text: &str| {
-        let (start, end) = match_range_icase(text, keyword)?;
+        let (start, end) = match_range_with_needle(text, &needle.chars)?;
         let left = text[..start].char_indices().rev().nth(47).map_or(0, |x| x.0);
         let right = text[end..].char_indices().nth(48).map_or(text.len(), |x| end + x.0);
         Some(text[left..right].to_string())
     };
     [note, content, ocr].into_iter().find_map(window)
-        .or_else(|| if keyword.chars().any(is_cjk_script) { window(&normalize_cjk_ocr_spaces(ocr)) } else { None })
+        .or_else(|| if needle.cjk { window(&normalize_cjk_ocr_spaces(ocr)) } else { None })
         .unwrap_or_default()
 }
 
@@ -2547,25 +2775,81 @@ pub(crate) fn search_complete(conn: &Connection) -> rusqlite::Result<bool> {
         (type='trigger' AND tbl_name='clips' AND name IN ('clips_ai','clips_ad','clips_au'))", [], |r| r.get(0))
 }
 
+// 每条 SQL 的固定参数只编译一次。KMP 直接消费小写字符流，不复制整条正文。
+struct SearchNeedle {
+    lower: String,
+    prefix: Vec<usize>,
+    cjk: bool,
+}
+
+impl SearchNeedle {
+    fn new(value: &str) -> Self {
+        let lower = value.to_lowercase();
+        let bytes = lower.as_bytes();
+        let mut prefix = vec![0; bytes.len()];
+        let mut matched = 0;
+        for i in 1..bytes.len() {
+            while matched > 0 && bytes[i] != bytes[matched] { matched = prefix[matched - 1]; }
+            if bytes[i] == bytes[matched] { matched += 1; }
+            prefix[i] = matched;
+        }
+        let cjk = lower.chars().any(is_cjk_script);
+        Self { lower, prefix, cjk }
+    }
+
+    fn contains(&self, bytes: impl Iterator<Item = u8>) -> bool {
+        let needle = self.lower.as_bytes();
+        let mut matched = 0;
+        for b in bytes {
+            while matched > 0 && b != needle[matched] { matched = self.prefix[matched - 1]; }
+            if b == needle[matched] {
+                matched += 1;
+                if matched == needle.len() { return true; }
+            }
+        }
+        false
+    }
+
+    fn matches(&self, text: &str, ocr: bool) -> bool {
+        if self.lower.is_empty() { return true; }
+        if text.is_ascii() {
+            return self.lower.is_ascii() && self.contains(text.bytes().map(|b| b.to_ascii_lowercase()));
+        }
+        let fallback = ocr && self.cjk && text.contains(' ');
+        // 大写 Sigma 的词尾形式依赖上下文，保持 str::to_lowercase 的原语义。
+        if text.contains('Σ') {
+            return text.to_lowercase().contains(&self.lower)
+                || (fallback && normalize_cjk_ocr_spaces(text).to_lowercase().contains(&self.lower));
+        }
+        let lower_bytes = |c: char| {
+            let mut buf = [0; 4];
+            let n = c.encode_utf8(&mut buf).len();
+            buf.into_iter().take(n)
+        };
+        self.contains(text.chars().flat_map(char::to_lowercase).flat_map(lower_bytes))
+            || (fallback && self.contains(crate::ocr::win_native::cjk_ocr_chars(text)
+                .flat_map(char::to_lowercase).flat_map(lower_bytes)))
+    }
+}
+
 pub(crate) fn register_search_functions(conn: &Connection) -> rusqlite::Result<()> {
-    conn.create_scalar_function("contains_icase", 2,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
-            let text = ctx.get::<String>(0)?;
-            let needle = ctx.get::<String>(1)?;
-            Ok(text.to_lowercase().contains(&needle.to_lowercase()))
-        })?;
-    conn.create_scalar_function("contains_ocr_icase", 2,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
-            let text = ctx.get_raw(0).as_str()?;
-            let needle = ctx.get_raw(1).as_str()?.to_lowercase();
-            Ok(text.to_lowercase().contains(&needle) || (needle.chars().any(is_cjk_script)
-                && normalize_cjk_ocr_spaces(text).to_lowercase().contains(&needle)))
-        })?;
+    for (name, ocr) in [("contains_icase", false), ("contains_ocr_icase", true)] {
+        conn.create_scalar_function(name, 2,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            move |ctx| {
+                let text = ctx.get_raw(0).as_str()?;
+                let needle = ctx.get_or_create_aux(1, |value| {
+                    value.as_str().map(SearchNeedle::new)
+                })?;
+                Ok(needle.matches(text, ocr))
+            })?;
+    }
     conn.create_scalar_function("match_window_icase", 4,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| Ok(match_window_icase(ctx.get_raw(0).as_str()?, ctx.get_raw(1).as_str()?, ctx.get_raw(2).as_str()?, ctx.get_raw(3).as_str()?)))?;
+        |ctx| {
+            let needle = ctx.get_or_create_aux(3, |value| value.as_str().map(MatchNeedle::new))?;
+            Ok(match_window_with_needle(ctx.get_raw(0).as_str()?, ctx.get_raw(1).as_str()?, ctx.get_raw(2).as_str()?, &needle))
+        })?;
     Ok(())
 }
 
@@ -2639,7 +2923,9 @@ pub(crate) mod tests {
     pub(crate) fn fixture() -> Storage {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("storage-tests")
             .join(format!("{}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        Storage::open_at(root.join("data")).unwrap()
+        let mut store = Storage::open_at(root.join("data")).unwrap();
+        store.paths.config_dir = Some(root.join("config"));
+        store
     }
 
     thread_local! {
@@ -2662,7 +2948,7 @@ pub(crate) mod tests {
         let pixel = [15, 23, 42, 255];
         let hash = clipboard::compute_static_rgba_hash(1, 1, &pixel);
         let capture = || store.upsert_image_snapshot_at_generation(
-            &pixel, None, 1, 1, &hash, "Editor", "", SourceTrust::Authoritative, Some(store.generation()),
+            pixel, None, 1, 1, &hash, "Editor", "", SourceTrust::Authoritative, Some(store.generation()),
         );
         for step in [1, 2] {
             INTERRUPT_STAGE.with(|point| point.set(step));
@@ -2735,7 +3021,7 @@ pub(crate) mod tests {
         let pixel = [15, 23, 42, 255];
         let hash = clipboard::compute_static_rgba_hash(1, 1, &pixel);
         assert!(store.upsert_image_snapshot_at_generation(
-            &pixel, None, 1, 1, &hash, "Editor", "", clipboard::SourceTrust::Authoritative, Some(old),
+            pixel, None, 1, 1, &hash, "Editor", "", clipboard::SourceTrust::Authoritative, Some(old),
         ).is_err());
         assert_eq!(store.total_count(), 0);
         assert!(fs::read_dir(store.data_dir().join("images")).unwrap().next().is_none());
@@ -2790,7 +3076,7 @@ pub(crate) mod tests {
     fn migration_preserves_fts_authority_and_shared_files(){
         let store=fixture();let root=store.data_dir();let (canonical,original,_)=store.upsert_image(&[3,5,7,255],None,1,1,"SyncClipboard").unwrap();let canonical_item=store.get_by_id(canonical).unwrap().unwrap();
         let external=root.join("external.png");image::RgbaImage::from_pixel(1,1,image::Rgba([3,5,7,255])).save_with_format(&external,image::ImageFormat::WebP).unwrap();let duplicate=root.join("images/duplicate.png");fs::copy(&external,&duplicate).unwrap();
-        let conn=store.conn.lock().unwrap();conn.execute("UPDATE clips SET deleted_at=1,pinned=1,note='canonical note' WHERE id=?1",[canonical]).unwrap();
+        let conn=store.conn.lock().unwrap();conn.execute("UPDATE clips SET deleted_at=2,pinned=1,note='canonical note' WHERE id=?1",[canonical]).unwrap();
         for (key,app,path,ocr) in [("legacy1","PixPin.exe",&external,"searchable OCR"),("legacy2","EcoPaste导入",&duplicate,"")]{conn.execute("INSERT INTO clips(kind,content,preview,hash,source_app,image_path,width,height,created_at,updated_at,ocr_text,note) VALUES('image',?1,'图片 1 × 1',?2,?3,?1,1,1,1,2,?4,'legacy note')",params![path.to_string_lossy(),key,app,ocr]).unwrap();}drop(conn);
         let mut cache=HashMap::new();let (count,deleted)=store.run_phase_b_batch(14,&mut cache).unwrap();assert_eq!((count,deleted.len(),cache.len()),(2,2,1));let item=store.query("all","image","searchable",10).unwrap().0.remove(0);assert!(item.pinned);assert!(item.note.contains("canonical note"));assert_eq!(item.source_app,"PixPin.exe");assert_eq!(item.hash,canonical_item.hash);assert!(external.exists());assert!(Path::new(&item.image_path).exists());assert_eq!([duplicate,original].iter().filter(|p|p.exists()).count(),1);assert!(root.parent().unwrap().join("litepaste.pre_v06.db.bak").is_file());
         store.conn.lock().unwrap().execute("INSERT INTO clips_fts(clips_fts,rank) VALUES('integrity-check',1)",[]).unwrap();assert_eq!(store.run_phase_b_batch(14,&mut cache).unwrap().0,0);
@@ -3147,7 +3433,7 @@ pub(crate) mod tests {
             policy.insert(key.into(), "Shift+A".into());
         }
         crate::secrets::save_authoritative_machine_policy(&cfg, &policy).unwrap();
-        store.config_dir = Some(cfg);
+        store.paths.config_dir = Some(cfg);
         let loaded = store.load_settings();
         assert!(!store.is_policy_untrusted());
         assert_eq!(loaded.wake_hotkey, "Win+V");
@@ -3404,6 +3690,110 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn batch_cleanup_preserves_case_aliased_cross_references() {
+        let store = fixture();
+        let (first, path, _) = store.upsert_image(&[31, 19, 77, 255], None, 1, 1, "test").unwrap();
+        let second = store.upsert_text("keep", "test").unwrap();
+        let alias = Path::new("images").join(path.file_name().unwrap()).to_string_lossy().to_uppercase();
+        store.conn.lock().unwrap().execute("UPDATE clips SET thumb_path=?1 WHERE id=?2", params![alias,second]).unwrap();
+        store.soft_delete(first).unwrap();
+        assert_eq!(store.purge_expired_deleted(0, 0).unwrap(), 1);
+        assert!(path.is_file());
+        store.soft_delete(second).unwrap();
+        assert_eq!(store.purge_expired_deleted(0, 0).unwrap(), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn tombstones_reject_capture_import_and_stale_cleanup() {
+        let store = fixture();
+        let pixels = [17, 30, 21, 255];
+        let (id, path, _) = store.upsert_image(&pixels, None, 1, 1, "Paint").unwrap();
+        let item = store.get_by_id(id).unwrap().unwrap();
+        let root = store.data_dir().join("eco");
+        fs::create_dir_all(root.join("images")).unwrap();
+        fs::copy(&path, root.join("images/a.png")).unwrap();
+        Connection::open(root.join("EcoPaste.db")).unwrap().execute_batch(
+            "CREATE TABLE history(type,value,search,width,height,favorite,createTime);
+             INSERT INTO history VALUES('image','a.png','old OCR',1,1,1,'2025-01-01');").unwrap();
+        store.conn.lock().unwrap().execute("UPDATE clips SET deleted_at=1,is_sensitive=1 WHERE id=?1", [id]).unwrap();
+        assert!(matches!(store.upsert_image_snapshot(&pixels, None, 1, 1, &item.hash, "test", "",
+            SourceTrust::Authoritative).unwrap(), UpsertImageOutcome::AbsorbedSilent { .. }));
+        assert_eq!(store.import_ecopaste_at(&root, false).unwrap().skipped, 1);
+        assert!(store.get_by_id(id).unwrap().is_none());
+        let generation = store.generation();
+        store.generation.fetch_add(1, Ordering::AcqRel);
+        assert!(store.ensure_thumb_at_generation(&item, generation).is_none());
+        let _files = store.file_gate.lock().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let mut refs = ImageReferences::load(&conn, &store.data_dir()).unwrap();
+        assert!(store.erase_tombstone(&conn, &mut refs, id, &item.image_path, &item.thumb_path, generation).is_err());
+        assert!(store.erase_tombstone(&conn, &mut refs, id, &item.image_path, "", store.generation()).is_err());
+        assert!(path.is_file() && Path::new(&item.thumb_path).is_file());
+        assert_eq!(conn.query_row("SELECT count(*) FROM clips WHERE deleted_at=1 AND pinned=0 AND ocr_text=''", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn ecopaste_commit_controls_trust_and_secret_policy() {
+        let store = fixture();
+        let cfg = store.paths.config_dir.as_deref().unwrap();
+        let root = store.data_dir().join("eco");
+        fs::create_dir(&root).unwrap();
+        Connection::open(root.join("EcoPaste.db")).unwrap().execute_batch(
+            "CREATE TABLE history(type,value,search,width,height,favorite,createTime);
+             INSERT INTO history VALUES('text','Bearer 123456789012345678901234','',0,0,0,'2025-01-01'),
+             ('text','public','',0,0,0,'2025-01-02');").unwrap();
+        store.conn.lock().unwrap().execute_batch("CREATE TRIGGER block BEFORE INSERT ON clips BEGIN SELECT RAISE(ABORT,'reject'); END;").unwrap();
+        assert!(store.import_ecopaste_at(&root, false).is_err());
+        assert!(!cfg.join(TRUSTED_ECOPASTE_ROOTS_FILE).exists());
+        assert!(!Storage::known_local_ecopaste_roots(Some(cfg)).contains(&root.canonicalize().unwrap()));
+        store.conn.lock().unwrap().execute_batch("DROP TRIGGER block").unwrap();
+        store.save_settings(&AppSettings { secret_policy: "skip".into(), ..Default::default() }).unwrap();
+        assert_eq!(store.import_ecopaste_at(&root, false).unwrap().imported, 1);
+        assert!(Storage::load_persisted_ecopaste_roots(cfg).contains(&root.canonicalize().unwrap()));
+        assert_eq!(store.query("all", "", "Bearer", 10).unwrap().1, 0);
+        store.save_settings(&AppSettings::default()).unwrap();
+        assert_eq!(store.import_ecopaste_at(&root, false).unwrap().imported, 1);
+        assert!(store.query("all", "", "Bearer", 10).unwrap().0[0].is_sensitive);
+    }
+
+    #[test]
+    fn injected_pause_and_paths_are_instance_local() {
+        let other = fixture();
+        let root = other.data_dir().join("isolated");
+        let pause = Arc::new(PauseState::default());
+        let store = Storage::open_with_env(StoragePaths {
+            bootstrap: root.join("boot"), config_dir: Some(root.join("cfg")),
+        }, pause.clone()).unwrap();
+        assert_eq!(store.data_dir(), root.join("boot"));
+        assert!(!store.is_custom_data_dir());
+        let capture = |s: &Storage| s.upsert_text_full_at_generation("ok", "test", "", None, None, false, Some(s.generation()));
+        pause.capture_paused.store(true, Ordering::Release);
+        assert!(capture(&store).is_err());
+        assert!(capture(&other).is_ok());
+        pause.capture_paused.store(false, Ordering::Release);
+        let id = capture(&store).unwrap();
+        store.soft_delete(id).unwrap();
+        pause.maintenance_paused.store(true, Ordering::Release);
+        assert_eq!(store.purge_expired_deleted(0, 0).unwrap(), 0);
+        pause.maintenance_paused.store(false, Ordering::Release);
+        assert_eq!(store.purge_expired_deleted(0, 0).unwrap(), 1);
+    }
+
+    #[test]
+    fn search_stream_matches_lowercase_and_ocr_contract() {
+        for text in ["", "ABABaBC", "İstanbul", "ΟΣ", "中 文 ， 字aBC", "内  容", "🙂💫aＢ"] {
+            for key in ["", "abaBC", "I", "ος", "中文，字", "内容", "文 ，", "🙂", "ABC"] {
+                let needle = SearchNeedle::new(key);
+                let expected = text.to_lowercase().contains(&key.to_lowercase());
+                assert_eq!(needle.matches(text, false), expected);
+                assert_eq!(needle.matches(text, true), expected || (key.chars().any(is_cjk_script)
+                    && normalize_cjk_ocr_spaces(text).to_lowercase().contains(&key.to_lowercase())));
+            }
+        }
+    }
+
+    #[test]
     fn automatic_sensitive_ocr_respects_skip_and_manual_exceptions() {
         let store = fixture();
         let secret = "Bearer 123456789012345678901234";
@@ -3450,6 +3840,9 @@ pub(crate) mod tests {
             let mut text = secret.to_owned();
             let purged = store.store_ocr_result(id, &mut text, store.generation(), "skip", manual).unwrap();
             assert!(!purged);
+            let row = store.get_by_id(id).unwrap().unwrap();
+            assert!(row.is_sensitive && row.ocr_text.is_empty() && Path::new(&row.image_path).is_file());
+            assert_eq!(store.query("all", "", "Bearer", 5).unwrap().1, 0);
             text
         };
         assert_eq!(write(true), secret);
@@ -3457,6 +3850,12 @@ pub(crate) mod tests {
         store.toggle_pin(id).unwrap();
         assert_eq!(write(false), secret);
         store.toggle_pin(id).unwrap();
+        store.toggle_top_pin(id).unwrap();
+        assert_eq!(write(false), secret);
+        store.toggle_top_pin(id).unwrap();
+        store.set_item_group(id, store.create_group("保存").unwrap()).unwrap();
+        assert_eq!(write(false), secret);
+        store.set_item_group(id, 0).unwrap();
         store.update_note(id, "keep").unwrap();
         assert_eq!(write(false), secret);
     }
@@ -3482,5 +3881,129 @@ pub(crate) mod tests {
         let settings = AppSettings { ocr_vision_url: "https://API.Example.com/v1".into(), ..Default::default() };
         store.save_settings(&settings).unwrap();
         assert_eq!(store.legacy_vision_origin().as_deref(), Some("https://api.example.com:443"));
+    }
+
+    #[test]
+    fn thumb_guard_handles_truncation_soft_delete_and_maintenance() {
+        let store = fixture();
+        let root = store.data_dir();
+        let img_path = root.join("pic.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 60, 255])).save(&img_path).unwrap();
+        let long_tail = format!("{}\n{}", img_path.to_string_lossy(), "a".repeat(33_000));
+        let id = store.upsert_files(&[long_tail], "test").unwrap();
+        let mut truncated = store.query("all", "files", "", 10).unwrap().0.remove(0);
+        assert_eq!(truncated.content.chars().count(), 32768);
+        let full = store.get_by_id(id).unwrap().unwrap();
+        assert!(thumb_content_matches(&truncated, &full));
+        store.pause.maintenance_paused.store(true, Ordering::Release);
+        assert!(store.ensure_thumb_at_generation(&full, store.generation()).is_none());
+        store.pause.maintenance_paused.store(false, Ordering::Release);
+        let single_id = store.upsert_files(&[img_path.to_string_lossy().into_owned()], "test").unwrap();
+        let single = store.get_by_id(single_id).unwrap().unwrap();
+        let stale_gen = store.generation();
+        store.generation.fetch_add(1, Ordering::AcqRel);
+        assert!(store.ensure_thumb_at_generation(&single, stale_gen).is_none());
+        assert!(store.get_by_id(single_id).unwrap().unwrap().thumb_path.is_empty());
+        store.soft_delete(single_id).unwrap();
+        assert!(store.ensure_thumb_at_generation(&single, store.generation()).is_none());
+        truncated.kind = "text".into();
+        assert!(!thumb_content_matches(&truncated, &full));
+    }
+
+    #[test]
+    fn ecopaste_import_guards_state_and_rolls_back_staged_images() {
+        let store = fixture();
+        let cfg = store.paths.config_dir.as_deref().unwrap();
+        let eco = store.data_dir().join("eco");
+        let tmp = eco.join("ClipboardTmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let src_img = tmp.join("shot.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 80, 120, 255])).save(&src_img).unwrap();
+        let val = serde_json::to_string(&[src_img.to_string_lossy()]).unwrap();
+        Connection::open(eco.join("EcoPaste.db")).unwrap().execute_batch(&format!(
+            "CREATE TABLE history(type,value,search,width,height,favorite,createTime);
+             INSERT INTO history VALUES('files','{}','',0,0,0,'2025-01-01');",
+            val.replace('\'', "''")
+        )).unwrap();
+        store.pause.maintenance_paused.store(true, Ordering::Release);
+        assert!(store.import_ecopaste_at(&eco, false).is_err());
+        store.pause.maintenance_paused.store(false, Ordering::Release);
+        store.set_degraded_for_test(true);
+        assert!(store.import_ecopaste_at(&eco, false).is_err());
+        store.set_degraded_for_test(false);
+        store.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER abort_eco BEFORE INSERT ON clips BEGIN SELECT RAISE(ABORT,'boom'); END;"
+        ).unwrap();
+        assert!(store.import_ecopaste_at(&eco, false).is_err());
+        assert!(fs::read_dir(store.data_dir().join("images")).unwrap().next().is_none());
+        assert!(!cfg.join(TRUSTED_ECOPASTE_ROOTS_FILE).exists());
+    }
+
+    #[test]
+    fn prune_and_purge_defer_locked_files_and_preserve_external_images() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let store = fixture();
+        let (locked_id, locked_img, _) = store.upsert_image(&[9, 18, 27, 255], None, 1, 1, "test").unwrap();
+        let locked_thumb = PathBuf::from(store.get_by_id(locked_id).unwrap().unwrap().thumb_path);
+        let ext_img = store.data_dir().join("external.png");
+        fs::copy(&locked_img, &ext_img).unwrap();
+        let ext_id = {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO clips(kind,content,preview,hash,image_path,created_at,updated_at) VALUES('image',?1,'ext','ext_hash',?1,0,0)",
+                [ext_img.to_string_lossy().as_ref()],
+            ).unwrap();
+            conn.last_insert_rowid()
+        };
+        store.conn.lock().unwrap().execute("UPDATE clips SET updated_at=0 WHERE id=?1", [locked_id]).unwrap();
+        let guard = fs::OpenOptions::new().read(true).share_mode(1).open(&locked_img).unwrap();
+        store.prune_history(0, 1).unwrap();
+        assert!(store.get_by_id(locked_id).unwrap().is_none());
+        assert!(store.get_by_id(ext_id).unwrap().is_none());
+        assert!(ext_img.is_file());
+        assert!(locked_img.is_file());
+        assert_eq!(store.purge_expired_deleted(0, 0).unwrap(), 0);
+        drop(guard);
+        assert_eq!(store.purge_expired_deleted(300_000, 200).unwrap(), 1);
+        assert!(!locked_img.exists() && !locked_thumb.exists());
+    }
+
+    #[test]
+    fn phase_b_toggle_pin_and_relative_reuse_and_ocr_error_text() {
+        let store = fixture();
+        store.pause.maintenance_paused.store(true, Ordering::Release);
+        let mut cache = HashMap::new();
+        assert_eq!(store.run_phase_b_batch(4, &mut cache).unwrap(), (0, vec![]));
+        store.pause.maintenance_paused.store(false, Ordering::Release);
+
+        let pixel = [44, 55, 66, 255];
+        let (id, abs_path, _) = store.upsert_image(&pixel, None, 1, 1, "test").unwrap();
+        let item = store.get_by_id(id).unwrap().unwrap();
+        let rel_img = format!("images/{}", abs_path.file_name().unwrap().to_string_lossy());
+        let rel_thumb = format!("images/{}", Path::new(&item.thumb_path).file_name().unwrap().to_string_lossy());
+        store.conn.lock().unwrap().execute(
+            "UPDATE clips SET image_path=?1, thumb_path=?2 WHERE id=?3",
+            params![rel_img, rel_thumb, id],
+        ).unwrap();
+        let outcome = store.upsert_image_snapshot(
+            &pixel, None, 1, 1, &item.hash, "Editor", "", SourceTrust::Authoritative,
+        ).unwrap();
+        assert!(matches!(outcome, UpsertImageOutcome::UpdatedVisible { id: same, .. } if same == id));
+        assert_eq!(store.get_by_id(id).unwrap().unwrap().image_path, rel_img);
+
+        store.conn.lock().unwrap().execute("UPDATE clips SET deleted_at=1, pinned=0 WHERE id=?1", [id]).unwrap();
+        store.toggle_pin(id).unwrap();
+        assert_eq!(store.conn.lock().unwrap().query_row("SELECT pinned FROM clips WHERE id=?1", [id], |r| r.get::<_, i64>(0)).unwrap(), 0);
+
+        let (bad_id, _, _) = store.upsert_image(&[77, 88, 99, 255], None, 1, 1, "test").unwrap();
+        store.conn.lock().unwrap().execute("UPDATE clips SET image_path=?1 WHERE id=?2", params![r"..\escape.png", bad_id]).unwrap();
+        let mut text = "Bearer 123456789012345678901234".to_string();
+        let err = store.store_ocr_result_classified(bad_id, &mut text, store.generation(), "skip", false, true).unwrap_err();
+        assert!(err.contains("越界") && !err.contains("正被占用"), "{err}");
+
+        store.upsert_text("hello", "test").unwrap();
+        let (rows, count) = store.query("all", "", "   ", 10).unwrap();
+        assert_eq!(count, 1);
+        assert!(rows[0].match_source.is_empty());
     }
 }

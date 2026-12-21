@@ -19,8 +19,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::{DROPFILES};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -41,12 +41,12 @@ type FormatFingerprint = (u32, usize, [u8; 32]);
 #[derive(Default)]
 struct WritebackGuard { image_echoes: Vec<(String,bool,Instant)>, entries: Vec<(u32, Vec<FormatFingerprint>, Instant)> }
 pub fn record_image_writeback(hash:&str, allow_touch_updated:bool) {
-    let mut guard=WRITEBACK.lock().unwrap(); let now=Instant::now();
+    let mut guard=WRITEBACK.lock().unwrap_or_else(|e| e.into_inner()); let now=Instant::now();
     guard.image_echoes.retain(|(key,_,at)| key!=hash && now.duration_since(*at)<Duration::from_secs(10));
     guard.image_echoes.push((hash.into(),allow_touch_updated,now));
 }
 pub fn check_image_writeback(hash:&str)->Option<bool> {
-    let mut guard=WRITEBACK.lock().unwrap(); guard.image_echoes.retain(|(_,_,at)|at.elapsed()<Duration::from_secs(10));
+    let mut guard=WRITEBACK.lock().unwrap_or_else(|e| e.into_inner()); guard.image_echoes.retain(|(_,_,at)|at.elapsed()<Duration::from_secs(10));
     guard.image_echoes.iter().find(|entry|entry.0==hash).map(|entry|entry.1)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +277,9 @@ pub(crate) fn path_under_dir(path:&Path,dir:&Path)->bool {
     p.len()>=d.len() && p[..d.len()]==d[..]
 }
 pub(crate) fn is_im_or_managed_cache_image(path:&str, managed:Option<&Path>)->bool {
+    if crate::fs_guard::is_unc_like(Path::new(path)) {
+        return false;
+    }
     let lower=path.replace('/',"\\").to_lowercase();
     is_image_file_path(path) && (["\\nt_qq\\nt_data\\pic\\","\\filestorage\\msgattach\\","\\filestorage\\image\\","\\tdata\\temp_data\\"].iter().any(|part|lower.contains(part)) || managed.is_some_and(|dir|path_under_dir(Path::new(path),dir)))
 }
@@ -313,25 +316,33 @@ fn png_dimensions(b: &[u8]) -> Option<(u32, u32)> {
 }
 pub(crate) fn read_image_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
+    if crate::fs_guard::is_unc_like(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "拒绝读取网络共享路径图片"));
+    }
+    let file = crate::fs_guard::open_regular_non_reparse_readonly(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take(IMAGE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    file.take(IMAGE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > IMAGE_LIMIT {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "图片超过 100MB"));
     }
     Ok(bytes)
 }
-pub(crate) fn image_snapshot(bytes: &[u8], source_app: String, source_exe: String, trust: SourceTrust) -> Option<ClipboardSnapshot> {
+pub(crate) fn image_snapshot(bytes: impl Into<Vec<u8>>, source_app: String, source_exe: String, trust: SourceTrust) -> Option<ClipboardSnapshot> {
+    let owned = bytes.into();
+    let bytes = owned.as_slice();
     if bytes.len() > IMAGE_LIMIT { return None; }
     let animated = detect_animated_format(bytes);
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let (w,h) = reader.into_dimensions().ok()?;
     if w == 0 || h == 0 || w > 16384 || h > 16384 || w as usize * h as usize * 4 > IMAGE_LIMIT { return None; }
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
     let rgba=img.into_raw();let hash=animated.map_or_else(||compute_static_rgba_hash(w,h,&rgba),|fmt|compute_animated_hash(fmt,bytes));
-    let raw_original=animated.map(|fmt|if fmt=="apng" {"png"} else {fmt}).or_else(||png_dimensions(bytes).map(|_|"png")).map(|ext|(bytes.to_vec(),ext));
+    let raw_original=animated.map(|fmt|if fmt=="apng" {"png"} else {fmt}).or_else(||png_dimensions(bytes).map(|_|"png")).map(|ext|(owned,ext));
     Some(ClipboardSnapshot::Image { rgba, width:w,height:h,raw_original,is_animated:animated.is_some(),hash,source_app,source_exe,trust })
 }
 pub fn read_clipboard_snapshot(excluded_apps: &str, managed:Option<&Path>) -> Option<ClipboardSnapshot> {
+    let sequence = unsafe { GetClipboardSequenceNumber() };
     let mut fg_hwnd=unsafe { GetForegroundWindow() };let mut fg_pid=0;
     unsafe {GetWindowThreadProcessId(fg_hwnd,Some(&mut fg_pid));}
     if fg_pid==std::process::id() {fg_hwnd=HWND(crate::win_hooks::last_external_hwnd() as *mut _);}
@@ -345,13 +356,25 @@ pub fn read_clipboard_snapshot(excluded_apps: &str, managed:Option<&Path>) -> Op
     let owned=!owner.is_invalid() && !owner_name.is_empty() && pid!=std::process::id();
     let (source_app,source_exe)=if owned {(owner_name,owner_exe)} else {(fg,fg_exe)};
     let trust=if is_clipboard_relay_app(&source_app){SourceTrust::Relay} else if owned {SourceTrust::Authoritative} else {SourceTrust::FallbackForeground};
+    let same_clipboard = || unsafe {
+        sequence != 0 && GetClipboardSequenceNumber() == sequence
+            && GetClipboardOwner().unwrap_or_default() == owner
+    };
     let (files, text, png, dib, html, rtf, shell, effect, im) = unsafe {
         let _guard = open_clipboard_with_retry(HWND::default())?;
-        if has_privacy_exclusion() { return None; }
-        (copy_format(CF_HDROP.0 as u32, 8*1024*1024),
-         copy_format(CF_UNICODETEXT.0 as u32, 8*1024*1024),
-         copy_format(RegisterClipboardFormatW(w!("PNG")), IMAGE_LIMIT),
-         copy_format(CF_DIB.0 as u32, IMAGE_LIMIT),
+        if !same_clipboard() || has_privacy_exclusion() { return None; }
+        let files = copy_format(CF_HDROP.0 as u32, 8*1024*1024);
+        let text = copy_format(CF_UNICODETEXT.0 as u32, 8*1024*1024);
+        let text_only = files.is_none() && text.as_deref().is_some_and(|bytes| {
+            let units = bytes.as_chunks::<2>().0.iter().take(2_000_000)
+                .map(|b| u16::from_le_bytes(*b)).take_while(|&v| v != 0);
+            char::decode_utf16(units).any(|c| !c.unwrap_or(char::REPLACEMENT_CHARACTER).is_whitespace())
+        });
+        let png = if text_only { None } else { copy_format(RegisterClipboardFormatW(w!("PNG")), IMAGE_LIMIT) };
+        // 有合法 PNG 头时延迟读取 DIB，解码失败才重新打开同一份剪贴板。
+        let dib = if text_only || png.as_deref().and_then(png_dimensions).is_some() { None }
+            else { copy_format(CF_DIB.0 as u32, IMAGE_LIMIT) };
+        (files, text, png, dib,
          copy_format(RegisterClipboardFormatW(w!("HTML Format")), RICH_LIMIT),
          copy_format(RegisterClipboardFormatW(w!("Rich Text Format")), RICH_LIMIT),
          IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("Shell IDList Array"))).is_ok(),
@@ -362,14 +385,24 @@ pub fn read_clipboard_snapshot(excluded_apps: &str, managed:Option<&Path>) -> Op
     let html=trim_rich(html); let rtf=trim_rich(rtf);
     let plain=text.as_deref().and_then(read_unicode_text).or_else(||html.as_deref().and_then(|b|meaningful_text(strip_html_to_text(b))));
     let paths=files.as_deref().and_then(read_hdrop_files).unwrap_or_default();
-    CapturedFormats{paths,plain,png,dib,html,rtf,shell,effect,im}.classify(managed,source_app,source_exe,trust,!owned)
+    let deferred = png.as_deref().and_then(png_dimensions).is_some();
+    CapturedFormats{paths,plain,png,dib,html,rtf,shell,effect,im}.classify_with_fallback(managed,source_app,source_exe,trust,!owned, || unsafe {
+        if !deferred { return None; }
+        let _guard = open_clipboard_with_retry(HWND::default())?;
+        if !same_clipboard() || has_privacy_exclusion() { return None; }
+        copy_format(CF_DIB.0 as u32, IMAGE_LIMIT)
+    })
 }
 #[derive(Default)]
 struct CapturedFormats {
     paths:Vec<String>, plain:Option<String>, png:Option<Vec<u8>>, dib:Option<Vec<u8>>, html:Option<Vec<u8>>, rtf:Option<Vec<u8>>, shell:bool,effect:Option<u32>,im:bool,
 }
 impl CapturedFormats {
-    fn classify(self,managed:Option<&Path>,mut source_app:String,mut source_exe:String,mut trust:SourceTrust,owner_empty:bool)->Option<ClipboardSnapshot>{
+    #[cfg(test)]
+    fn classify(self,managed:Option<&Path>,app:String,exe:String,trust:SourceTrust,empty:bool)->Option<ClipboardSnapshot>{
+        self.classify_with_fallback(managed,app,exe,trust,empty,||None)
+    }
+    fn classify_with_fallback(self,managed:Option<&Path>,mut source_app:String,mut source_exe:String,mut trust:SourceTrust,owner_empty:bool,fallback:impl FnOnce()->Option<Vec<u8>>)->Option<ClipboardSnapshot>{
     let Self{paths,plain,png,dib,html,rtf,shell,effect,im}=self;
     let bitmap=png.as_deref().and_then(png_dimensions).is_some() || dib.as_deref().is_some_and(is_valid_dib);
     let echo=plain.as_deref().is_some_and(|text|is_path_echo_text(text,&paths));
@@ -379,14 +412,15 @@ impl CapturedFormats {
     }
     if let Some(text)=plain.filter(|_|paths.is_empty() || (!shell && !echo)) {return Some(ClipboardSnapshot::Text{text,html,rtf,source_app,source_exe});}
     let temp=paths.len()==1 && is_ephemeral_clipboard_image(&paths[0]);
-    let convert=paths.len()==1 && !shell && is_image_file_path(&paths[0]) && (bitmap || im || temp || is_im_or_managed_cache_image(&paths[0],managed));
+    let single_local_image=paths.len()==1 && !crate::fs_guard::is_unc_like(Path::new(&paths[0])) && is_image_file_path(&paths[0]);
+    let convert=single_local_image && !shell && (bitmap || im || temp || is_im_or_managed_cache_image(&paths[0],managed));
     if convert {
         if temp {trust=SourceTrust::Relay;if owner_empty && !is_clipboard_relay_app(&source_app) && paths[0].replace('/',"\\").to_lowercase().contains("\\syncclipboard\\") {source_app="SyncClipboard".into();source_exe.clear();}}
-        if let Some(img)=read_image_bytes(Path::new(&paths[0])).ok().and_then(|b|image_snapshot(&b,source_app.clone(),source_exe.clone(),trust)){return Some(img);}
+        if let Some(img)=read_image_bytes(Path::new(&paths[0])).ok().and_then(|b|image_snapshot(b,source_app.clone(),source_exe.clone(),trust)){return Some(img);}
     }
     if paths.is_empty() || convert {
-        if let Some(img)=png.as_deref().and_then(|b|image_snapshot(b,source_app.clone(),source_exe.clone(),trust)){return Some(img);}
-        if let Some((rgba,width,height))=dib.as_deref().and_then(read_dib_rgba) {let hash=compute_static_rgba_hash(width,height,&rgba);return Some(ClipboardSnapshot::Image{rgba,width,height,hash,raw_original:None,is_animated:false,trust,source_app,source_exe});}
+        if let Some(img)=png.and_then(|b|image_snapshot(b,source_app.clone(),source_exe.clone(),trust)){return Some(img);}
+        if let Some((rgba,width,height))=dib.or_else(fallback).as_deref().and_then(read_dib_rgba) {let hash=compute_static_rgba_hash(width,height,&rgba);return Some(ClipboardSnapshot::Image{rgba,width,height,hash,raw_original:None,is_animated:false,trust,source_app,source_exe});}
     }
     (!paths.is_empty() && !(temp && convert) && !(multi && paths.iter().all(|p|is_ephemeral_clipboard_image(p) && !Path::new(p).exists()))).then_some(ClipboardSnapshot::Files{paths,source_app,source_exe})
 }
@@ -400,8 +434,9 @@ fn meaningful_text(text: String) -> Option<String> {
 }
 
 fn read_unicode_text(bytes: &[u8]) -> Option<String> {
-    let wide: Vec<u16> = bytes.as_chunks::<2>().0.iter().take(2_000_000).map(|b| u16::from_le_bytes([b[0],b[1]])).take_while(|&v| v != 0).collect();
-    meaningful_text(String::from_utf16_lossy(&wide))
+    let wide = bytes.as_chunks::<2>().0.iter().take(2_000_000)
+        .map(|b| u16::from_le_bytes(*b)).take_while(|&v| v != 0);
+    meaningful_text(char::decode_utf16(wide).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect())
 }
 fn read_hdrop_files(b: &[u8]) -> Option<Vec<String>> {
     if b.len() < 20 { return None; }
@@ -452,6 +487,14 @@ fn is_valid_dib(b:&[u8])->bool {dib_layout(b).is_some()}
 fn read_dib_rgba(b:&[u8])->Option<(Vec<u8>,u32,u32)> {
     let DibLayout{w,h,n,stride,offset,masks,top_down}=dib_layout(b)?;
     let mut rgba = vec![0;w*h*4];
+    if masks == [0xff0000, 0xff00, 0xff, if n == 4 { 0xff000000 } else { 0 }] {
+        for (y, row) in rgba.chunks_exact_mut(w*4).enumerate() {
+            let start = offset + (if top_down { y } else { h-1-y }) * stride;
+            for (dst, src) in row.as_chunks_mut::<4>().0.iter_mut().zip(b[start..start+w*n].chunks_exact(n)) {
+                dst.copy_from_slice(&[src[2], src[1], src[0], if n == 4 {src[3]} else {255}]);
+            }
+        }
+    } else {
     for y in 0..h { for x in 0..w {
         let sy = if top_down { y } else { h-1-y };
         let start = offset+sy*stride+x*n;
@@ -462,29 +505,49 @@ fn read_dib_rgba(b:&[u8])->Option<(Vec<u8>,u32,u32)> {
             rgba[(y*w+x)*4+c] = if m == 0 {255} else { let shift=m.trailing_zeros(); (((value&m) >> shift) as u64*255/(m >> shift) as u64) as u8 };
         }
     } }
+    }
     if n == 4 && rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) { for p in rgba.as_chunks_mut::<4>().0 { p[3]=255; } }
     Some((rgba,w as u32,h as u32))
 }
-fn write_formats(formats: Vec<(u32, Vec<u8>)>) -> Result<u32, String> {
+fn verify_owned_sequence(before: u32, owned: bool, after: u32) -> u32 {
+    if owned && before != 0 && before == after { after } else { 0 }
+}
+
+unsafe fn capture_owned_sequence(owner: HWND) -> u32 {
+    let before = GetClipboardSequenceNumber();
+    let owned = GetClipboardOwner().ok() == Some(owner);
+    let after = GetClipboardSequenceNumber();
+    verify_owned_sequence(before, owned, after)
+}
+
+fn write_formats_with_owner(owner: HWND, formats: Vec<(u32, Vec<u8>)>) -> Result<u32, String> {
     let fingerprints = formats.iter().map(|(f,b)| (*f, b.len(), Sha256::digest(b).into())).collect();
     let prepared: Vec<_> = formats.iter().map(|(f,b)| GlobalMemGuard::new(b).map(|m| (*f,m))).collect::<Result<_,_>>()?;
-    let host_class = crate::win_hooks::host_class_name();
-    let owner = unsafe { FindWindowW(&host_class, None) }
-        .map_err(|e| format!("获取剪贴板宿主失败: {e}"))?;
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)); }
-    if pid != std::process::id() { return Err("剪贴板宿主不属于当前进程".into()); }
     let guard = open_clipboard_with_retry(owner).ok_or("无法打开剪贴板，可能被其他程序占用，请稍后重试")?;
     unsafe { EmptyClipboard().map_err(|e| format!("清空剪贴板失败：{e}"))?; }
     for (format, mem) in prepared {
         unsafe { SetClipboardData(format, HANDLE(mem.0.0)).map_err(|e| format!("写入剪贴板格式 {format} 失败：{e}"))?; }
         mem.into_raw();
     }
-    let seq = unsafe { GetClipboardSequenceNumber() };
+    // CloseClipboard() 会为文本/位图隐式合成 CF_LOCALE、CF_TEXT、CF_OEMTEXT、CF_BITMAP、CF_DIBV5 并递增序列号，
+    // 必须在关闭剪贴板后再读取最终序列号，同时验证剪贴板归属未在并发窗口内被外部进程抢占。
     drop(guard);
-    WRITEBACK.lock().unwrap().record(seq, fingerprints, Instant::now());
-    LAST_WRITEBACK_SEQ.store(seq, Ordering::Release);
+    let seq = unsafe { capture_owned_sequence(owner) };
+    if seq != 0 {
+        WRITEBACK.lock().unwrap_or_else(|e| e.into_inner()).record(seq, fingerprints, Instant::now());
+        LAST_WRITEBACK_SEQ.store(seq, Ordering::Release);
+    }
     Ok(seq)
+}
+
+fn write_formats(formats: Vec<(u32, Vec<u8>)>) -> Result<u32, String> {
+    let host_class = crate::win_hooks::host_class_name();
+    let owner = unsafe { FindWindowW(&host_class, None) }
+        .map_err(|e| format!("获取剪贴板宿主失败: {e}"))?;
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)); }
+    if pid != std::process::id() { return Err("剪贴板宿主不属于当前进程".into()); }
+    write_formats_with_owner(owner, formats)
 }
 pub fn strip_html_to_text(raw: &[u8]) -> String { crate::content::format_html_readable(raw) }
 
@@ -515,7 +578,7 @@ pub fn write_text_to_clipboard(text: &str) -> Result<u32, String> {
 }
 pub fn image_formats(path: &Path) -> Result<Vec<(u32,Vec<u8>)>, String> {
     let bytes = read_image_bytes(path).map_err(|e| format!("无法读取原图：{e}"))?;
-    let ClipboardSnapshot::Image { rgba, width:w, height:h, raw_original, is_animated, .. } = image_snapshot(&bytes, String::new(), String::new(), SourceTrust::Authoritative).ok_or("无效或过大的图片")? else { unreachable!() };
+    let ClipboardSnapshot::Image { rgba, width:w, height:h, raw_original, is_animated, .. } = image_snapshot(bytes, String::new(), String::new(), SourceTrust::Authoritative).ok_or("无效或过大的图片")? else { unreachable!() };
     let mut dib = vec![0u8;40+rgba.len()];
     let header = BITMAPINFOHEADER { biSize:40, biWidth:w as i32, biHeight:h as i32, biPlanes:1, biBitCount:32, biCompression:BI_RGB.0, biSizeImage:rgba.len() as u32, ..Default::default() };
     unsafe { ptr::write_unaligned(dib.as_mut_ptr() as *mut BITMAPINFOHEADER,header); }
@@ -590,10 +653,12 @@ pub fn restore_focus_and_paste(target_raw: isize, expected_seq: Option<u32>, don
                 thread::sleep(Duration::from_millis(75));
                 if GetForegroundWindow() != target { return Err(manual.into()); }
             }
-            let key_event = |vk, up| INPUT {
+            let key_event = |vk: VIRTUAL_KEY, up| INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 { ki: KEYBDINPUT {
-                    wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                    wVk: vk,
+                    wScan: MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
                     ..Default::default()
                 } },
             };
@@ -972,7 +1037,7 @@ mod tests {
             ("webp","524946468400000057454250565038580a00000002000000000000000000414e494d06000000000000000000414e4d4628000000000000000000000000000000640000025650384c0f0000002f000000000710fd8ffe0722a2ff0100414e4d4628000000000000000000000000000000640000005650384c0f0000002f0000000007","10d1fffe0722a2ff0100","50c088fe0722a2ff0100"),
             ("apng","89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489000000086163544c0000000200000000f38d93700000001a6663544c0000000000000001000000010000000000000000006403e80000b37e63cd0000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000001a6663544c0000000100000001000000010000000000000000006403e80000280d8919000000116664415400000002789c63","6060f8ff1f00030201fff57ba5d70000000049454e44ae426082","606860f80f0002840180e909f8640000000049454e44ae426082")]{
             let mut hashes=Vec::new();for end in [end1,end2]{let hex=format!("{start}{end}");let bytes:Vec<_>=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect();assert_eq!(detect_animated_format(&bytes),Some(fmt));
-                let ClipboardSnapshot::Image{rgba,raw_original,hash,is_animated,width,height,..}=image_snapshot(&bytes,String::new(),String::new(),SourceTrust::Authoritative).unwrap() else {panic!()};assert!(is_animated);assert_eq!(rgba,[255,0,0,255]);let (original,ext)=raw_original.unwrap();let crate::storage::UpsertImageOutcome::Inserted{image_path,..}=store.upsert_image_snapshot(&rgba,Some((&original,ext)),width,height,&hash,"Editor","",SourceTrust::Authoritative).unwrap() else {panic!()};
+                let ClipboardSnapshot::Image{rgba,raw_original,hash,is_animated,width,height,..}=image_snapshot(bytes.as_slice(),String::new(),String::new(),SourceTrust::Authoritative).unwrap() else {panic!()};assert!(is_animated);assert_eq!(rgba,[255,0,0,255]);let (original,ext)=raw_original.unwrap();let crate::storage::UpsertImageOutcome::Inserted{image_path,..}=store.upsert_image_snapshot(&rgba,Some((&original,ext)),width,height,&hash,"Editor","",SourceTrust::Authoritative).unwrap() else {panic!()};
                 assert_eq!(image_path.extension().unwrap(),if fmt=="apng"{"png"}else{fmt});assert_eq!(std::fs::read(&image_path).unwrap(),bytes);assert!(image_formats(&image_path).unwrap().iter().any(|(format,_)|*format==CF_HDROP.0 as u32));hashes.push(hash);
             }assert_ne!(hashes[0],hashes[1]);
         }
@@ -1086,6 +1151,110 @@ mod tests {
         assert_eq!(validate_paste_target(1, 1, true, Some(12), 13).unwrap_err(),
             "剪贴板在粘贴前已被其他程序更新，已取消自动发送");
     }
+
+    #[test]
+    fn owned_sequence_verification_rejects_external_takeover() {
+        assert_eq!(verify_owned_sequence(42, true, 42), 42);
+        assert_eq!(verify_owned_sequence(42, false, 42), 0);
+        assert_eq!(verify_owned_sequence(42, true, 43), 0);
+        assert_eq!(verify_owned_sequence(0, true, 0), 0);
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 桌面剪贴板，验证 CloseClipboard 合成格式后的序列号与自动粘贴校验"]
+    fn write_formats_captures_post_close_sequence_for_synthesized_formats() {
+        use windows::Win32::System::DataExchange::EnumClipboardFormats;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WS_OVERLAPPED,
+        };
+        struct OwnerWindow(HWND);
+        impl Drop for OwnerWindow {
+            fn drop(&mut self) {
+                if !self.0.0.is_null() {
+                    unsafe { let _ = DestroyWindow(self.0); }
+                }
+            }
+        }
+        struct RestoreClipboard {
+            saved: Vec<(u32, Vec<u8>)>,
+            fmt_exclude: u32,
+        }
+        impl Drop for RestoreClipboard {
+            fn drop(&mut self) {
+                if self.saved.is_empty() { return; }
+                let Some(_guard) = open_clipboard_with_retry(HWND::default()) else { return; };
+                unsafe {
+                    if EmptyClipboard().is_err() { return; }
+                    for (format, bytes) in &self.saved {
+                        if let Ok(mem) = GlobalMemGuard::new(bytes) {
+                            if SetClipboardData(*format, HANDLE(mem.0.0)).is_ok() {
+                                mem.into_raw();
+                            }
+                        }
+                    }
+                    if self.fmt_exclude != 0 {
+                        if let Ok(mem) = GlobalMemGuard::new(&1u32.to_le_bytes()) {
+                            if SetClipboardData(self.fmt_exclude, HANDLE(mem.0.0)).is_ok() {
+                                mem.into_raw();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let fmt_exclude = unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+        let fmt_history = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
+        let mut saved = Vec::new();
+        {
+            let _guard = open_clipboard_with_retry(HWND::default()).expect("打开剪贴板备份原内容失败");
+            unsafe {
+                let mut fmt = 0;
+                loop {
+                    fmt = EnumClipboardFormats(fmt);
+                    if fmt == 0 { break; }
+                    if matches!(fmt, 1 | 2 | 7 | 16 | 17) { continue; }
+                    if let Some(bytes) = copy_format(fmt, 16 * 1024 * 1024) {
+                        saved.push((fmt, bytes));
+                    }
+                }
+            }
+        }
+        let _restore = RestoreClipboard { saved, fmt_exclude };
+        let owner = OwnerWindow(unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("LitePasteSeqProbe"),
+                WS_OVERLAPPED,
+                0, 0, 0, 0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            ).expect("创建临时剪贴板宿主窗口失败")
+        });
+        let pid = std::process::id();
+        type Formats = Vec<(u32, Vec<u8>)>;
+        let cases: Vec<(&str, Formats)> = vec![
+            ("text", vec![(CF_UNICODETEXT.0 as u32, "probe\0".encode_utf16().flat_map(u16::to_le_bytes).collect())]),
+            ("dib", vec![(CF_DIB.0 as u32, dib(1, &[1, 2, 3, 255]))]),
+            ("files", vec![(CF_HDROP.0 as u32, hdrop_bytes(&[r"C:\probe.txt".into()]))]),
+        ];
+        for (label, mut formats) in cases {
+            if fmt_exclude != 0 { formats.push((fmt_exclude, 1u32.to_le_bytes().to_vec())); }
+            if fmt_history != 0 { formats.push((fmt_history, 0u32.to_le_bytes().to_vec())); }
+            let seq = write_formats_with_owner(owner.0, formats).expect(label);
+            let live_seq = unsafe { GetClipboardSequenceNumber() };
+            assert_ne!(seq, 0, "{label}: 序列号不应为 0");
+            assert_eq!(seq, live_seq, "{label}: CloseClipboard 后序列号必须与返回值一致");
+            assert!(
+                validate_paste_target(pid, pid, true, Some(seq), live_seq).is_ok(),
+                "{label}: 自动粘贴前序列号校验应放行"
+            );
+            assert!(take_ignore_next_update(), "{label}: 回写自触发防回环应命中");
+        }
+    }
     #[test]
     fn v4_masks_and_24bit_padding() {
         let mut b = dib(-1, &[]);
@@ -1106,13 +1275,26 @@ mod tests {
         assert!(read_dib_rgba(&rgb).is_none());
     }
     #[test]
+    fn invalid_png_retries_dib_only_after_decode_fails() {
+        let mut png = vec![0;33];
+        png[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR");
+        png[19] = 1;
+        png[23] = 1;
+        assert_eq!(png_dimensions(&png), Some((1,1)));
+        let formats = CapturedFormats { png: Some(png), ..Default::default() };
+        let result = formats.classify_with_fallback(None, "test".into(), String::new(),
+            SourceTrust::Authoritative, false, || Some(dib(1, &[3,2,1,0])));
+        assert!(matches!(result, Some(ClipboardSnapshot::Image { rgba, .. }) if rgba == [1,2,3,255]));
+    }
+
+    #[test]
     fn png_signature_dimensions_and_passthrough() {
         let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([1,2,3,4]));
         let mut output = std::io::Cursor::new(Vec::new());
         image.write_to(&mut output, image::ImageFormat::Png).unwrap();
         let bytes = output.into_inner();
         assert_eq!(png_dimensions(&bytes), Some((1,1)));
-        let ClipboardSnapshot::Image { raw_original, rgba, .. } = image_snapshot(&bytes, String::new(), String::new(), SourceTrust::Authoritative).unwrap() else { panic!() };
+        let ClipboardSnapshot::Image { raw_original, rgba, .. } = image_snapshot(bytes.as_slice(), String::new(), String::new(), SourceTrust::Authoritative).unwrap() else { panic!() };
         assert_eq!(raw_original.unwrap().0, bytes);
         assert_eq!(rgba, [1,2,3,4]);
         let mut invalid = bytes;
@@ -1141,5 +1323,30 @@ mod tests {
         assert_eq!(read_unicode_text(&[9,0,10,0,65]), None);
         assert_eq!(read_unicode_text(&[65,0,66]), Some("A".into()));
         assert_eq!(read_unicode_text(&[0,0]),None);
+    }
+
+    #[test]
+    fn unc_and_reparse_paths_never_read_as_images() {
+        for unc in [
+            r"\\attacker\share\nt_qq\nt_data\pic\a.png",
+            "//attacker/share/filestorage/image/a.png",
+            r"\\?\UNC\attacker\share\nt_qq\nt_data\pic\a.png",
+        ] {
+            assert!(!is_im_or_managed_cache_image(unc, None), "{unc}");
+            assert!(read_image_bytes(Path::new(unc)).is_err(), "{unc}");
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let classified = CapturedFormats {
+                paths: vec![unc.to_string()],
+                png: Some(png.into_inner()),
+                ..Default::default()
+            }
+            .classify(None, "Editor".into(), String::new(), SourceTrust::Authoritative, false);
+            assert!(matches!(classified, Some(ClipboardSnapshot::Files { .. })), "{unc}");
+        }
+        let dir = crate::storage::tests::fixture().data_dir();
+        assert!(read_image_bytes(&dir).is_err());
     }
 }

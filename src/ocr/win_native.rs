@@ -1,9 +1,12 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::HSTRING;
 use windows::Globalization::Language;
-use windows::Graphics::Imaging::BitmapDecoder;
+use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
-use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+use windows::Storage::Streams::DataWriter;
+
+use crate::ocr::ppocr::{decode_bounded_path, decode_bounded_png};
 
 /// 初始化 Windows 原生离线 OCR 引擎（优先系统用户语言，回退 zh-Hans-CN / en-US）
 pub fn create_ocr_engine() -> Result<OcrEngine, String> {
@@ -21,53 +24,100 @@ pub fn create_ocr_engine() -> Result<OcrEngine, String> {
 
 /// 使用已初始化的 Windows 原生引擎识别图片文件（支持超长截图自动分块与边界去重）
 pub fn recognize_with_engine(path: &Path, engine: &OcrEngine) -> Result<String, String> {
-    let _heavy = crate::backup::HEAVY_LOCK.lock().map_err(|e| e.to_string())?;
-    let image = image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|e| e.to_string())?
-        .decode()
-        .map_err(|e| format!("读取 OCR 图片失败: {e}"))?;
-    recognize_dynamic_image(&image, engine)
+    recognize_with_engine_cancelable(path, engine, None)
+}
+
+pub(crate) fn recognize_with_engine_cancelable(
+    path: &Path,
+    engine: &OcrEngine,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    check_canceled(cancel)?;
+    let image = {
+        let _heavy = crate::runtime_state::HEAVY_LOCK.lock().map_err(|e| e.to_string())?;
+        decode_bounded_path(path)?
+    };
+    recognize_dynamic_image(image, engine, cancel)
 }
 
 /// 直接识别内存中的 PNG 字节流（用于设置页一键自检）
 pub fn recognize_png_bytes(png: &[u8], engine: &OcrEngine) -> Result<String, String> {
-    let _heavy = crate::backup::HEAVY_LOCK.lock().map_err(|e| e.to_string())?;
-    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
-        .map_err(|e| format!("解码测试图片失败: {e}"))?;
-    recognize_dynamic_image(&image, engine)
+    recognize_png_bytes_cancelable(png, engine, None)
 }
 
-fn recognize_dynamic_image(src: &image::DynamicImage, engine: &OcrEngine) -> Result<String, String> {
+pub(crate) fn recognize_png_bytes_cancelable(
+    png: &[u8],
+    engine: &OcrEngine,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    check_canceled(cancel)?;
+    let image = {
+        let _heavy = crate::runtime_state::HEAVY_LOCK.lock().map_err(|e| e.to_string())?;
+        decode_bounded_png(png)?
+    };
+    recognize_dynamic_image(image, engine, cancel)
+}
+
+fn check_canceled(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        Err("OCR 任务已取消".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn flatten_bgra_on_white(pixels: &mut image::RgbaImage) {
+    for p in pixels.pixels_mut() {
+        let a = p.0[3] as u16;
+        if a == 255 {
+            p.0.swap(0, 2);
+        } else {
+            let blend = |c: u8| ((c as u16 * a + 255 * (255 - a)) / 255) as u8;
+            let (r, g, b) = (blend(p.0[0]), blend(p.0[1]), blend(p.0[2]));
+            p.0 = [b, g, r, 255];
+        }
+    }
+}
+
+fn recognize_dynamic_image(
+    mut image: image::DynamicImage,
+    engine: &OcrEngine,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    check_canceled(cancel)?;
     let max = OcrEngine::MaxImageDimension().unwrap_or(4096).max(1);
-    let mut image = src.clone();
     if image.width() > max {
         let height = ((image.height() as u64 * max as u64) / image.width() as u64).max(1) as u32;
         image = image.resize_exact(max, height, image::imageops::FilterType::Lanczos3);
     }
+    let mut pixels = image.into_rgba8();
+    let (width, height) = pixels.dimensions();
+    if width == 0 || height == 0 || width as u64 * max.min(3600) as u64 * 4 > u32::MAX as u64 {
+        return Err("OCR 像素尺寸无效".into());
+    }
+    let w_i32 = i32::try_from(width).map_err(|_| "OCR 图像宽度超出范围")?;
+    // 透明 PNG 合成到白底并原地转换为 BGRA，避免深色文字失真及重复交换通道。
+    flatten_bgra_on_white(&mut pixels);
+    let stride = width as usize * 4;
     let mut output = Vec::new();
-    for (top, height) in chunk_ranges(image.height(), max.min(3600)) {
-        let chunk = image.crop_imm(0, top, image.width(), height);
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        chunk
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .map_err(|e| e.to_string())?;
-        let lines = recognize_chunk(engine, &bytes.into_inner())
+    for (top, rows) in chunk_ranges(height, max.min(3600)) {
+        check_canceled(cancel)?;
+        let h_i32 = i32::try_from(rows).map_err(|_| "OCR 分块高度超出范围")?;
+        let start = top as usize * stride;
+        let chunk = pixels.as_raw().get(start..start + rows as usize * stride).ok_or("像素长度异常")?;
+        let _heavy = crate::runtime_state::HEAVY_LOCK.lock().map_err(|e| e.to_string())?;
+        let lines = recognize_chunk(engine, chunk, w_i32, h_i32)
             .map_err(|e| format!("OCR 分块 {top} 失败: {e}"))?;
         append_lines(&mut output, lines);
     }
     Ok(output.join("\n"))
 }
 
-fn recognize_chunk(engine: &OcrEngine, png: &[u8]) -> windows::core::Result<Vec<String>> {
-    let stream = InMemoryRandomAccessStream::new()?;
-    let writer = DataWriter::CreateDataWriter(&stream)?;
-    writer.WriteBytes(png)?;
-    writer.StoreAsync()?.get()?;
-    writer.DetachStream()?;
-    stream.Seek(0)?;
-    let decoder = BitmapDecoder::CreateAsync(&stream)?.get()?;
-    let bitmap = decoder.GetSoftwareBitmapAsync()?.get()?;
+fn recognize_chunk(engine: &OcrEngine, pixels: &[u8], w: i32, h: i32) -> windows::core::Result<Vec<String>> {
+    let writer = DataWriter::new()?;
+    writer.WriteBytes(pixels)?;
+    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&writer.DetachBuffer()?,
+        BitmapPixelFormat::Bgra8, w, h, BitmapAlphaMode::Straight)?;
     let result = engine.RecognizeAsync(&bitmap)?.get()?;
     let lines = result.Lines()?;
     let mut output = Vec::new();
@@ -110,17 +160,19 @@ fn is_cjk_punct(ch: char) -> bool {
 
 /// 只去掉两侧均为 CJK 的单空格，保留缩进、表格和混排边界。
 pub(crate) fn normalize_cjk_ocr_spaces(text: &str) -> String {
+    cjk_ocr_chars(text).collect()
+}
+
+pub(crate) fn cjk_ocr_chars(text: &str) -> impl Iterator<Item = char> + '_ {
     let cjk = |ch| is_cjk_script(ch) || is_cjk_punct(ch);
-    let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut prev_cjk = false;
-    while let Some(ch) = chars.next() {
-        if !(ch == ' ' && prev_cjk && chars.peek().copied().is_some_and(cjk)) {
-            out.push(ch);
-        }
+    std::iter::from_fn(move || loop {
+        let ch = chars.next()?;
+        let omit = ch == ' ' && prev_cjk && chars.peek().copied().is_some_and(cjk);
         prev_cjk = cjk(ch);
-    }
-    out
+        if !omit { return Some(ch); }
+    })
 }
 
 pub(crate) fn chunk_ranges(height: u32, limit: u32) -> Vec<(u32, u32)> {
@@ -196,5 +248,20 @@ mod tests {
         }
         assert_eq!(normalize_cjk_ocr_spaces(r"C:\项目 1\新 建.txt"), r"C:\项目 1\新建.txt");
         assert_eq!(normalize_cjk_ocr_spaces("あ ア ㄅ 漢 ， 字"), "あアㄅ漢，字");
+    }
+
+    #[test]
+    fn bgra_flatten_composites_transparent_onto_white_and_respects_cancel() {
+        let mut rgba = image::RgbaImage::new(2, 1);
+        rgba.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        rgba.put_pixel(1, 0, image::Rgba([255, 10, 20, 255]));
+        flatten_bgra_on_white(&mut rgba);
+        assert_eq!(rgba.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(rgba.get_pixel(1, 0).0, [20, 10, 255, 255]);
+
+        let flag = AtomicBool::new(true);
+        assert!(check_canceled(Some(&flag)).is_err());
+        flag.store(false, Ordering::Relaxed);
+        assert!(check_canceled(Some(&flag)).is_ok());
     }
 }
