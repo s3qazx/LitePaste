@@ -793,6 +793,33 @@ impl Drop for ShellApartment {
     fn drop(&mut self) { if self.0 { unsafe { windows::Win32::System::Com::CoUninitialize(); } } }
 }
 
+// 模态框只禁用当前 STA 创建的临时拥有者，不跨线程占用 winit 的窗口。
+struct OwnerWindow(HWND);
+impl OwnerWindow {
+    fn dialog(apartment: &ShellApartment) -> Result<Self, String> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        };
+        if !apartment.0 {
+            return Err("无法初始化文件对话框的 STA 线程".into());
+        }
+        let (x, y) = crate::win_hooks::cursor_position();
+        unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("STATIC"), w!(""), WS_POPUP,
+                x, y, 0, 0, None, None, None, None,
+            )
+        }
+        .map(Self)
+        .map_err(|e| format!("无法创建文件对话框所属窗口：{e}"))
+    }
+}
+impl Drop for OwnerWindow {
+    fn drop(&mut self) {
+        unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0); }
+    }
+}
+
 /// 只把允许的网络协议交给系统处理，不能打开任意文件或命令。
 pub fn external_url(text: &str, email: bool) -> Result<String, String> {
     let text = text.trim();
@@ -840,10 +867,12 @@ pub fn reveal_in_explorer(text: &str) -> Result<(), String> {
 pub fn save_image_as(src: &Path, id: i64) -> Result<Option<std::path::PathBuf>, String> {
     use windows::Win32::UI::Controls::Dialogs::{GetSaveFileNameW,CommDlgExtendedError,OPENFILENAMEW,OFN_OVERWRITEPROMPT,OFN_PATHMUSTEXIST,OFN_NOCHANGEDIR};
     use std::os::windows::ffi::OsStringExt;
-    let _apartment=ShellApartment::enter();
+    let apartment=ShellApartment::enter();
+    let owner=OwnerWindow::dialog(&apartment)?;
     let mut name=[0u16;32768];
     for (slot,c) in name.iter_mut().zip(format!("LitePaste_{id}.png").encode_utf16()) { *slot=c; }
     let mut dialog=OPENFILENAMEW { lStructSize:std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner:owner.0,
         lpstrFile:PWSTR(name.as_mut_ptr()),nMaxFile:name.len() as u32,
         lpstrFilter:w!("PNG 图片 (*.png)\0*.png\0所有文件 (*.*)\0*.*\0\0"),lpstrDefExt:w!("png"),
         Flags:OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR,..Default::default() };
@@ -871,9 +900,12 @@ fn copy_image_as_png(src: &Path, dest: &Path) -> Result<(), String> {
 pub fn choose_backup_path(save:bool,encrypted:bool)->Result<Option<std::path::PathBuf>,String> {
     use windows::Win32::UI::Controls::Dialogs::*;
     use std::os::windows::ffi::OsStringExt;
-    let _apartment=ShellApartment::enter();let mut name=vec![0u16;32768];
+    let apartment=ShellApartment::enter();
+    let owner=OwnerWindow::dialog(&apartment)?;
+    let mut name=vec![0u16;32768];
     if save {let text:Vec<_>=if encrypted {"LitePaste.lpbackup"} else {"LitePaste.zip"}.encode_utf16().collect();name[..text.len()].copy_from_slice(&text);}
     let mut dialog=OPENFILENAMEW {lStructSize:std::mem::size_of::<OPENFILENAMEW>() as u32,lpstrFile:PWSTR(name.as_mut_ptr()),nMaxFile:name.len() as u32,
+        hwndOwner:owner.0,
         lpstrFilter:w!("LitePaste 备份\0*.lpbackup;*.zip\0所有文件\0*.*\0\0"),lpstrDefExt:if encrypted {w!("lpbackup")}else{w!("zip")},
         Flags:OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST|if save {OFN_OVERWRITEPROMPT}else{OFN_FILEMUSTEXIST},..Default::default()};
     let ok=unsafe {if save {GetSaveFileNameW(&mut dialog)}else{GetOpenFileNameW(&mut dialog)}};
@@ -912,7 +944,8 @@ fn choose_directory_with_title(
         }
     }
 
-    let _apartment = ShellApartment::enter();
+    let apartment = ShellApartment::enter();
+    let owner = OwnerWindow::dialog(&apartment)?;
     unsafe {
         if let Ok(dialog) =
             CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
@@ -943,7 +976,7 @@ fn choose_directory_with_title(
                     let _ = dialog.SetFolder(&folder);
                 }
             }
-            match dialog.Show(None) {
+            match dialog.Show(owner.0) {
                 Ok(()) => {}
                 Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
                 Err(err) => return Err(format!("目录选择对话框失败：{err}")),
@@ -968,6 +1001,7 @@ fn choose_directory_with_title(
 
         // 极精简系统环境下若 IFileOpenDialog COM 组件不可用，回退传统目录框并用 IShellItem 支持长路径
         let info = BROWSEINFOW {
+            hwndOwner: owner.0,
             lpszTitle: title,
             ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
             ..Default::default()
@@ -998,9 +1032,11 @@ fn choose_directory_with_title(
 pub fn choose_rapidocr_executable() -> Result<Option<std::path::PathBuf>, String> {
     use windows::Win32::UI::Controls::Dialogs::*;
     use std::os::windows::ffi::OsStringExt;
-    let _apartment = ShellApartment::enter();
+    let apartment = ShellApartment::enter();
+    let owner = OwnerWindow::dialog(&apartment)?;
     let mut name = vec![0u16; 32768];
     let mut dialog = OPENFILENAMEW {
+        hwndOwner: owner.0,
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         lpstrFile: PWSTR(name.as_mut_ptr()),
         nMaxFile: name.len() as u32,
@@ -1190,16 +1226,8 @@ mod tests {
             assert_eq!(String::from_utf16_lossy(&name[..count]), expected);
         }
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WS_OVERLAPPED,
+            CreateWindowExW, HWND_MESSAGE, WS_OVERLAPPED,
         };
-        struct OwnerWindow(HWND);
-        impl Drop for OwnerWindow {
-            fn drop(&mut self) {
-                if !self.0.0.is_null() {
-                    unsafe { let _ = DestroyWindow(self.0); }
-                }
-            }
-        }
         struct RestoreClipboard {
             saved: Vec<(u32, Vec<u8>)>,
             fmt_exclude: u32,

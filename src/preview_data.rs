@@ -38,10 +38,12 @@ impl Drop for Document {
         if !self.item.is_sensitive {
             return;
         }
-        self.item.content.zeroize();
-        self.item.preview.zeroize();
-        self.item.ocr_text.zeroize();
-        self.item.note.zeroize();
+        crate::privacy::redact(&mut self.item, false);
+        if let Viewer::Files(files) = &mut self.view {
+            for file in files {
+                file.path.zeroize();
+            }
+        }
         if let Viewer::Text(text) = &mut self.view {
             text.html.zeroize();
             text.rtf.zeroize();
@@ -122,10 +124,13 @@ pub fn load(
     generation: u64,
     id: i64,
     reveal: bool,
+    shield: bool,
 ) -> Result<Option<Arc<Document>>, String> {
     let lock = guard(&storage, generation)?;
     let mut item = storage.get_by_id(id)?.ok_or("记录已不存在")?;
+    item.is_sensitive |= shield;
     if item.is_sensitive && !reveal {
+        crate::privacy::redact(&mut item, false);
         return Ok(None);
     }
     let view = match item.kind.as_str() {
@@ -156,7 +161,7 @@ pub fn load(
                 width,
                 height,
                 bytes: size,
-                handle: image::Handle::from_rgba(width, height, rgba),
+                handle: crate::privacy::private_image(width, height, rgba),
             })
         }
         "files" => {

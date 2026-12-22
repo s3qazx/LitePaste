@@ -556,7 +556,11 @@ fn restore_at(
     let temp=private_stage()?;let unpacked=unpack(src,&password,&temp.0)?;
     let root=storage.data_dir();let staged=Connection::open(unpacked.join("litepaste.db")).map_err(error)?;remap_paths(&staged,&root,&unpacked)?;drop(staged);
     match mode {RestoreMode::Merge=>merge(storage,&unpacked),RestoreMode::Overwrite=>overwrite(storage,&unpacked)}?;
-    storage.conn.lock().map_err(error)?.execute("UPDATE clips SET hash_ver=0 WHERE kind='image' AND hash_ver=1",[]).map_err(error)?;
+    {
+        let conn = storage.conn.lock().map_err(error)?;
+        conn.execute("UPDATE clips SET hash_ver=0 WHERE kind='image' AND hash_ver=1",[]).map_err(error)?;
+        storage.retry_masked_thumbnail_cleanup(&conn);
+    }
     drop(_files);let _=storage.run_phase_a_fast_clean();storage.wake_phase_b();Ok(())
 }
 fn merge(storage:&Storage,unpacked:&Path)->Result<(),String> {
@@ -4569,6 +4573,26 @@ mod tests {
         assert!(!path.exists());
         assert!(second.0.exists());
         assert!(validate_stage_parent(Path::new(r"\\server\share")).is_err());
+    }
+
+    #[test]
+    fn restoring_legacy_masked_images_removes_only_the_cached_thumbnail() {
+        let source = crate::storage::tests::fixture();
+        let (id, _, _) = source.upsert_image(&[31, 32, 33, 255], None, 1, 1, "test").unwrap();
+        let old_thumb = PathBuf::from(source.get_by_id(id).unwrap().unwrap().thumb_path);
+        // 旧版本只写敏感位，不清理缩略图。
+        source.conn.lock().unwrap().execute("UPDATE clips SET is_sensitive=1 WHERE id=?1", [id]).unwrap();
+        let archive = source.data_dir().with_extension("zip");
+        export(&source, &archive, password("")).unwrap();
+        for mode in [RestoreMode::Merge, RestoreMode::Overwrite] {
+            let target = crate::storage::tests::fixture();
+            restore(&target, &archive, password(""), mode).unwrap();
+            let row = target.query("all", "image", "", 1).unwrap().0.remove(0);
+            assert!(row.is_sensitive && row.thumb_path.is_empty());
+            assert!(Path::new(&row.image_path).is_file());
+            assert!(!target.data_dir().join("images").join(old_thumb.file_name().unwrap()).exists());
+            assert!(old_thumb.is_file());
+        }
     }
 
     #[test]

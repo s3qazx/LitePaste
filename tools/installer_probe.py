@@ -53,8 +53,8 @@ def launch(setup):
                 raise TimeoutError("安装向导未按时取消")
             try:
                 handles = desktop.EnumDesktopWindows()
-            except pywintypes.error as error:
-                if error.winerror == 0:
+            except pywintypes.error as enum_error:
+                if enum_error.winerror == 0:
                     continue
                 raise
             owners = {pid, *(p.pid for p in psutil.Process(pid).children(recursive=True))}

@@ -63,7 +63,8 @@ pub fn start_ocr(
                 && request_tag(&cfg, manual) == request
                 && (manual || (automatic_ocr(&cfg) && !win_hooks::is_capture_paused()))
                 && current.get_by_id(id).ok().flatten().is_some_and(|clip| {
-                    clip.kind == "image" && (manual || clip.ocr_text.is_empty())
+                    clip.kind == "image"
+                        && (manual || (!clip.is_sensitive && clip.ocr_text.is_empty()))
                 })
         },
         move |event| match event {
@@ -253,6 +254,7 @@ fn store_snapshot(
                     if need_ocr && automatic_ocr(settings) {
                         let path = storage
                             .get_by_id(id)?
+                            .filter(|item| !item.is_sensitive)
                             .and_then(|item| storage.resolve_image_source_path(&item));
                         if let Some(path) = path {
                             recognize(id, path);
@@ -416,6 +418,7 @@ mod tests {
             .unwrap()
             .0[0]
             .id;
+        storage.set_item_sensitive(id, true).unwrap();
         assert!(
             matches!(payload(&storage, id, false).unwrap(), Payload::Files(files) if files == paths)
         );
@@ -473,6 +476,19 @@ mod tests {
         assert!(
             matches!(payload(&storage, id, true).unwrap(), Payload::Text(value) if std::path::Path::new(&value) == path)
         );
+        storage.set_item_sensitive(id, true).unwrap();
+        settings.ocr_backend = "openai_vision".into();
+        assert!(
+            matches!(payload(&storage, id, false).unwrap(), Payload::Image(original, _) if original == path)
+        );
+        assert!(store_snapshot(
+            &storage,
+            &settings,
+            storage.generation(),
+            snapshot(),
+            |_, _| panic!("遮罩截图不能排入自动识别队列")
+        )
+        .unwrap());
         storage.update_ocr_text(id, "已识别").unwrap();
         assert!(
             matches!(payload(&storage, id, true).unwrap(), Payload::Text(value) if value == "已识别")

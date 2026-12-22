@@ -215,10 +215,17 @@ impl Cache {
         if ids.is_empty() {
             return;
         }
-        self.pending
-            .retain(|key, _| !key.thumb || !ids.contains(&key.id));
+        self.forget_thumbs(|id| ids.contains(&id));
+    }
+
+    pub fn forget_id(&mut self, id: i64) {
+        self.forget_thumbs(|key| key == id);
+    }
+
+    fn forget_thumbs(&mut self, remove: impl Fn(i64) -> bool) {
+        self.pending.retain(|key, _| !key.thumb || !remove(key.id));
         self.recent
-            .retain(|entry| !entry.key.thumb || !ids.contains(&entry.key.id));
+            .retain(|entry| !entry.key.thumb || !remove(entry.key.id));
         self.bytes = self
             .recent
             .iter()
@@ -251,7 +258,7 @@ impl App {
             if item.is_sensitive || item.id != row.id {
                 continue;
             }
-            if let Some(identity) = &row.thumb_key {
+            if let Some(identity) = row.thumb_key.as_ref().filter(|_| !self.cfg.privacy_mode) {
                 let key = Key {
                     generation,
                     id: row.id,
@@ -293,7 +300,9 @@ impl App {
         }
         if self.layout.rows.iter().any(|row| {
             if key.thumb {
-                row.id == key.id && row.thumb_key.as_ref() == Some(&key.identity)
+                !self.cfg.privacy_mode
+                    && row.id == key.id
+                    && row.thumb_key.as_ref() == Some(&key.identity)
             } else {
                 row.source_exe_key == key.identity
             }

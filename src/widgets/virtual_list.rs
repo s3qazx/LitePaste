@@ -9,6 +9,7 @@ use litepaste_core::{
     view_model::{extract_match_snippet, format_relative_time_at, ocr_summary},
 };
 use std::ops::Range;
+use zeroize::Zeroize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tag {
@@ -21,7 +22,6 @@ pub enum Tag {
     Color,
     Files,
     Image,
-    Sensitive,
 }
 
 pub struct Span {
@@ -42,6 +42,7 @@ impl Span {
 
 pub struct CardRowVm {
     pub id: i64,
+    pub masked: bool,
     pub tag: Tag,
     pub label: String,
     pub swatch: Option<Color>,
@@ -59,6 +60,24 @@ pub struct CardRowVm {
     pub image_height: f32,
     pub body_height: f32,
     pub estimated_height: f32,
+}
+
+impl Drop for CardRowVm {
+    fn drop(&mut self) {
+        // 普通卡片被改为隐私记录时，同步擦除已有的摘要、域名和高亮片段。
+        self.label.zeroize();
+        self.note.zeroize();
+        for span in &mut self.body {
+            span.text.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutMode {
+    Memory,
+    Query,
+    Masked,
 }
 
 fn language(body: &str) -> Option<(&'static str, &'static str)> {
@@ -112,11 +131,26 @@ fn highlighted(token: &str, body: &str, lines: usize) -> Vec<Span> {
     spans
 }
 
-fn classify(item: &ClipItem) -> (Tag, String, Option<&'static str>) {
+fn classify(item: &ClipItem, masked: bool) -> (Tag, String, Option<&'static str>) {
+    // 隐私记录仅由元数据判定类型。长度、尺寸、文件数量和域名都不能进入标签。
+    if masked {
+        let (tag, label) = match (item.kind.as_str(), item.sub_kind.as_str()) {
+            ("image", _) => (Tag::Image, "图片"),
+            ("files", _) => (Tag::Files, "文件"),
+            (_, "html") => (Tag::Html, "HTML"),
+            (_, "rtf") => (Tag::Rtf, "RTF"),
+            (_, "email") => (Tag::Email, "邮件"),
+            (_, "path") => (Tag::Files, "路径"),
+            (_, "color") => (Tag::Color, "颜色"),
+            (_, "url") => (Tag::Link, "链接"),
+            _ if item.rich_flags & 1 != 0 => (Tag::Html, "HTML"),
+            _ if item.rich_flags & 2 != 0 => (Tag::Rtf, "RTF"),
+            _ => (Tag::Text, "文本"),
+        };
+        return (tag, label.into(), None);
+    }
     let n = item.char_count;
-    let pair = if item.is_sensitive {
-        (Tag::Sensitive, "敏感凭据已遮罩".into())
-    } else if item.kind == "image" {
+    let pair = if item.kind == "image" {
         (Tag::Image, format!("{}×{}", item.width, item.height))
     } else if item.kind == "files" {
         (Tag::Files, format!("{n} 个文件"))
@@ -166,19 +200,20 @@ impl CardRowVm {
         query: &str,
         compact: bool,
         now: chrono::DateTime<Local>,
-        probe_files: bool,
+        mode: LayoutMode,
     ) -> Self {
-        let (tag, label, syntax) = classify(item);
+        let masked = item.is_sensitive || mode == LayoutMode::Masked;
+        let (tag, label, syntax) = classify(item, masked);
         let max_lines = if compact { 2 } else { 3 };
-        let swatch = if tag == Tag::Color {
+        let swatch = if !masked && tag == Tag::Color {
             parse_css_color(&item.preview)
                 .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a as f32 / 255.0))
         } else {
             None
         };
         // 敏感项在切分搜索片段、色块和代码之前即短路，不生成含明文的展示缓存。
-        let body = if item.is_sensitive {
-            vec![Span::plain("内容已隐藏，打开详情后可查看".into())]
+        let body = if masked {
+            vec![]
         } else if let Some((before, hit, after)) =
             extract_match_snippet(&item.match_source, "", query)
         {
@@ -202,14 +237,18 @@ impl CardRowVm {
         } else {
             vec![Span::plain(item.preview.clone())]
         };
-        let (file_missing, thumb_key) = if tag == Tag::Image {
+        let (file_missing, thumb_key) = if masked {
+            (false, None)
+        } else if tag == Tag::Image {
             (false, Some(item.hash.clone()))
-        } else if probe_files {
+        } else if mode == LayoutMode::Query {
             assets::file_info(item)
         } else {
             (false, None)
         };
-        let image_height = if tag == Tag::Image {
+        let image_height = if masked {
+            0.0
+        } else if tag == Tag::Image {
             let h = item.height.max(1) as f32;
             if compact {
                 (106.0 * h / item.width.max(1) as f32)
@@ -238,7 +277,15 @@ impl CardRowVm {
                 lines += 1;
             }
         }
-        let body_height = if tag == Tag::Image {
+        // 单条显隐只替换内容，不让列表高度暴露原文长度或随揭示动作跳动。
+        let body_height = if masked {
+            match (tag, compact) {
+                (Tag::Image, true) => 62.0,
+                (Tag::Image, false) => 92.0,
+                (_, true) => 36.0,
+                (_, false) => 40.0,
+            }
+        } else if tag == Tag::Image {
             let caption = if body.is_empty() { 0.0 } else { 22.0 };
             if compact {
                 image_height.max(38.0)
@@ -259,7 +306,7 @@ impl CardRowVm {
         };
         let note = safe(&item.note);
         let group = safe(&item.group_name);
-        let labels = if note.is_empty() && group.is_empty() {
+        let labels = if !masked && note.is_empty() && group.is_empty() {
             0.0
         } else {
             24.0
@@ -272,10 +319,11 @@ impl CardRowVm {
             + labels;
         Self {
             id: item.id,
+            masked,
             tag,
             label,
             swatch,
-            source: safe(&item.source_app),
+            source: item.source_app.clone(),
             source_exe_key: if item.is_sensitive {
                 String::new()
             } else {
@@ -324,21 +372,37 @@ fn row_padding(index: usize, len: usize, compact: bool) -> Padding {
 
 impl Layout {
     pub fn new(items: &[ClipItem], query: &str, compact: bool) -> Self {
-        Self::build(items, query, compact, false)
+        Self::build(items, query, compact, LayoutMode::Memory)
     }
 
     /// 仅供后台查询任务使用，渲染和滚动压测使用纯内存布局。
     pub fn for_query(items: &[ClipItem], query: &str, compact: bool) -> Self {
-        Self::build(items, query, compact, true)
+        Self::build(items, query, compact, LayoutMode::Query)
     }
 
-    fn build(items: &[ClipItem], query: &str, compact: bool, probe_files: bool) -> Self {
+    pub fn masked(items: &[ClipItem], compact: bool) -> Self {
+        Self::build(items, "", compact, LayoutMode::Masked)
+    }
+
+    pub fn mask_row(&mut self, index: usize, item: &ClipItem, compact: bool) {
+        let Some(row) = self.rows.get_mut(index).filter(|row| row.id == item.id) else {
+            return;
+        };
+        let masked = CardRowVm::new(item, index, "", compact, Local::now(), LayoutMode::Masked);
+        let delta = masked.estimated_height - row.estimated_height;
+        *row = masked;
+        for y in &mut self.prefix_y[index + 1..] {
+            *y += delta;
+        }
+    }
+
+    fn build(items: &[ClipItem], query: &str, compact: bool, mode: LayoutMode) -> Self {
         let mut prefix_y = Vec::with_capacity(items.len() + 1);
         let mut rows = Vec::with_capacity(items.len());
         let now = Local::now();
         prefix_y.push(0.0);
         for (i, item) in items.iter().enumerate() {
-            let row = CardRowVm::new(item, i, query, compact, now, probe_files);
+            let row = CardRowVm::new(item, i, query, compact, now, mode);
             let padding = row_padding(i, items.len(), compact);
             prefix_y.push(prefix_y[i] + row.estimated_height + padding.top + padding.bottom);
             rows.push(row);
@@ -420,23 +484,44 @@ pub fn view(app: &App) -> Element<'_, Msg> {
     let end = range.end;
     for i in range {
         let row = &app.layout.rows[i];
+        let padding = row_padding(i, app.layout.rows.len(), compact);
+        if app
+            .history
+            .items
+            .get(i)
+            .is_none_or(|item| item.id != row.id || (app.is_masked(item) && !row.masked))
+        {
+            // 模式切换时不能用过期布局回显上一次的明文。
+            visible = visible.push(
+                row.id,
+                container(space().height(row.estimated_height)).padding(padding),
+            );
+            continue;
+        }
+        let reveal = app
+            .revealed_clip
+            .as_ref()
+            .filter(|clip| row.masked && clip.id == row.id && app.is_revealed(row.id));
         let card = super::clip_card::card(
             row,
             app.history.selected == i,
             compact,
             palette,
             super::clip_card::Media {
-                thumb: app.thumbs.get(&row.id),
+                thumb: if row.masked {
+                    reveal.and_then(|clip| clip.thumb.as_ref())
+                } else {
+                    app.thumbs.get(&row.id)
+                },
                 icon: app.icons.get(&row.source_exe_key),
                 ocr_busy: app.ocr_busy_ids.contains(&row.id),
                 ocr_failed: app.ocr_failed_ids.contains_key(&row.id),
+                revealed_text: reveal.map(|clip| clip.text_preview.as_str()),
+                ctrl: app.registry.ctrl,
             },
             &app.cfg,
         );
-        visible = visible.push(
-            row.id,
-            container(card).padding(row_padding(i, app.layout.rows.len(), compact)),
-        );
+        visible = visible.push(row.id, container(card).padding(padding));
     }
     let list = column![
         space().height(y[start]),
@@ -597,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn masked_items_never_enter_highlight_thumbnail_or_note_paths() {
+    fn sensitive_items_keep_source_and_type_but_no_content_or_notes() {
         let mut item = item();
         item.kind = "image".into();
         item.is_sensitive = true;
@@ -608,14 +693,100 @@ mod tests {
         item.ocr_text = "private OCR".into();
         let layout = Layout::new(&[item], "private", false);
         let vm = &layout.rows[0];
-        assert_eq!(vm.tag, Tag::Sensitive);
+        assert!(vm.masked);
+        assert_eq!(vm.tag, Tag::Image);
+        assert_eq!(vm.label, "图片");
+        assert_eq!(vm.source, "记事本");
         assert_eq!(vm.image_height, 0.0);
-        assert!(vm.note.is_empty() && vm.group.is_empty() && vm.source.is_empty());
+        assert!(vm.note.is_empty() && vm.group.is_empty());
         assert!(vm.source_exe_key.is_empty() && vm.thumb_key.is_none() && !vm.file_missing);
-        assert!(vm
-            .body
-            .iter()
-            .all(|part| !part.matched && !part.text.contains("private")));
+        assert!(vm.body.is_empty());
+    }
+
+    #[test]
+    fn global_mask_never_uses_preview_or_length_to_build_cards() {
+        let mut item = item();
+        item.note = "待处理".into();
+        item.group_name = "项目".into();
+        item.source_exe = "NotePad.exe".into();
+        item.match_source = "private match".into();
+        item.ocr_text = "private OCR".into();
+        for (kind, subtype, preview, expected) in [
+            ("text", "", "private", "文本"),
+            ("text", "url", "https://private.example/", "链接"),
+            ("text", "color", "#5E5CE6", "颜色"),
+            ("files", "", "private.pdf", "文件"),
+            ("image", "", "private.png", "图片"),
+        ] {
+            item.kind = kind.into();
+            item.sub_kind = subtype.into();
+            item.preview = preview.into();
+            let short = Layout::masked(std::slice::from_ref(&item), false);
+            item.preview = preview.repeat(100);
+            item.char_count += 1000;
+            item.width += 100;
+            item.height += 200;
+            let long = Layout::masked(std::slice::from_ref(&item), false);
+            assert_eq!(short.prefix_y, long.prefix_y);
+            for vm in [&short.rows[0], &long.rows[0]] {
+                assert!(vm.masked && vm.body.is_empty());
+                assert!(vm.swatch.is_none() && vm.thumb_key.is_none() && !vm.file_missing);
+                assert_eq!(vm.label, expected);
+                assert_eq!(vm.note, "待处理");
+                assert_eq!(vm.group, "项目");
+                assert_eq!(vm.source_exe_key, "notepad.exe");
+            }
+        }
+    }
+
+    #[test]
+    fn masking_one_card_reflows_only_the_following_offsets() {
+        for compact in [true, false] {
+            let mut items = vec![item(); 3];
+            items[1].kind = "image".into();
+            items[1].height = 100;
+            items[1].width = 100;
+            let mut layout = Layout::new(&items, "", compact);
+            assert!(layout.rows[1].thumb_key.is_some());
+            items[1].is_sensitive = true;
+            layout.mask_row(1, &items[1], compact);
+            assert!(layout.rows[1].masked && layout.rows[1].thumb_key.is_none());
+            assert_eq!(layout.prefix_y, Layout::new(&items, "", compact).prefix_y);
+            assert_eq!(layout.rows[2].body[0].text, "private");
+        }
+    }
+
+    #[test]
+    fn masked_card_inline_and_hover_controls_do_not_paste() {
+        use super::super::clip_card::{card, Media};
+        let cfg = litepaste_core::storage::AppSettings::default();
+        for compact in [false, true] {
+            let layout = Layout::masked(&[item()], compact);
+            let vm = &layout.rows[0];
+            for revealed in [false, true] {
+                let media = Media {
+                    revealed_text: revealed.then_some("temporary"),
+                    ..Default::default()
+                };
+                let view = card(vm, true, compact, skin::palette(&Theme::Light), media, &cfg);
+                let mut ui = Simulator::with_size(
+                    iced::Settings::default(),
+                    Size::new(332., vm.estimated_height),
+                    view,
+                );
+                assert!(ui.find("private").is_err());
+                assert_eq!(ui.find("temporary").is_ok(), revealed);
+                assert_eq!(ui.find("隐私已遮罩").is_ok(), !revealed);
+                ui.click(if revealed { "隐藏" } else { "显示" }).unwrap();
+                ui.point_at(Point::new(200., 20.));
+                ui.simulate(iced_test::simulator::click());
+                assert!(matches!(
+                    ui.into_messages().collect::<Vec<_>>().as_slice(),
+                    [Msg::ToggleReveal(42), Msg::ToggleReveal(42)]
+                ));
+            }
+            assert!(vm.body.is_empty());
+        }
     }
 
     #[test]
@@ -641,6 +812,7 @@ mod tests {
         let row = &layout.rows[0];
         let mut cfg = litepaste_core::storage::AppSettings::default();
         cfg.panel_shortcuts.set("quick_1", "Alt+F3".into());
+        cfg.shortcut_badges = "always".into();
         let view = super::super::clip_card::card(
             row,
             true,

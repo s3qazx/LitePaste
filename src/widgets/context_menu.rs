@@ -13,7 +13,8 @@ use iced::{
 };
 use std::borrow::Cow;
 
-const ROW: f32 = 29.;
+// 在最小 440 DIP 面板中，已识别图片的 14 个操作和分隔线仍可完整显示。
+const ROW: f32 = 27.;
 const DIVIDER: f32 = 9.;
 const MENU_WIDTH: f32 = 248.;
 
@@ -75,7 +76,8 @@ pub fn active_entries(app: &App) -> Vec<MenuEntry<'_>> {
                 return actions;
             };
             let copy = app.cfg.auto_paste == "off";
-            let image = item.kind == "image" && !item.is_sensitive;
+            let masked = app.is_masked(item);
+            let image = item.kind == "image" && !masked;
             let recognized = !item.ocr_text.is_empty();
             actions.push(
                 Entry::new(
@@ -105,7 +107,7 @@ pub fn active_entries(app: &App) -> Vec<MenuEntry<'_>> {
                         .hint(key.copy_only.as_str()),
                 );
             }
-            let (symbol, label) = if item.is_sensitive {
+            let (symbol, label) = if masked {
                 ("lock", "查看敏感内容")
             } else {
                 ("detail", "查看详情")
@@ -134,7 +136,24 @@ pub fn active_entries(app: &App) -> Vec<MenuEntry<'_>> {
                 }
                 actions.push(Entry::new("folder", "复制图片路径", Msg::CopyImagePath(id)));
             }
-            if !item.is_sensitive {
+            if masked {
+                let (symbol, label) = if app.is_revealed(id) {
+                    ("eye-off", "隐藏遮罩内容")
+                } else {
+                    ("eye", "显示遮罩内容")
+                };
+                actions.push(Entry::new(symbol, label, Msg::ToggleReveal(id)));
+            }
+            actions.push(Entry::new(
+                "shield",
+                if item.is_sensitive {
+                    "取消隐私遮罩"
+                } else {
+                    "设为隐私遮罩"
+                },
+                Msg::SetSensitive(id, !item.is_sensitive),
+            ));
+            if !masked {
                 let external = match (item.kind.as_str(), item.sub_kind.as_str()) {
                     ("image", _) => Some("图片另存为"),
                     ("files", _) | (_, "path") => Some("显示文件位置"),
@@ -261,7 +280,7 @@ fn entry<'a>(action: MenuEntry<'a>, selected: bool) -> Element<'a, Msg> {
     )
     .width(Fill)
     .height(ROW)
-    .padding([6, 8])
+    .padding([5, 8])
     .on_press(action.msg)
     .style(move |theme, status| {
         let p = skin::palette(theme);
@@ -535,6 +554,10 @@ mod tests {
         let (mut app, id) = image_menu();
         app.history.items[app.history.selected].ocr_text = "示例".into();
         let entries = active_entries(&app);
+        assert_eq!(
+            visible_height(&app, &entries),
+            entries.iter().map(MenuEntry::height).sum::<f32>()
+        );
         assert!(entries
             .iter()
             .any(|e| e.label == "重新识别文字" && matches!(e.msg, Msg::Ocr(i) if i == id)));
@@ -545,16 +568,45 @@ mod tests {
         assert!(entries
             .iter()
             .any(|e| matches!(e.msg, Msg::CopyImagePath(i) if i == id)));
+        assert!(entries
+            .iter()
+            .any(|e| e.label == "设为隐私遮罩"
+                && matches!(e.msg, Msg::SetSensitive(i, true) if i == id)));
         capture(&app, "popup-image-menu", app.size, app.popup());
         app.history.items[app.history.selected].is_sensitive = true;
         let protected = active_entries(&app);
         assert!(protected
             .iter()
             .any(|e| e.label == "查看敏感内容" && matches!(e.msg, Msg::Detail(i) if i == id)));
+        assert!(protected.iter().any(|e| e.label == "取消隐私遮罩"
+            && matches!(e.msg, Msg::SetSensitive(i, false) if i == id)));
+        assert!(
+            protected
+                .iter()
+                .any(|e| e.label == "显示遮罩内容"
+                    && matches!(e.msg, Msg::ToggleReveal(i) if i == id))
+        );
         assert!(!protected.iter().any(|e| matches!(
             e.msg,
             Msg::Ocr(_) | Msg::External(_) | Msg::CopyImagePath(_) | Msg::Write(_, true, _)
         )));
+    }
+
+    #[test]
+    fn global_shield_keeps_permanent_and_temporary_actions_distinct() {
+        let (mut app, id) = image_menu();
+        app.cfg.privacy_mode = true;
+        app.layout = crate::Layout::masked(&app.history.items, false);
+        let mut ui = Simulator::with_size(iced::Settings::default(), app.size, app.popup());
+        assert!(ui.find("识别文字").is_err());
+        assert!(ui.find("图片另存为").is_err());
+        ui.click("显示遮罩内容").unwrap();
+        ui.click("设为隐私遮罩").unwrap();
+        assert!(matches!(
+            ui.into_messages().collect::<Vec<_>>().as_slice(),
+            [Msg::ToggleReveal(a), Msg::SetSensitive(b, true)] if *a == id && *b == id
+        ));
+        capture(&app, "popup-shield-menu", app.size, app.popup());
     }
 
     #[test]

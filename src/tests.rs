@@ -275,6 +275,12 @@ fn protection_banner_and_query_retry_do_not_disclose_details() {
         .unwrap();
     let _ = app.update(open);
     assert!(app.prefs.tab == preferences::Tab::Privacy);
+    assert!(!app.visible);
+    // 普通面板打开设置后已收起，隐藏期间迟到的错误不能清除旧列表。
+    let hidden = app.revision.load(Ordering::Acquire);
+    let _ = app.update(Msg::Loaded(hidden, Err("late".into())));
+    assert!(app.query_error.is_none() && app.selected().is_some());
+    dispatch(&mut app, Msg::Wake(0, (60, 64), false));
     let ticket = app.revision.load(Ordering::Acquire);
     let _ = app.update(Msg::Loaded(ticket, Err("private.db 详情".into())));
     assert!(app.selected().is_none());
@@ -326,4 +332,219 @@ fn search_coalesces_five_keys_and_tracks_the_preview() {
     let empty = app.update(Msg::Search("no matching result 038293".into()));
     drive(&mut app, empty);
     assert!(app.registry.preview.is_none());
+}
+
+fn dispatch(app: &mut App, message: Msg) {
+    let task = app.update(message);
+    drive(app, task);
+}
+
+#[test]
+fn gear_click_hides_demo_panel_and_preview_without_quitting() {
+    let mut app = sample("demo-gear");
+    let id = app.selected().unwrap();
+    dispatch(&mut app, Msg::Detail(id));
+    assert!(app.preview.ready());
+    let mut ui = simulator(app.popup(), app.size);
+    ui.point_at(Point::new(app.size.width - 23.0, 22.));
+    ui.simulate(iced_test::simulator::click());
+    let actions = ui.into_messages().collect::<Vec<_>>();
+    assert!(matches!(actions.as_slice(), [Msg::Open(Page::Settings)]));
+    let task = app.update(actions.into_iter().next().unwrap());
+    assert!(!app.visible && !app.preview.ready() && app.registry.prefs.is_some());
+    let mut stream = task::into_stream(task).unwrap();
+    while let Some(action) = block_on(stream.next()) {
+        assert!(!matches!(action, Action::Exit));
+    }
+}
+
+#[test]
+fn masked_text_and_image_use_only_one_ephemeral_preview() {
+    let mut app = sample("single-reveal");
+    let text = app.selected().unwrap();
+    let img = app
+        .history
+        .items
+        .iter()
+        .find(|i| i.kind == "image")
+        .unwrap()
+        .id;
+    let first = app.storage.get_by_id(text).unwrap().unwrap().preview;
+    let path = app.storage.get_by_id(img).unwrap().unwrap().thumb_path;
+    assert!(!first.is_empty() && std::path::Path::new(&path).exists());
+    let stale = app.query(false, false);
+    let pending = app.update(Msg::SetSensitive(text, true));
+    assert!(app.history.current().unwrap().preview.is_empty());
+    assert!(app.layout.rows[0].body.is_empty());
+    drive(&mut app, pending);
+    drive(&mut app, stale);
+    dispatch(&mut app, Msg::SetSensitive(img, true));
+    assert!(app.storage.get_by_id(text).unwrap().unwrap().is_sensitive);
+    assert!(app.storage.get_by_id(img).unwrap().unwrap().is_sensitive);
+    assert!(app.thumbs.is_empty() && !std::path::Path::new(&path).exists());
+    assert!(app
+        .history
+        .items
+        .iter()
+        .filter(|i| i.is_sensitive)
+        .all(|i| i.preview.is_empty() && i.content.is_empty() && i.image_path.is_empty()));
+    capture(&app, "popup-masked", app.size, app.popup());
+    let mut ui = simulator(app.popup(), app.size);
+    ui.click("显示").unwrap();
+    let messages = ui.into_messages().collect::<Vec<_>>();
+    assert!(messages
+        .iter()
+        .any(|m| matches!(m, Msg::ToggleReveal(id) if *id == text)));
+    assert!(!messages
+        .iter()
+        .any(|m| matches!(m, Msg::Press(_) | Msg::Write(..) | Msg::Double(_))));
+    dispatch(&mut app, Msg::ToggleReveal(text));
+    assert!(app.is_revealed(text));
+    assert_eq!(*app.revealed_clip.as_ref().unwrap().text_preview, first);
+    capture(&app, "popup-revealed", app.size, app.popup());
+    dispatch(&mut app, Msg::ToggleReveal(img));
+    let clip = app.revealed_clip.as_ref().unwrap();
+    assert_eq!(clip.id, img);
+    assert!(clip.thumb.is_some() && clip.text_preview.is_empty());
+    assert!(app.thumbs.is_empty() && !std::path::Path::new(&path).exists());
+    capture(&app, "popup-revealed-image", app.size, app.popup());
+    dispatch(&mut app, Msg::ToggleReveal(img));
+    assert!(app.revealed_clip.is_none());
+    dispatch(&mut app, Msg::SetSensitive(text, false));
+    dispatch(&mut app, Msg::SetSensitive(img, false));
+    assert!(!app.storage.get_by_id(img).unwrap().unwrap().is_sensitive);
+    assert_eq!(
+        app.history
+            .items
+            .iter()
+            .find(|i| i.id == text)
+            .unwrap()
+            .preview,
+        first
+    );
+}
+
+#[test]
+fn reveal_cannot_resurface_after_navigation_hide_or_lock() {
+    let mut app = sample("reveal-races");
+    let a = app
+        .storage
+        .upsert_text_full("private-a", "应用", "", None, None, true)
+        .unwrap();
+    let b = app
+        .storage
+        .upsert_text_full("private-b", "应用", "", None, None, true)
+        .unwrap();
+    dispatch(&mut app, Msg::Refresh(Ok(())));
+    let first = app.update(Msg::ToggleReveal(a));
+    dispatch(&mut app, Msg::ToggleReveal(b));
+    drive(&mut app, first);
+    assert!(app.is_revealed(b) && !app.is_revealed(a));
+    dispatch(&mut app, Msg::Press(a));
+    assert!(app.revealed_clip.is_none());
+    let stale = app.update(Msg::ToggleReveal(a));
+    dispatch(&mut app, Msg::Category(1));
+    drive(&mut app, stale);
+    assert!(app.reveal_id().is_none());
+    dispatch(&mut app, Msg::ToggleReveal(a));
+    let query = app.update(Msg::Search("private-a".into()));
+    assert!(app.reveal_id().is_none());
+    drive(&mut app, query);
+    assert!(app.history.current().unwrap().match_source.is_empty());
+    dispatch(&mut app, Msg::ToggleReveal(a));
+    let hide = app.conceal_popup();
+    drive(&mut app, hide);
+    assert!(!app.visible && app.reveal_id().is_none());
+    app.visible = true;
+    let late = app.update(Msg::ToggleReveal(a));
+    dispatch(&mut app, Msg::Locked);
+    drive(&mut app, late);
+    assert!(app.reveal_id().is_none() && app.history.items.is_empty());
+}
+
+#[test]
+fn shield_is_immediate_persistent_and_requires_preview_consent() {
+    let mut app = sample("global-shield");
+    let id = app.selected().unwrap();
+    assert!(shortcuts::is_hook_panel_nav_key(
+        0x48, true, false, false, false
+    ));
+    let toggle = app.key_action(0x48, true, false, false, false).unwrap();
+    assert!(app.cfg.privacy_mode && app.thumbs.is_empty());
+    assert!(app
+        .layout
+        .rows
+        .iter()
+        .all(|r| r.body.is_empty() && r.thumb_key.is_none()));
+    drive(&mut app, toggle);
+    assert!(app.storage.load_settings().privacy_mode);
+    assert!(app
+        .history
+        .items
+        .iter()
+        .all(|i| !i.is_sensitive && i.preview.is_empty()));
+    capture(&app, "popup-shield", app.size, app.popup());
+    app.cfg.theme_mode = "dark".into();
+    app.cfg.card_density = "compact".into();
+    app.size = Size::new(360., 440.);
+    app.layout = Layout::masked(&app.history.items, true);
+    capture(&app, "popup-shield-compact", app.size, app.popup());
+    dispatch(&mut app, Msg::ToggleReveal(id));
+    assert!(app.is_revealed(id));
+    dispatch(&mut app, Msg::Detail(id));
+    assert!(!app.is_revealed(id) && !app.preview.ready());
+    dispatch(&mut app, Msg::Preview(PreviewMsg::Reveal));
+    assert!(app.preview.ready());
+    dispatch(&mut app, Msg::ToggleReveal(id));
+    assert!(app.is_revealed(id) && !app.preview.ready());
+    dispatch(&mut app, Msg::TogglePrivacy);
+    assert!(!app.storage.load_settings().privacy_mode && app.revealed_clip.is_none());
+    assert!(app.history.items.iter().any(|i| !i.preview.is_empty()));
+    app.cfg.pause_hotkey = "Ctrl+H".into();
+    let _ = app.key_action(0x48, true, false, false, false).unwrap();
+    assert!(!app.cfg.privacy_mode);
+    app.cfg.pause_hotkey.clear();
+    app.cfg.panel_shortcuts.set("pin_window", "Ctrl+H".into());
+    let _ = app.key_action(0x48, true, false, false, false).unwrap();
+    assert!(app.pinned && !app.cfg.privacy_mode);
+}
+
+#[test]
+fn badges_and_shield_never_disable_quick_paste_or_enter() {
+    let mut app = sample("badges");
+    for (mode, held, shown) in [
+        ("hide", true, false),
+        ("hold_ctrl", true, true),
+        ("hold_ctrl", false, false),
+        ("always", false, true),
+    ] {
+        dispatch(
+            &mut app,
+            Msg::Prefs(PrefsMsg::Set(preferences::Setting::ShortcutBadges(mode))),
+        );
+        dispatch(&mut app, Msg::ControlChanged(held));
+        assert_eq!(app.storage.load_settings().shortcut_badges, mode);
+        let mut ui = simulator(app.popup(), app.size);
+        assert_eq!(ui.find("Ctrl+1").is_ok(), shown);
+        assert!(ui.find("Ctrl+F").is_err());
+        drop(ui);
+        if mode == "hold_ctrl" && shown {
+            capture(&app, "popup-ctrl", app.size, app.popup());
+        }
+        // 演示库到达真正的写入入口就拦截，确保测试绝不触碰系统剪贴板。
+        assert!(
+            matches!(app.key_action(0x31, true, false, false, false), Err(e) if e.contains("演示模式"))
+        );
+    }
+    dispatch(&mut app, Msg::TogglePrivacy);
+    let id = app.selected().unwrap();
+    assert!(
+        matches!(app.key_action(13, false, false, false, false), Err(e) if e.contains("演示模式"))
+    );
+    assert!(matches!(app.handle(Msg::Double(id)), Err(e) if e.contains("演示模式")));
+    dispatch(
+        &mut app,
+        Msg::Prefs(PrefsMsg::Set(preferences::Setting::PreventCapture(true))),
+    );
+    assert!(app.storage.load_settings().prevent_capture);
 }

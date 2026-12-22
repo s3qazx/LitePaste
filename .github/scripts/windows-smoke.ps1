@@ -107,6 +107,7 @@ try {
             [void](Wait-AppWindow 'LitePaste 预览' Destroyed)
             Send-AppWindowMessage $hostWindow 0x0111 2002
             $preferences = Wait-AppWindow 'LitePaste 偏好设置' Visible
+            [void](Wait-AppWindow 'LitePaste' Hidden)
             Send-AppWindowMessage $preferences 0x0010
             [void](Wait-AppWindow 'LitePaste 偏好设置' Destroyed)
             $panel = [SmokeNative]::FindOwnedWindow('', 'LitePaste', $process.Id)

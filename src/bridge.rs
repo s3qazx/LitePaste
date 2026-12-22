@@ -60,6 +60,7 @@ impl App {
                 WinEvent::ClearUnpinned => Msg::Open(Page::Clear),
                 WinEvent::ImportEcoPaste => Msg::Open(Page::Import),
                 WinEvent::FocusLost => Msg::Blur,
+                WinEvent::ControlChanged(down) => Msg::ControlChanged(down),
                 WinEvent::ExitRequested => Msg::Exit,
                 WinEvent::CapturePausedChanged(paused) => Msg::Paused(paused),
                 WinEvent::SystemThemeChanged(_) => Msg::Redraw,

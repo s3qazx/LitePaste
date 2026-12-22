@@ -6,6 +6,7 @@ mod history;
 mod keyboard;
 mod launch;
 mod preferences;
+mod privacy;
 mod scroll_probe;
 mod service;
 mod skin;

@@ -4,7 +4,7 @@
 
 ## 版本与环境
 
-- 核对根目录 `Cargo.toml`、`Cargo.lock`、安装器默认版本和 [CHANGELOG.md](../CHANGELOG.md) 中的版本。发布说明标题使用 `## 1.2.0` 形式，工作流据此提取对应章节。
+- 核对根目录 `Cargo.toml`、`Cargo.lock`、安装器默认版本和 [CHANGELOG.md](../CHANGELOG.md) 中的版本。发布说明标题使用 `## 1.2.1` 形式，工作流据此提取对应章节。
 - 检查 `LICENSE`、[项目说明](../README.md)、[隐私说明](PRIVACY.md)、[键盘操作与读屏支持](accessibility.md)和[第三方声明](THIRD-PARTY-NOTICES.txt)。如替换 OCR 资源，需复核其来源、散列值和再分发条款。
 - 使用 Windows x64、PowerShell 7、Rust、Clippy、MSVC C++ 构建工具和 Windows SDK。GNU 交叉检查另需对应 Rust 目标和 `windres`。本地冒烟检查需要 Python、Pillow 和 psutil。安装包需要 Inno Setup 6，当前终端的 `PATH` 应能找到 `ISCC.exe`。
 - 旧版 Slint 源码保存在本地分支 `backup/slint-v1.1-polished`。进行升级或回退抽检前，先导出加密备份并退出托盘程序。用独立的测试库验证，避免旧版直接打开已升级的个人数据库。
@@ -33,7 +33,7 @@ Iced 离屏快照位于 `target\screenshots\`。对照主面板、预览、设�
 .\.github\scripts\fetch-ocr-assets.ps1 -OutputDir .\target\ocr-assets
 .\.github\scripts\windows-smoke.ps1 -Exe $exe
 .\tools\package-local.ps1 -Exe $exe -Assets .\target\ocr-assets
-python .\tools\verify_bundle.py .\dist\LitePaste-v1.2.0-windows-x64.zip
+python .\tools\verify_bundle.py .\dist\LitePaste-v1.2.1-windows-x64.zip
 ```
 
 [冒烟脚本](../.github/scripts/windows-smoke.ps1)在本地调用 [verify_bundle.py](../tools/verify_bundle.py)，在隔离副本中检查脱敏诊断、合成图片推理和识别进程退出情况。该路径不启动托盘或剪贴板监听。最后一条命令使用生成的 ZIP 重做检查。测试数据与报告位于 `target\validation\`。
@@ -42,10 +42,10 @@ python .\tools\verify_bundle.py .\dist\LitePaste-v1.2.0-windows-x64.zip
 
 | `dist\` 中的本地输出 | 核对内容 |
 | --- | --- |
-| `LitePaste-v1.2.0-windows-x64\` | 展开目录中的程序、`BUILD-INFO.json`、文档及 OCR 资源 |
-| `LitePaste-v1.2.0-windows-x64.zip` | 便携包完整性与独立启动能力 |
-| `LitePaste-v1.2.0-windows-x64-setup.exe` | 安装器的产品名称和版本 |
-| `LitePaste-v1.2.0-windows-x64.sha256` | 两行散列值，依次对应 ZIP 与安装器 |
+| `LitePaste-v1.2.1-windows-x64\` | 展开目录中的程序、`BUILD-INFO.json`、文档及 OCR 资源 |
+| `LitePaste-v1.2.1-windows-x64.zip` | 便携包完整性与独立启动能力 |
+| `LitePaste-v1.2.1-windows-x64-setup.exe` | 安装器的产品名称和版本 |
+| `LitePaste-v1.2.1-windows-x64.sha256` | 两行散列值，依次对应 ZIP 与安装器 |
 
 用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 分别校验两个文件。散列值用于核对文件完整性，判断来源还需检查取得校验清单的渠道和签名状态。
 

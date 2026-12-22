@@ -190,9 +190,62 @@ pub fn popup_geometry(cfg: &AppSettings, (target_x, target_y): (i32, i32),
     (pos_x, pos_y, win_w, win_h)
 }
 
+/// 两个矩形均为物理坐标 [左, 上, 右, 下]，返回伴随窗的物理 (x, y, 宽, 高)。
+pub fn companion_window_geometry(
+    popup_rect: Option<[i32; 4]>,
+    [left, top, right, bottom]: [i32; 4],
+    scale: f32,
+    desired_dip: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    let px = |dip: i32| ((dip as f32 * scale).round() as i32).max(1);
+    let gap = px(12);
+    let width = (right - left).max(1);
+    let height = (bottom - top).max(1);
+    let w = px(desired_dip.0).min((width - 2 * gap).max(1));
+    let h = px(desired_dip.1).min((height - 2 * gap).max(1));
+    let center = (left + (width - w) / 2, top + (height - h) / 2, w, h);
+    let Some([x0, y0, x1, y1]) = popup_rect else { return center };
+    let left_space = x0 - left - 2 * gap;
+    let right_space = right - x1 - 2 * gap;
+    if left_space.max(right_space) < w {
+        return center;
+    }
+    let x = if left_space > right_space { x0 - gap - w } else { x1 + gap };
+    let y = y0 + (y1 - y0 - h) / 2;
+    let mx = gap.min((width - w) / 2);
+    let my = gap.min((height - h) / 2);
+    (x.clamp(left + mx, right - mx - w), y.clamp(top + my, bottom - my - h), w, h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_uses_the_larger_side_and_the_popup_monitor_dpi() {
+        let work = [-2560, -180, 0, 1260];
+        let place = |rect| companion_window_geometry(Some(rect), work, 1.5, (680, 540));
+        // 150% 缩放，12 DIP 的停靠间隔与最小边距均为 18 个物理像素。
+        assert_eq!(place([-600, -180, -30, 720]), (-1638, -135, 1020, 810));
+        assert_eq!(place([-2500, 500, -1930, 1400]), (-1912, 432, 1020, 810));
+        let wide = [0, 0, 3200, 1440];
+        for (x, expected) in [(1200, 1592), (1600, 908)] {
+            let popup = Some([x, 40, x + 380, 640]);
+            assert_eq!(companion_window_geometry(popup, wide, 1., (680, 540)),
+                       (expected, 70, 680, 540));
+        }
+    }
+
+    #[test]
+    fn companion_centers_when_neither_side_fits_and_respects_work_area() {
+        let work = [100, 30, 1380, 750];
+        let centered = (350, 110, 780, 560);
+        assert_eq!(companion_window_geometry(None, work, 1., (780, 560)), centered);
+        assert_eq!(companion_window_geometry(Some([500, 90, 880, 690]), work, 1., (780, 560)), centered);
+        assert_eq!(companion_window_geometry(None, work, 2., (780, 560)), (124, 54, 1232, 672));
+        assert_eq!(companion_window_geometry(Some([0, 0, 380, 600]),
+                       [0, 0, 1084, 720], 1., (680, 540)), (392, 30, 680, 540));
+    }
 
     #[test]
     fn summary_and_follow_geometry_respect_bounds() {

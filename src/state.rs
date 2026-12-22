@@ -11,6 +11,7 @@ use litepaste_core::{
     win_hooks as hooks,
 };
 use preferences::{Prefs, PrefsMsg};
+use privacy::RevealedClip;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -54,6 +55,12 @@ enum Msg {
     Ui(window::Id, iced::Event),
     Idle,
     Locked,
+    ControlChanged(bool),
+    TogglePrivacy,
+    ToggleReveal(i64),
+    Revealed(u64, Result<Arc<RevealedClip>, String>),
+    SetSensitive(i64, bool),
+    SensitivitySaved(i64, u64, Result<(), String>),
     Drag,
     ResizeEdge(window::Direction),
     WindowMotion(u64),
@@ -162,6 +169,10 @@ struct App {
     ocr_busy_ids: HashSet<i64>,
     ocr_failed_ids: HashMap<i64, String>,
     assets: assets::Cache,
+    revealed_clip: Option<RevealedClip>,
+    reveal_seq: Arc<AtomicU64>,
+    pending_reveal: Option<i64>,
+    changing_mask: Option<i64>,
     sources: Vec<(String, usize)>,
     cursor: Point,
     menu_point: Point,
@@ -226,6 +237,10 @@ impl App {
             ocr_busy_ids: HashSet::new(),
             ocr_failed_ids: HashMap::new(),
             assets: assets::Cache::default(),
+            revealed_clip: None,
+            reveal_seq: Arc::default(),
+            pending_reveal: None,
+            changing_mask: None,
             cursor: Point::ORIGIN,
             menu_point: Point::ORIGIN,
             press: None,
@@ -256,6 +271,7 @@ impl App {
     }
 
     fn reset_rows(&mut self) {
+        self.clear_reveal();
         self.history.items.clear();
         self.history.selected = 0;
         self.history.total = 0;
@@ -273,7 +289,11 @@ impl App {
             self.search_waiting = false;
             self.reset_rows();
         }
-        if !self.visible || self.search_waiting || hooks::is_maintenance_paused() {
+        if !self.visible
+            || self.search_waiting
+            || self.changing_mask.is_some()
+            || hooks::is_maintenance_paused()
+        {
             return Task::none();
         }
         self.loading = true;
@@ -299,6 +319,7 @@ impl App {
         let storage = self.storage.clone();
         let sort = self.cfg.sort_mode.clone();
         let compact = self.cfg.card_density == "compact";
+        let shield = self.cfg.privacy_mode;
         Task::perform(
             async move {
                 if revision.load(Ordering::Acquire) != ticket {
@@ -306,17 +327,21 @@ impl App {
                 }
                 let generation = storage.generation();
                 history.load(&storage, &sort, true, limit)?;
+                for item in history
+                    .items
+                    .iter_mut()
+                    .filter(|i| shield || i.is_sensitive)
+                {
+                    privacy::redact(item, shield && !item.is_sensitive);
+                }
                 if revision.load(Ordering::Acquire) != ticket {
                     return Err(String::new());
                 }
-                let layout = Layout::for_query(&history.items, &history.query, compact);
-                for item in history.items.iter_mut().filter(|i| i.is_sensitive) {
-                    item.content.zeroize();
-                    item.note.zeroize();
-                    item.preview.zeroize();
-                    item.match_source.zeroize();
-                    item.ocr_text.zeroize();
-                }
+                let layout = if shield {
+                    Layout::masked(&history.items, compact)
+                } else {
+                    Layout::for_query(&history.items, &history.query, compact)
+                };
                 Ok(Arc::new(Results {
                     history,
                     layout,
@@ -360,6 +385,16 @@ impl App {
         self.list_generation = data.generation;
         self.assets.forget_sensitive(&data.history.items);
         self.history = data.history;
+        if let Some(id) = self.reveal_id() {
+            if !self
+                .history
+                .items
+                .iter()
+                .any(|item| item.id == id && self.is_masked(item))
+            {
+                self.clear_reveal();
+            }
+        }
         self.layout = data.layout;
         self.can_undo = data.can_undo;
         self.dirty = false;
@@ -403,6 +438,7 @@ impl App {
     }
 
     fn search(&mut self, typing: bool) -> Task<Msg> {
+        self.relock_preview();
         self.page_revision += 1;
         self.page = Page::List;
         self.status.clear();
@@ -468,9 +504,10 @@ impl App {
                     return Err("记录已不存在".into());
                 };
                 self.history.selected = i;
+                self.hide_other_reveal(Some(id));
                 let item = &self.history.items[i];
                 if page == Page::Note(id) {
-                    if item.is_sensitive {
+                    if self.is_masked(item) {
                         return Ok(self.open_preview(id));
                     }
                     self.edit.clone_from(&item.note);
@@ -541,6 +578,7 @@ impl App {
 
     // 切库、恢复和锁屏时，旧记录 ID、未提交表单及迟到回调同时失效。
     fn invalidate_history(&mut self) -> Task<Msg> {
+        self.clear_reveal();
         self.search_waiting = false;
         self.query_error = None;
         self.ocr_busy_ids.clear();
@@ -588,7 +626,10 @@ impl App {
             || self.storage.is_policy_untrusted()
             || self.storage.is_degraded_fallback();
         self.viewport = Self::list_height(self.size.height, self.protected);
+        let privacy_changed = self.cfg.privacy_mode != cfg.privacy_mode;
+        let capture_changed = reload || self.cfg.prevent_capture != cfg.prevent_capture;
         let refresh = reload
+            || privacy_changed
             || self.cfg.card_density != cfg.card_density
             || self.cfg.sort_mode != cfg.sort_mode;
         let style = self.cfg.theme_mode != cfg.theme_mode
@@ -619,11 +660,20 @@ impl App {
         if style {
             self.apply_styles();
         }
-        if refresh {
-            self.query(reload, false)
-        } else {
-            Task::none()
+        if capture_changed {
+            if let Err(error) = self.sync_capture_protection() {
+                self.status = error;
+            }
         }
+        let mut tasks = Vec::new();
+        if privacy_changed {
+            self.clear_reveal();
+            tasks.push(self.close_role(Role::Preview));
+        }
+        if refresh {
+            tasks.push(self.query(reload, false));
+        }
+        Task::batch(tasks)
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -669,6 +719,14 @@ impl App {
             Msg::Ready(id, raw) => return Ok(self.ready(id, raw)),
             Msg::Ui(id, event) => return self.ui_event(id, event),
             Msg::Idle => return Ok(self.reclaim()),
+            Msg::ControlChanged(down) => self.registry.ctrl = self.visible && down,
+            Msg::TogglePrivacy => return self.toggle_privacy(),
+            Msg::ToggleReveal(id) => return self.toggle_reveal(id),
+            Msg::Revealed(ticket, result) => self.accept_reveal(ticket, result)?,
+            Msg::SetSensitive(id, on) => return self.set_sensitive(id, on),
+            Msg::SensitivitySaved(id, generation, result) => {
+                return Ok(self.sensitivity_saved(id, generation, result))
+            }
             Msg::Locked => {
                 self.prefs_closed();
                 let clear = self.invalidate_history();
@@ -705,6 +763,9 @@ impl App {
             Msg::Pin => {
                 self.pinned = !self.pinned;
                 self.apply_styles();
+                if !self.pinned && self.visible && !self.search_focused && !self.demo {
+                    hooks::resume_popup_navigation(self.target);
+                }
             }
             Msg::Focus => {
                 self.focus_popup();
@@ -815,6 +876,7 @@ impl App {
             }
             Msg::Press(id) => {
                 if let Some(i) = self.history.items.iter().position(|i| i.id == id) {
+                    self.hide_other_reveal(Some(id));
                     self.history.selected = i;
                     self.press = Some((id, self.cursor));
                     let sync = self.sync_preview();
@@ -939,6 +1001,15 @@ impl App {
             }
             Msg::Ocr(id) => {
                 self.check_list()?;
+                if self
+                    .history
+                    .items
+                    .iter()
+                    .any(|i| i.id == id && self.is_masked(i))
+                    && !(self.preview.id == Some(id) && self.preview.ready())
+                {
+                    return Err("请先在预览中显示遮罩内容".into());
+                }
                 self.page = Page::List;
                 if self.ocr_busy_ids.contains(&id) {
                     return Ok(Task::none());
@@ -1169,13 +1240,14 @@ impl App {
         let storage = self.storage.clone();
         let generation = self.list_generation;
         let revealed = self.preview.id == Some(id) && self.preview.ready();
+        let shield = self.cfg.privacy_mode;
         Ok(Task::perform(
             async move {
                 let item = storage.get_by_id(id)?.ok_or("记录已不存在")?;
                 if storage.generation() != generation || hooks::is_maintenance_paused() {
                     return Err("数据库已切换，请重试".into());
                 }
-                if item.is_sensitive && !revealed {
+                if (shield || item.is_sensitive) && !revealed {
                     return Err("请先在预览中显示敏感内容".into());
                 }
                 match (item.kind.as_str(), item.sub_kind.as_str()) {

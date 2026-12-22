@@ -64,6 +64,8 @@ pub enum Setting {
     Backdrop(&'static str),
     Renderer(&'static str),
     Density(&'static str),
+    ShortcutBadges(&'static str),
+    PreventCapture(bool),
     Position(&'static str),
     Click(&'static str),
     Sort(&'static str),
@@ -94,6 +96,8 @@ impl Setting {
             Self::Backdrop(mode) => cfg.window_backdrop = mode.into(),
             Self::Renderer(mode) => cfg.renderer_backend = mode.into(),
             Self::Density(mode) => cfg.card_density = mode.into(),
+            Self::ShortcutBadges(mode) => cfg.shortcut_badges = mode.into(),
+            Self::PreventCapture(on) => cfg.prevent_capture = on,
             Self::Position(mode) => cfg.window_position = mode.into(),
             Self::Click(mode) => {
                 cfg.auto_paste = mode.into();

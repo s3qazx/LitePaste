@@ -66,6 +66,7 @@ pub struct Preview {
     refresh: u64,
     generation: u64,
     locked: bool,
+    revealing: bool,
     doc: Option<Arc<Document>>,
     failure: Option<String>,
     mode: Mode,
@@ -130,6 +131,21 @@ impl App {
         self.load_preview(id, false)
     }
 
+    pub fn relock_preview(&mut self) {
+        let p = &mut self.preview;
+        if let Some(id) = p.id {
+            if self.cfg.privacy_mode
+                || p.revealing
+                || p.doc.as_ref().is_some_and(|d| d.item.is_sensitive)
+            {
+                p.clear();
+                p.id = Some(id);
+                p.generation = self.list_generation;
+                p.locked = true;
+            }
+        }
+    }
+
     fn load_preview(&mut self, id: i64, reveal: bool) -> Task<Msg> {
         self.preview.clear();
         let generation = self.list_generation;
@@ -139,10 +155,16 @@ impl App {
         let p = &mut self.preview;
         p.id = Some(id);
         p.generation = generation;
+        let shield = self.cfg.privacy_mode;
+        if (shield && !reveal) || self.changing_mask == Some(id) {
+            p.locked = true;
+            return Task::none();
+        }
+        p.revealing = reveal;
         let revision = p.revision;
         let storage = self.storage.clone();
         Task::perform(
-            async move { data::load(storage, generation, id, reveal) },
+            async move { data::load(storage, generation, id, reveal, shield) },
             move |result| Msg::Preview(PreviewMsg::Loaded(revision, result)),
         )
     }
@@ -176,11 +198,15 @@ impl App {
         Task::perform(
             async move {
                 let _guard = data::guard(&storage, generation)?;
-                let clip = storage.get_by_id(id)?.ok_or("记录已不存在")?;
+                let mut clip = storage.get_by_id(id)?.ok_or("记录已不存在")?;
                 if clip.is_sensitive && !revealed {
+                    crate::privacy::redact(&mut clip, false);
                     return Ok((true, String::new(), String::new()));
                 }
-                Ok((clip.is_sensitive, clip.note, clip.ocr_text))
+                let note = std::mem::take(&mut clip.note);
+                let ocr = std::mem::take(&mut clip.ocr_text);
+                crate::privacy::redact(&mut clip, false);
+                Ok((clip.is_sensitive, note, ocr))
             },
             move |result| Msg::Preview(PreviewMsg::Updated(revision, refresh, result)),
         )
@@ -228,6 +254,7 @@ impl App {
             }
             Reveal => {
                 let reveal = p.locked;
+                self.clear_reveal();
                 return Ok(self.load_preview(id, reveal));
             }
             Mode(mode) => p.show_mode(mode),
@@ -388,7 +415,7 @@ impl App {
                 container(
                     column![
                         accent_icon("lock", 26.0),
-                        text("敏感内容已隐藏").size(16),
+                        text("隐私内容已遮罩").size(16),
                         action("显示内容", Msg::Preview(PreviewMsg::Reveal), true),
                     ]
                     .align_x(Center)

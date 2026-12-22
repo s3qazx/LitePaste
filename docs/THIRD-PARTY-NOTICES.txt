@@ -1,5 +1,5 @@
 ==============================================================================
-LitePaste 1.2.0  |  Third-party software notices
+LitePaste 1.2.1  |  Third-party software notices
 ==============================================================================
 
 LitePaste's own source code is licensed under the MIT license. See LICENSE

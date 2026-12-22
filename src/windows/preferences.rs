@@ -514,6 +514,19 @@ impl App {
                 )
             ),
             field(
+                "卡片快捷键角标",
+                "",
+                choice(
+                    &c.shortcut_badges,
+                    &[
+                        ("hide", "隐藏 (默认)"),
+                        ("hold_ctrl", "按住 Ctrl 显示"),
+                        ("always", "始终显示")
+                    ],
+                    S::ShortcutBadges
+                )
+            ),
+            field(
                 "唤醒位置",
                 "光标不可用时跟随鼠标",
                 choice(
@@ -762,6 +775,12 @@ impl App {
         let p = &self.prefs;
         let privacy = group(column![
             field(
+                "防截屏与录屏捕获",
+                "请求 Windows 从屏幕捕获中排除三个窗口，效果取决于捕获方式。",
+                switch(self.cfg.prevent_capture, S::PreventCapture)
+            ),
+            line(),
+            field(
                 "新记录中的敏感凭据",
                 "",
                 choice(
@@ -871,7 +890,8 @@ impl App {
                 hint("切换分组", "Tab / Shift+Tab"),
                 hint("打开记录菜单", "Shift+F10 / 菜单键"),
                 hint("筛选来源 · 管理分组", "Ctrl+L  ·  Ctrl+G"),
-                muted("Ctrl+L 和 Ctrl+G 如已绑定面板动作，优先执行自定义动作。"),
+                hint("全局隐私遮罩", "Ctrl+H"),
+                muted("Ctrl+H、Ctrl+L 和 Ctrl+G 如已绑定面板动作，优先执行自定义动作。"),
                 line(),
                 hint("菜单移动 · 首尾", "↑ / ↓ 或 Tab / Shift+Tab  ·  Home / End"),
                 hint("执行 · 返回", "Enter  ·  Esc"),

@@ -12,6 +12,7 @@ use iced::{
 use litepaste_core::{icon, storage::AppSettings, view_model, win_hooks as hooks};
 use std::collections::HashMap;
 use std::time::Duration;
+use zeroize::Zeroize;
 
 const POPUP_MIN: Size = Size::new(360., 440.);
 const POPUP_MAX: Size = Size::new(640., 4000.);
@@ -97,6 +98,12 @@ pub enum Role {
     Preferences,
 }
 
+impl Role {
+    fn topmost(self, visible: bool, pinned: bool) -> bool {
+        self != Role::Preferences || (visible && pinned)
+    }
+}
+
 #[derive(Default)]
 pub struct WindowRegistry {
     pub popup: Option<window::Id>,
@@ -105,12 +112,21 @@ pub struct WindowRegistry {
     roles: HashMap<window::Id, Role>,
     handles: HashMap<window::Id, isize>,
     anchor: (i32, i32),
-    ctrl: bool,
+    pub(crate) ctrl: bool,
     motion: Option<WindowMotion>,
     motion_ticket: u64,
 }
 
 impl WindowRegistry {
+    fn raw(&self, role: Role) -> Option<isize> {
+        let id = match role {
+            Role::Popup => self.popup,
+            Role::Preview => self.preview,
+            Role::Preferences => self.prefs,
+        }?;
+        self.handles.get(&id).copied().filter(|raw| *raw != 0)
+    }
+
     fn slot(&mut self, role: Role) -> &mut Option<window::Id> {
         match role {
             Role::Popup => &mut self.popup,
@@ -281,6 +297,7 @@ impl App {
             Event::Window(
                 window::Event::Resized(_)
                 | window::Event::CloseRequested
+                | window::Event::Focused
                 | window::Event::Unfocused,
             )
             | Event::Keyboard(
@@ -308,8 +325,15 @@ impl App {
         };
         match event {
             Event::Window(window::Event::CloseRequested) => return Ok(self.close_role(role)),
-            Event::Window(window::Event::Unfocused) if role == Role::Preferences => {
-                return self.handle_prefs(PrefsMsg::Blur)
+            Event::Window(window::Event::Focused) => {
+                self.registry.ctrl = hooks::control_down();
+                self.sync_window_layers(Some(role));
+            }
+            Event::Window(window::Event::Unfocused) => {
+                self.registry.ctrl = self.visible && hooks::control_down();
+                if role == Role::Preferences {
+                    return self.handle_prefs(PrefsMsg::Blur);
+                }
             }
             Event::Window(window::Event::Resized(size)) if role == Role::Popup => {
                 self.size = size;
@@ -370,12 +394,28 @@ impl App {
                     mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => y,
                 });
             }
+            // WS_EX_NOACTIVATE 下点击主面板不会发出 Focused 事件。
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+                if self.visible && self.pinned && role == Role::Popup =>
+            {
+                self.sync_window_layers(Some(role));
+            }
             Event::Mouse(mouse::Event::CursorMoved { position }) if role == Role::Popup => {
                 self.cursor = position;
                 if let Some((clip, origin)) = self.press {
                     if position.distance(origin) >= 6.0 {
                         self.press = None;
                         if !self.demo {
+                            if self.changing_mask == Some(clip)
+                                || self
+                                    .history
+                                    .items
+                                    .iter()
+                                    .find(|item| item.id == clip)
+                                    .is_none_or(|item| self.is_masked(item))
+                            {
+                                return Err("已遮罩的记录不能直接拖出".into());
+                            }
                             let db = self.storage.clone();
                             let generation = self.list_generation;
                             return Ok(Task::perform(
@@ -420,19 +460,34 @@ impl App {
     }
 
     pub fn open_prefs(&mut self, page: Page) -> Task<Msg> {
+        let conceal = if self.visible && !self.pinned {
+            self.conceal_popup()
+        } else {
+            Task::none()
+        };
         let task = self.registry.open(
             Role::Preferences,
             window::Settings {
                 size: Size::new(780., 560.),
                 min_size: Some(Size::new(740., 500.)),
                 position: window::Position::Centered,
+                visible: false,
+                level: if self.visible && self.pinned {
+                    window::Level::AlwaysOnTop
+                } else {
+                    window::Level::Normal
+                },
                 ..Default::default()
             },
         );
-        Task::batch([task, self.prefs_open(page)])
+        if let Some(raw) = self.registry.raw(Role::Preferences) {
+            self.present_companion(Role::Preferences, raw);
+        }
+        Task::batch([conceal, task, self.prefs_open(page)])
     }
 
     pub fn open_preview(&mut self, id: i64) -> Task<Msg> {
+        self.clear_reveal();
         self.page = Page::List;
         if let Some(i) = self.history.items.iter().position(|i| i.id == id) {
             self.history.selected = i;
@@ -443,10 +498,108 @@ impl App {
                 size: Size::new(680., 540.),
                 min_size: Some(Size::new(480., 380.)),
                 position: window::Position::Centered,
+                visible: false,
+                level: window::Level::AlwaysOnTop,
                 ..Default::default()
             },
         );
+        if let Some(raw) = self.registry.raw(Role::Preview) {
+            self.present_companion(Role::Preview, raw);
+        }
         Task::batch([task, self.preview_clip(id)])
+    }
+
+    fn present_companion(&self, role: Role, raw: isize) {
+        let hwnd = HWND(raw as *mut _);
+        let desired = match role {
+            Role::Preferences => (780, 560),
+            Role::Preview => (680, 540),
+            Role::Popup => return,
+        };
+        let topmost = role.topmost(self.visible, self.pinned);
+        let popup = self
+            .registry
+            .raw(Role::Popup)
+            .filter(|_| topmost && self.visible)
+            .and_then(|raw| {
+                let mut rect = RECT::default();
+                unsafe { GetWindowRect(HWND(raw as *mut _), &mut rect) }.ok()?;
+                Some([rect.left, rect.top, rect.right, rect.bottom])
+            });
+        let (cx, cy) = popup
+            .map(|[l, t, r, b]| (l + (r - l) / 2, t + (b - t) / 2))
+            .unwrap_or_else(hooks::cursor_position);
+        let (area, scale) = hooks::monitor_work_area(cx, cy);
+        let (x, y, w, h) = view_model::companion_window_geometry(
+            popup,
+            [area.left, area.top, area.right, area.bottom],
+            scale,
+            desired,
+        );
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            // 物理坐标和尺寸来自同一工作区，不经 winit 的初始显示器缩放转换。
+            if !IsZoomed(hwnd).as_bool() {
+                let layer = if topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
+                let _ = SetWindowPos(hwnd, layer, x, y, w, h, SET_WINDOW_POS_FLAGS(0));
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        self.sync_window_layers(Some(role));
+        hooks::activate_hwnd(raw);
+    }
+
+    pub fn sync_window_layers(&self, front: Option<Role>) {
+        // 只调整层级发生改变的窗口，最后才提升目标窗口，避免盖住模态文件框。
+        for role in [Role::Popup, Role::Preferences, Role::Preview]
+            .into_iter()
+            .filter(|role| Some(*role) != front)
+            .chain(front)
+        {
+            if role == Role::Popup && !self.visible {
+                continue;
+            }
+            let Some(raw) = self.registry.raw(role) else {
+                continue;
+            };
+            let hwnd = HWND(raw as *mut _);
+            let topmost = role.topmost(self.visible, self.pinned);
+            unsafe {
+                let current = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+                if current != topmost || (topmost && Some(role) == front) {
+                    let layer = if topmost {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    };
+                    let _ = SetWindowPos(
+                        hwnd,
+                        layer,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn sync_capture_protection(&self) -> Result<(), String> {
+        let mut result = Ok(());
+        for &raw in self.registry.handles.values() {
+            if let Err(err) = hooks::set_capture_protection(raw, self.cfg.prevent_capture) {
+                result = Err(err);
+            }
+        }
+        result
     }
 
     pub fn sync_preview(&mut self) -> Task<Msg> {
@@ -479,8 +632,12 @@ impl App {
             }
         }
         let close = self.registry.close(role);
-        if self.demo && self.registry.roles.is_empty() {
-            return iced::exit();
+        if self.demo
+            && !self.visible
+            && self.registry.prefs.is_none()
+            && self.registry.preview.is_none()
+        {
+            return close.chain(iced::exit());
         }
         close
     }
@@ -563,12 +720,18 @@ impl App {
         };
         self.registry.handles.insert(id, raw);
         hooks::track_window(raw, true);
+        if self.cfg.prevent_capture {
+            if let Err(err) = hooks::set_capture_protection(raw, true) {
+                self.status = err;
+            }
+        }
         if raw == 0 {
             self.effective_backdrop = "solid".into();
             return window::set_mode(id, window::Mode::Windowed);
         }
         if role != Role::Popup {
             hooks::style_standard_hwnd(raw, self.theme() == Theme::Dark, &self.cfg.window_backdrop);
+            self.present_companion(role, raw);
             return window::gain_focus(id);
         }
         if !self.visible {
@@ -586,6 +749,7 @@ impl App {
             let _ = ShowWindow(hwnd, SW_SHOWNA);
         }
         hooks::set_panel_visible(true);
+        self.registry.ctrl = hooks::control_down();
         hooks::set_popup_navigation(!self.search_focused && !self.pinned && !self.demo);
         let scroll = self.scroll_selected();
         if self.search_focused {
@@ -633,16 +797,27 @@ impl App {
                 hooks::style_standard_hwnd(raw, dark, &cfg.window_backdrop);
             }
         }
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        let front = self.registry.handles.iter().find_map(|(id, raw)| {
+            (*raw == fg)
+                .then(|| self.registry.roles.get(id).copied())
+                .flatten()
+        });
+        self.sync_window_layers(front);
     }
 
     pub fn hide(&mut self) -> Task<Msg> {
+        let close = self.conceal_popup();
+        if self.demo && self.registry.prefs.is_none() {
+            return close.chain(iced::exit());
+        }
+        close
+    }
+
+    pub(crate) fn conceal_popup(&mut self) -> Task<Msg> {
         self.finish_window_motion();
-        if self.demo {
-            return iced::exit();
-        }
-        if !self.visible {
-            return Task::none();
-        }
+        self.clear_reveal();
+        self.registry.ctrl = false;
         self.visible = false;
         self.search_waiting = false;
         self.press = None;
@@ -652,12 +827,13 @@ impl App {
         self.loading = false;
         self.search_focused = false;
         self.page = Page::List;
-        self.edit.clear();
+        self.edit.zeroize();
         self.thumbs.clear();
         self.icons.clear();
         self.status.clear();
         hooks::set_panel_visible(false);
-        let close = self.close_role(Role::Preview);
+        self.preview_closed();
+        let close = self.registry.close(Role::Preview);
         if let Some(raw) = self
             .registry
             .popup
@@ -667,6 +843,7 @@ impl App {
                 let _ = ShowWindow(HWND(*raw as *mut _), SW_HIDE);
             }
         }
+        self.sync_window_layers(None);
         if self.cfg.show_all_on_show {
             self.history.category = 0;
             self.history.group = 0;
@@ -726,6 +903,59 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exits(task: Task<Msg>) -> bool {
+        use iced::futures::{executor::block_on, StreamExt};
+        use iced_test::runtime::{task, Action};
+        task::into_stream(task).is_some_and(|stream| {
+            block_on(stream.any(|action| async move { matches!(action, Action::Exit) }))
+        })
+    }
+
+    #[test]
+    fn only_visible_pinned_popup_keeps_preferences_topmost() {
+        for visible in [false, true] {
+            for pinned in [false, true] {
+                assert!(Role::Preview.topmost(visible, pinned));
+                assert!(Role::Popup.topmost(visible, pinned));
+                assert_eq!(
+                    Role::Preferences.topmost(visible, pinned),
+                    visible && pinned
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn demo_preferences_outlive_hidden_popup_until_the_last_close() {
+        let mut app = crate::tests::sample("demo-prefs");
+        let _ = app.registry.open(Role::Popup, window::Settings::default());
+        let _ = app.open_preview(app.history.items[0].id);
+        app.registry.ctrl = true;
+        app.pinned = false;
+        let _ = app.open_prefs(Page::Settings);
+        assert!(!app.visible && !app.registry.ctrl && app.registry.preview.is_none());
+        let prefs = app.registry.prefs.unwrap();
+        assert!(app.registry.popup.is_some());
+        assert!(!exits(app.open_prefs(Page::Settings)));
+        assert_eq!(app.registry.prefs, Some(prefs));
+        assert!(!exits(app.hide()));
+        assert!(exits(app.close_role(Role::Preferences)));
+    }
+
+    #[test]
+    fn pinned_preferences_keep_popup_and_preview_until_hide() {
+        let mut app = crate::tests::sample("pinned-prefs");
+        app.pinned = true;
+        let _ = app.open_preview(app.history.items[0].id);
+        let _ = app.open_prefs(Page::Settings);
+        assert!(app.visible && app.registry.preview.is_some());
+        assert!(!exits(app.hide()));
+        assert!(!app.visible && app.registry.preview.is_none() && app.registry.prefs.is_some());
+        assert!(app.sync_capture_protection().is_ok());
+        app.registry.handles.insert(app.registry.prefs.unwrap(), 0);
+        assert!(app.sync_capture_protection().is_err());
+    }
 
     #[test]
     fn resize_edges_match_win32_masks() {

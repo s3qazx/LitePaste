@@ -333,6 +333,7 @@ pub enum WinEvent {
     },
     FocusLost,
     DismissTooltip,
+    ControlChanged(bool),
     Navigate(u32),
     OpenSettings {
         cursor_x: i32,
@@ -354,6 +355,7 @@ static PANEL_NAV_TARGET: AtomicIsize = AtomicIsize::new(0);
 const WM_APP_NAVIGATE: u32 = WM_APP + 6;
 const WM_APP_OUTSIDE: u32 = WM_APP + 7;
 const WM_APP_SYNC_MOUSE_HOOK: u32 = WM_APP + 8;
+const WM_APP_CONTROL_CHANGED: u32 = WM_APP + 9;
 static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static UI_HWND: AtomicIsize = AtomicIsize::new(0);
 static MANAGED_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
@@ -465,6 +467,13 @@ pub fn set_popup_navigation(enabled: bool) {
         unsafe { GetForegroundWindow().0 as isize }
     } else { 0 };
     PANEL_NAV_TARGET.store(target, Ordering::Release);
+}
+
+// 取消钉住时只恢复原目标的免激活导航，不能把此时恰好在前台的其它窗口设为目标。
+pub fn resume_popup_navigation(target: isize) {
+    if target != 0 && unsafe { GetForegroundWindow() }.0 as isize == target {
+        PANEL_NAV_TARGET.store(target, Ordering::Release);
+    }
 }
 
 fn popup_printable_key(vk: u32) -> bool {
@@ -1048,7 +1057,7 @@ pub fn style_popup_hwnd(hwnd_raw: isize, dark: bool, backdrop: &str, show_taskba
 }
 
 /// 为标准窗口（Preferences 780x560 / Preview 680x540）应用深色标题栏与可选背景材质，
-/// 保持正常任务栏存在且不置顶。
+/// 保持正常任务栏存在，是否置顶由 UI 根据钉住和可见状态统一管理。
 pub fn style_standard_hwnd(hwnd_raw: isize, dark: bool, backdrop: &str) {
     let Some(hwnd) = hwnd_from_raw(hwnd_raw) else { return };
     unsafe {
@@ -1060,14 +1069,29 @@ pub fn style_standard_hwnd(hwnd_raw: isize, dark: bool, backdrop: &str) {
         }
         let _ = SetWindowPos(
             hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST,
+            HWND::default(),
             0,
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
         );
     }
+}
+
+/// 仅应用于本进程的顶层窗口。失败时交给界面提示，不能默认为已保护。
+pub fn set_capture_protection(hwnd_raw: isize, enabled: bool) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    let hwnd = hwnd_from_raw(hwnd_raw).ok_or("防截屏设置失败，窗口句柄无效")?;
+    let affinity = if enabled { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    unsafe { SetWindowDisplayAffinity(hwnd, affinity) }
+        .map_err(|e| format!("防截屏设置失败，系统未应用更改：{e}"))
+}
+
+pub fn control_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 }
 }
 
 /// 解除主浮窗免激活状态并拉至前台，使搜索框可接收键盘输入。
@@ -1527,6 +1551,21 @@ fn should_dismiss_tooltip(visible: bool, msg: u32, key: i32) -> bool {
         || (msg == WM_HOTKEY && matches!(key, HOTKEY_WAKE | HOTKEY_ALT_X | HOTKEY_PAUSE)))
 }
 
+fn control_change(msg: u32, vk: u32, is_down: impl Fn(i32) -> bool) -> Option<bool> {
+    if !matches!(vk, 0x11 | 0xA2 | 0xA3) { return None; }
+    // 低级钩子先于键盘状态更新；松开一侧时只检查另一侧。
+    match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
+        WM_KEYUP | WM_SYSKEYUP => Some(vk == 0xA2 && is_down(0xA3) || vk == 0xA3 && is_down(0xA2)),
+        _ => None,
+    }
+}
+
+fn repeating_shield_key(vk: u32, modifiers: u32, is_down: impl FnOnce(i32) -> bool) -> bool {
+    // 钩子先于异步键状态更新。长按 Ctrl+H 时，第二次到达前 H 已处于按下状态。
+    vk == 0x48 && modifiers == 2 && is_down(vk as i32)
+}
+
 /// 低级键盘钩子：拦截 Win + V 并防止松开 Win 时触发开始菜单
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
@@ -1539,6 +1578,16 @@ unsafe extern "system" fn low_level_keyboard_proc(
             return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
         }
         let msg = wparam.0 as u32;
+        // 免激活窗口收不到 winit 的修饰键事件。只同步 Ctrl 状态，不拦截按键。
+        if PANEL_VISIBLE.load(Ordering::Relaxed) {
+            if let Some(down) = control_change(msg, kb.vkCode, |vk| GetAsyncKeyState(vk) < 0) {
+                let host = HIDDEN_HWND.load(Ordering::Relaxed);
+                if host != 0 {
+                    let _ = PostMessageW(HWND(host as *mut _), WM_APP_CONTROL_CHANGED,
+                                         WPARAM(down as usize), LPARAM(0));
+                }
+            }
+        }
         // 激活窗口和录制热键时也要先隐藏提示，避免按键被提前消费。
         if should_dismiss_tooltip(PANEL_VISIBLE.load(Ordering::Relaxed), msg, kb.vkCode as i32)
             && !TOOLTIP_DISMISS_QUEUED.swap(true, Ordering::Relaxed)
@@ -1592,6 +1641,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
             let typing = !ctrl && !win && !alt && popup_printable_key(kb.vkCode);
             if typing || crate::shortcuts::is_hook_panel_nav_key(kb.vkCode, ctrl, shift, alt, win) {
                 if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                    if repeating_shield_key(kb.vkCode, modifiers, |vk| GetAsyncKeyState(vk) < 0) {
+                        return LRESULT(1);
+                    }
                     let host = HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _);
                     let _ = PostMessageW(host, WM_APP_NAVIGATE, WPARAM(kb.vkCode as usize | ((ctrl as usize)<<8) | ((shift as usize)<<9) | ((alt as usize)<<10)), LPARAM(0));
                 }
@@ -1655,6 +1707,12 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_RECORD_HOTKEY => {emit(WinEvent::RecordHotkey(wparam.0 as u32));LRESULT(0)}
+        WM_APP_CONTROL_CHANGED => {
+            if PANEL_VISIBLE.load(Ordering::Relaxed) {
+                emit(WinEvent::ControlChanged(wparam.0 != 0));
+            }
+            LRESULT(0)
+        }
         WM_APP_DISMISS_TOOLTIP => {
             TOOLTIP_DISMISS_QUEUED.store(false, Ordering::Relaxed);
             emit(WinEvent::DismissTooltip);
@@ -1986,6 +2044,26 @@ mod tests {
         assert_eq!(attempts, 2);
         assert_eq!(live, previous);
         assert_eq!(result.unwrap_err(), "F10 被占用");
+    }
+
+    #[test]
+    fn holding_ctrl_h_is_a_single_toggle_and_does_not_affect_typing() {
+        assert!(!repeating_shield_key(0x48, 2, |_| false));
+        assert!(repeating_shield_key(0x48, 2, |key| key == 0x48));
+        assert!(!repeating_shield_key(0x48, 0, |_| true));
+        assert!(!repeating_shield_key(0x28, 2, |_| true));
+    }
+
+    #[test]
+    fn control_badges_track_both_keys_without_consuming_other_input() {
+        for (vk, other) in [(0xA2, 0xA3), (0xA3, 0xA2)] {
+            assert_eq!(control_change(WM_KEYDOWN, vk, |_| false), Some(true));
+            assert_eq!(control_change(WM_SYSKEYUP, vk, |k| k == other), Some(true));
+            assert_eq!(control_change(WM_KEYUP, vk, |_| false), Some(false));
+        }
+        assert_eq!(control_change(WM_SYSKEYDOWN, 0x11, |_| false), Some(true));
+        assert_eq!(control_change(WM_KEYUP, 0x11, |_| false), Some(false));
+        assert_eq!(control_change(WM_KEYDOWN, 0x48, |_| true), None);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use iced::{
         button, column, container, image, mouse_area, row, space, stack, text, text_input, tooltip,
     },
     window::Direction,
-    Center, Color, Element, Fill, Font, Length,
+    Center, Color, Element, Fill, Length,
 };
 use std::sync::OnceLock;
 
@@ -40,23 +40,6 @@ fn header(app: &App) -> Element<'_, Msg> {
                 selection: p.accent.scale_alpha(0.23),
             }
         });
-    let hint: Element<'_, Msg> = if query.is_empty() {
-        let key = &app.cfg.panel_shortcuts.focus_search;
-        container(
-            text(key)
-                .size(11)
-                .font(Font::with_name("Consolas"))
-                .wrapping(text::Wrapping::None)
-                .style(|t| text::Style {
-                    color: Some(skin::palette(t).muted),
-                }),
-        )
-        .max_width(57)
-        .clip(true)
-        .into()
-    } else {
-        tool("close", "清空搜索", Msg::Search(String::new()), false)
-    };
     let mut editor = stack![search].width(Fill);
     if !app.search_focused {
         editor = editor.push(
@@ -65,9 +48,12 @@ fn header(app: &App) -> Element<'_, Msg> {
                 .interaction(Interaction::Text),
         );
     }
-    let field = row![icon("search", 15.0), editor, hint]
+    let mut field = row![icon("search", 15.0), editor]
         .spacing(6)
         .align_y(Center);
+    if !query.is_empty() {
+        field = field.push(tool("close", "清空搜索", Msg::Search(String::new()), false));
+    }
     let input = mouse_area(
         container(field)
             .width(Fill)
@@ -86,6 +72,20 @@ fn header(app: &App) -> Element<'_, Msg> {
     let controls = row![
         logo(),
         input,
+        tool(
+            if app.cfg.privacy_mode {
+                "eye-off"
+            } else {
+                "eye"
+            },
+            if app.cfg.privacy_mode {
+                "关闭全局隐私遮罩"
+            } else {
+                "开启全局隐私遮罩 (防窥模式)"
+            },
+            Msg::TogglePrivacy,
+            app.cfg.privacy_mode
+        ),
         tool(
             if app.paused { "play" } else { "pause" },
             if app.paused {
@@ -128,13 +128,9 @@ fn footer(app: &App) -> Element<'_, Msg> {
     } else {
         ""
     };
-    let undo_width = if app.can_undo {
-        42. + app.cfg.panel_shortcuts.undo_delete.len() as f32 * 6.5
-    } else {
-        0.
-    };
+    let undo_width = if app.can_undo { 38. } else { 0. };
     let total = app.history.total.to_string();
-    let label_width = app.size.width - 96. - total.len() as f32 * 7. - undo_width;
+    let label_width = app.size.width - 64. - total.len() as f32 * 7. - undo_width;
     let label = container(
         text(filter_strip::short_label(
             status,
@@ -160,24 +156,28 @@ fn footer(app: &App) -> Element<'_, Msg> {
         );
     }
     if app.can_undo {
-        let key = text(&app.cfg.panel_shortcuts.undo_delete)
-            .size(11)
-            .font(Font::with_name("Consolas"));
+        let undo = button(text("撤销").size(12))
+            .style(button::text)
+            .padding([2, 4])
+            .on_press(Msg::Undo);
+        let key = &app.cfg.panel_shortcuts.undo_delete;
+        let hint = if key.is_empty() {
+            "撤销删除".to_string()
+        } else {
+            format!("撤销删除 ({key})")
+        };
         bar = bar.push(
-            button(row![text("撤销").size(12), key].spacing(4).align_y(Center))
-                .style(button::text)
-                .padding([2, 4])
-                .on_press(Msg::Undo),
+            tooltip(undo, text(hint).size(12), tooltip::Position::Top)
+                .gap(4)
+                .style(move |_| container::Style {
+                    background: Some(p.text.into()),
+                    text_color: Some(p.surface),
+                    border: border::rounded(5),
+                    ..Default::default()
+                }),
         );
     }
-    bar = bar
-        .push(text(format!("共 {total} 条")).size(11).color(p.muted))
-        .push(tool(
-            "keyboard",
-            "快捷键速查",
-            Msg::Open(Page::Shortcuts),
-            false,
-        ));
+    bar = bar.push(text(format!("共 {total} 条")).size(11).color(p.muted));
     mouse_area(container(bar).padding([0, 10]).center_y(28))
         .on_press(Msg::Drag)
         .interaction(Interaction::Grab)
@@ -304,8 +304,66 @@ impl App {
 mod tests {
     use super::*;
     use crate::tests::{capture, sample};
-    use iced::Size;
+    use iced::{Point, Size};
     use iced_test::{selector, Simulator};
+
+    #[test]
+    fn popup_badges_track_ctrl_and_custom_keys_without_search_or_footer_labels() {
+        let mut app = sample("popup-badges");
+        app.can_undo = true;
+        app.cfg.panel_shortcuts.set("quick_1", "Alt+F3".into());
+        for (mode, ctrl, shown) in [
+            ("hide", false, false),
+            ("hide", true, false),
+            ("hold_ctrl", false, false),
+            ("hold_ctrl", true, true),
+            ("hold_ctrl", false, false),
+            ("always", false, true),
+        ] {
+            app.cfg.shortcut_badges = mode.into();
+            app.registry.ctrl = ctrl;
+            let mut ui = Simulator::with_size(iced::Settings::default(), app.size, app.popup());
+            assert_eq!(ui.find("Alt+F3").is_ok(), shown);
+            assert!(ui.find("Ctrl+F").is_err());
+            assert!(ui.find("Ctrl+Z").is_err());
+            assert!(ui.find("撤销").is_ok());
+        }
+    }
+
+    #[test]
+    fn global_shield_short_circuits_old_layout_and_uses_safe_placeholders() {
+        let mut app = sample("popup-shield-ui");
+        app.size = Size::new(360., 600.);
+        let mut ui = Simulator::with_size(iced::Settings::default(), app.size, app.popup());
+        ui.point_at(Point::new(244., 22.));
+        ui.simulate(iced_test::simulator::click());
+        assert!(matches!(
+            ui.into_messages().collect::<Vec<_>>().as_slice(),
+            [Msg::TogglePrivacy]
+        ));
+        app.cfg.privacy_mode = true;
+        let original = &app.history.items[0].preview;
+        let mut stale = Simulator::with_size(iced::Settings::default(), app.size, app.popup());
+        assert!(stale.find(original.as_str()).is_err());
+        drop(stale);
+        for compact in [false, true] {
+            app.cfg.card_density = if compact { "compact" } else { "comfortable" }.into();
+            app.cfg.theme_mode = if compact { "dark" } else { "light" }.into();
+            app.layout = crate::Layout::masked(&app.history.items, compact);
+            let mut ui = Simulator::with_size(iced::Settings::default(), app.size, app.popup());
+            assert!(ui.find(original.as_str()).is_err());
+            assert!(ui.find("隐私已遮罩").is_ok());
+            assert!(ui.find("图片已隐私遮罩 · 点击显示").is_ok());
+            assert!(ui.find("微信").is_ok());
+            assert!(ui.find("旅行").is_ok());
+            let name = if compact {
+                "popup-shield-dark"
+            } else {
+                "popup-shield-ui"
+            };
+            capture(&app, name, app.size, app.popup());
+        }
+    }
 
     #[test]
     fn popup_scroll_indicator_does_not_shift_the_viewport() {

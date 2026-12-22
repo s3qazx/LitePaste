@@ -63,6 +63,9 @@ pub struct AppSettings {
     pub retention_days: i32,        // 0 表示永久
     /// EcoPaste 交互：false=单击选中、双击粘贴（经典）；true=单击即粘贴
     pub single_click_paste: bool,
+    pub shortcut_badges: String,   // "hide" | "hold_ctrl" | "always"
+    pub privacy_mode: bool,
+    pub prevent_capture: bool,
     /// 卡片密度："comfortable" | "compact"
     pub card_density: String,
     /// 窗口背景材质："mica" | "acrylic" | "solid"
@@ -111,6 +114,9 @@ impl Default for AppSettings {
             max_history: 0,
             retention_days: 0,
             single_click_paste: false,
+            shortcut_badges: "hide".into(),
+            privacy_mode: false,
+            prevent_capture: false,
             card_density: "comfortable".into(),
             window_backdrop: "mica".into(),
             renderer_backend: "tiny-skia".into(),
@@ -371,8 +377,25 @@ fn decode_image_bounded(path: &Path) -> Option<image::DynamicImage> {
     reader.limits(limits);
     reader.decode().ok()
 }
+fn scaled_thumbnail(image: image::DynamicImage) -> image::DynamicImage {
+    if image.width() > 360 || image.height() > 200 {
+        image.resize(360, 200, FilterType::Triangle)
+    } else {
+        image
+    }
+}
+
+fn shortcut_badges(value: &str) -> &str {
+    match value {
+        "hold_ctrl" | "always" => value,
+        _ => "hide",
+    }
+}
+
 fn thumb_content_matches(item: &ClipItem, current: &ClipItem) -> bool {
-    if item.kind != current.kind { return false; }
+    if item.kind != current.kind || item.hash != current.hash || item.is_sensitive != current.is_sensitive {
+        return false;
+    }
     if item.kind == "image" && item.content.is_empty() {
         return current.image_path == item.image_path;
     }
@@ -569,7 +592,7 @@ impl Storage {
             }
             Err(e) => return Err(e.to_string()),
         };
-        Ok(Self {
+        let storage = Self {
             warning,
             degraded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             paths: StoragePaths { bootstrap: data_dir.clone(), config_dir: None },
@@ -580,7 +603,13 @@ impl Storage {
             file_gate: Arc::new(Mutex::new(())),
             phase_b_wake: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
-        })
+        };
+        // 旧版本可能留下敏感截图缓存，或上次因文件占用未删完。此时尚未发布 Storage。
+        {
+            let conn = storage.conn.lock().map_err(migration_error)?;
+            storage.retry_masked_thumbnail_cleanup(&conn);
+        }
+        Ok(storage)
     }
 
     pub fn open_connection(db_path: &Path) -> rusqlite::Result<Connection> {
@@ -767,7 +796,8 @@ impl Storage {
         if rows.iter().any(|row| row.1 == 1) { return Ok(vec![]); }
         rows.sort_by_key(|r|(r.1!=0,!authoritative(&r.2),r.3,r.0));let Some(first)=rows.first() else{return Ok(vec![]);};let winner=first.0;
         let source=rows.iter().find(|r|authoritative(&r.2)).or_else(||rows.iter().find(|r|!r.2.is_empty())).unwrap_or(first);
-        let choose=|thumb:bool|{rows.iter().map(|r|if thumb{&r.6}else{&r.5}).filter(|p|!p.is_empty()).map(|p|root.join(p)).filter(|p|p.is_file()).min_by_key(|p|!clipboard::path_under_dir(p,&root.join("images"))).map(|p|p.to_string_lossy().into_owned()).unwrap_or_else(||if thumb{first.6.clone()}else{first.5.clone()})};let image=choose(false);let thumb=choose(true);
+        let choose=|thumb:bool|{rows.iter().map(|r|if thumb{&r.6}else{&r.5}).filter(|p|!p.is_empty()).map(|p|root.join(p)).filter(|p|p.is_file()).min_by_key(|p|!clipboard::path_under_dir(p,&root.join("images"))).map(|p|p.to_string_lossy().into_owned()).unwrap_or_else(||if thumb{first.6.clone()}else{first.5.clone()})};let image=choose(false);
+        let thumb=if rows.iter().any(|row|row.9!=0){String::new()}else{choose(true)};
         let mut notes=Vec::new();for row in &rows {if !row.13.trim().is_empty() && !notes.contains(&row.13.as_str()){notes.push(row.13.as_str());}for path in [&row.5,&row.6]{if !path.is_empty() && path!=&image && path!=&thumb {garbage.push(path.clone());}}}
         let losers:Vec<_>=rows.iter().skip(1).map(|r|r.0).collect();for id in &losers {conn.execute("DELETE FROM clips WHERE id=?1",[id])?;}
         conn.execute("UPDATE clips SET hash=?1,hash_ver=2,content=?2,image_path=?2,thumb_path=?3,width=?4,height=?5,source_app=?6,source_exe=?7,deleted_at=?8,pinned=?9,top_pinned=?10,is_sensitive=?11,use_count=?12,created_at=?13,updated_at=?14,group_id=?15,note=?16,ocr_text=?17,rich_flags=?18,preview=?19 WHERE id=?20",params![hash,image,thumb,width,height,source.2,source.4,rows.iter().map(|r|r.1).min(),rows.iter().map(|r|r.7).max(),rows.iter().map(|r|r.8).max(),rows.iter().map(|r|r.9).max(),rows.iter().map(|r|r.10).max(),rows.iter().map(|r|r.3).min(),rows.iter().map(|r|r.11).max(),rows.iter().map(|r|r.12).find(|v|*v!=0).unwrap_or(0),notes.join(" | "),rows.iter().map(|r|&r.14).max_by_key(|v|v.chars().count()),rows.iter().fold(0,|flags,r|flags|r.15),format!("图片 {width} × {height}"),winner])?;Ok(losers.into_iter().map(|id|(id,winner)).collect())
@@ -943,6 +973,9 @@ impl Storage {
             "max_history" => s.max_history = v.parse().unwrap_or(0),
             "retention_days" => s.retention_days = v.parse().unwrap_or(0),
             "single_click_paste" => s.single_click_paste = v == "1",
+            "shortcut_badges" => s.shortcut_badges = shortcut_badges(&v).into(),
+            "privacy_mode" => s.privacy_mode = v == "1",
+            "prevent_capture" => s.prevent_capture = v == "1",
             "card_density" => {
                 s.card_density = match v.as_str() {
                     "comfortable" | "compact" => v,
@@ -1006,6 +1039,9 @@ impl Storage {
             ("max_history", s.max_history.to_string()),
             ("retention_days", s.retention_days.to_string()),
             ("single_click_paste", if s.single_click_paste { "1" } else { "0" }.to_string()),
+            ("shortcut_badges", shortcut_badges(&s.shortcut_badges).into()),
+            ("privacy_mode", if s.privacy_mode { "1" } else { "0" }.into()),
+            ("prevent_capture", if s.prevent_capture { "1" } else { "0" }.into()),
             ("card_density", s.card_density.clone()),
             ("window_backdrop", s.window_backdrop.clone()),
             ("renderer_backend", s.renderer_backend.clone()),
@@ -1425,7 +1461,7 @@ impl Storage {
             VALUES('text',?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,?10)
             ON CONFLICT(hash) DO UPDATE SET updated_at=excluded.updated_at,source_app=excluded.source_app,
             source_exe=CASE WHEN excluded.source_exe!='' THEN excluded.source_exe ELSE clips.source_exe END,
-            deleted_at=0,sub_kind=excluded.sub_kind,rich_flags=excluded.rich_flags,is_sensitive=excluded.is_sensitive RETURNING id",
+            deleted_at=0,sub_kind=excluded.sub_kind,rich_flags=excluded.rich_flags,is_sensitive=MAX(clips.is_sensitive,excluded.is_sensitive) RETURNING id",
             params![text,Self::make_preview(text,240),Self::compute_kind_content_hash("text", text),text.chars().count() as i32,
                 source_app,source_exe,Local::now().timestamp_millis(),sub,flags,is_sensitive], |r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?;
         if flags != 0 {
@@ -1533,14 +1569,20 @@ impl Storage {
         let db_instance_id = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             self.check_live_capture_generation(expected_generation)?;
-            if let Some((id,path,ocr,thumb,previous,updated,deleted))=conn.query_row("SELECT id,image_path,ocr_text,thumb_path,source_app,updated_at,deleted_at FROM clips WHERE hash=?1",[hash],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).optional().map_err(|e|e.to_string())? {
+            if let Some((id,path,need_ocr,thumb,previous,updated,deleted,masked))=conn.query_row(
+                "SELECT id,image_path,ocr_text='' AND is_sensitive=0,thumb_path,source_app,updated_at,deleted_at,is_sensitive
+                 FROM clips WHERE hash=?1", [hash], |r| Ok((
+                    r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,bool>(2)?, r.get::<_,String>(3)?,
+                    r.get::<_,String>(4)?, r.get::<_,i64>(5)?, r.get::<_,i64>(6)?, r.get::<_,bool>(7)?,
+                )),
+            ).optional().map_err(migration_error)? {
                 if deleted == 1 { return Ok(UpsertImageOutcome::AbsorbedSilent { id }); }
                 let resolve_local = |raw: &str| {
                     let p = Path::new(raw);
                     if p.is_absolute() { p.to_path_buf() } else { self.data_dir().join(p) }
                 };
                 let has_original=!path.is_empty() && resolve_local(&path).is_file();
-                let intact=has_original && !thumb.is_empty() && resolve_local(&thumb).is_file();
+                let intact=has_original && (masked || (!thumb.is_empty() && resolve_local(&thumb).is_file()));
                 if has_original && deleted==0 && trust!=SourceTrust::Authoritative {
                     if let Some(touch)=check_image_writeback(hash).or_else(||(0..10_000).contains(&now.saturating_sub(updated)).then_some(false)) {
                         if touch {conn.execute("UPDATE clips SET updated_at=?1 WHERE id=?2",params![now,id]).map_err(|e|e.to_string())?;}
@@ -1550,9 +1592,9 @@ impl Storage {
                 let replace=!source_app.is_empty() && (trust==SourceTrust::Authoritative || !authoritative(&previous));
                 if intact {
                     conn.execute("UPDATE clips SET updated_at=?1,deleted_at=0,hash_ver=2,source_app=CASE WHEN ?2 THEN ?3 ELSE source_app END,source_exe=CASE WHEN ?2 AND (?4!='' OR source_app!=?3 COLLATE NOCASE) THEN ?4 ELSE source_exe END WHERE id=?5",params![now,replace,source_app,source_exe,id]).map_err(|e|e.to_string())?;
-                    return Ok(UpsertImageOutcome::UpdatedVisible{id,image_path:path.into(),need_ocr:ocr.is_empty()});
+                    return Ok(UpsertImageOutcome::UpdatedVisible{id,image_path:path.into(),need_ocr});
                 }
-                existing = Some((id, ocr.is_empty(), replace));
+                existing = Some((id, need_ocr, replace, masked));
             }
             Self::ensure_db_instance_id(&conn).map_err(migration_error)?;
             Self::db_instance_id(&conn)?
@@ -1568,12 +1610,11 @@ impl Storage {
             Some((bytes, ext)) => (std::borrow::Cow::Borrowed(bytes), ext),
             None => (std::borrow::Cow::Owned(crate::backup::encode_png_bytes(&dyn_img)?), "png"),
         };
-        let thumb = if width > 360 || height > 200 {
-            dyn_img.resize(360, 200, FilterType::Triangle)
+        let thumb_bytes = if existing.is_some_and(|(_, _, _, masked)| masked) {
+            None
         } else {
-            dyn_img
+            Some(crate::backup::encode_png_bytes(&scaled_thumbnail(dyn_img))?)
         };
-        let thumb_bytes = crate::backup::encode_png_bytes(&thumb)?;
         self.check_live_capture_generation(expected_generation)?;
         let mut staged = StagedImageFilesGuard {
             data_dir: self.data_dir(),
@@ -1592,19 +1633,23 @@ impl Storage {
         #[cfg(test)]
         tests::interrupt_image_stage(self, 1);
         self.check_live_capture_generation(expected_generation)?;
-        let thumb_path = staged.stage(&format!("{hash}_thumb.png"), &thumb_bytes, |_| false)?;
+        let thumb_str = match thumb_bytes {
+            Some(bytes) => staged.stage(&format!("{hash}_thumb.png"), &bytes, |_| false)?
+                .to_string_lossy().into_owned(),
+            None => String::new(),
+        };
         #[cfg(test)]
         tests::interrupt_image_stage(self, 2);
 
         let img_str = image_path.to_string_lossy().to_string();
-        let thumb_str = thumb_path.to_string_lossy().to_string();
         let preview = format!("图片 {width} × {height}");
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         self.check_live_capture_generation(expected_generation)?;
-        if let Some((id, needs_ocr, replace)) = existing {
+        if let Some((id, needs_ocr, replace, _)) = existing {
             let updated = conn.execute(
-                "UPDATE clips SET content=?1,image_path=?1,thumb_path=?2,updated_at=?3,deleted_at=0,hash_ver=2,
+                "UPDATE clips SET content=?1,image_path=?1,thumb_path=CASE WHEN is_sensitive=0 THEN ?2 ELSE thumb_path END,
+                    updated_at=?3,deleted_at=0,hash_ver=2,
                     source_app=CASE WHEN ?4 THEN ?5 ELSE source_app END,
                     source_exe=CASE WHEN ?4 AND (?6!='' OR source_app!=?5 COLLATE NOCASE) THEN ?6 ELSE source_exe END
                  WHERE id=?7 AND hash=?8 AND deleted_at != 1",
@@ -1644,7 +1689,7 @@ impl Storage {
     /// 后台 OCR 完成后回写识别文本，支持“以文搜图”
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn update_ocr_text(&self, id: i64, text: &str) -> Result<(), String> {
-        self.write_ocr(id, text, self.generation(), false)
+        self.write_ocr(id, text, self.generation(), false, true)
     }
 
     /// 持久化 OCR 识别结果；当策略为 `skip` 且自动 OCR 在未收藏/未备注的新截图中检出敏感凭据时，彻底移除该记录及托管图片文件并返回 `Ok(true)`。
@@ -1658,14 +1703,19 @@ impl Storage {
         if sensitive && policy == "skip" {
             let _files = self.file_gate.lock().map_err(migration_error)?;
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            if self.generation() != generation { return Err("旧数据目录的 OCR 任务已取消".into()); }
-            let row: Option<(String, String, bool)> = conn.query_row(
-                "SELECT image_path, thumb_path, pinned != 0 OR top_pinned != 0 OR trim(note) != '' OR group_id != 0 FROM clips WHERE id = ?1 AND deleted_at != 1 AND kind = 'image'",
+            if self.generation() != generation || self.pause.is_maintenance_paused() {
+                return Err("旧数据目录的 OCR 任务已取消".into());
+            }
+            let row: Option<(String, String, bool, bool)> = conn.query_row(
+                "SELECT image_path, thumb_path, pinned != 0 OR top_pinned != 0 OR trim(note) != '' OR group_id != 0,
+                 is_sensitive FROM clips WHERE id = ?1 AND deleted_at != 1 AND kind = 'image'",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             ).optional().map_err(migration_error)?;
             let tombstone_paths = match row {
-                Some((img, thumb, false)) if !manual => {
+                // 在途的自动 OCR 不得删除后来由用户主动遮罩的截图。
+                Some((_, _, _, true)) if !manual => return Ok(false),
+                Some((img, thumb, false, _)) if !manual => {
                     // 先打上不可撤销墓碑（deleted_at=1）并清空识别正文，确保界面瞬间隐藏且即使物理删除失败仍留在重试清理队列
                     conn.execute(
                         "UPDATE clips SET ocr_text = '', is_sensitive = 1, deleted_at = 1 WHERE id = ?1",
@@ -1678,6 +1728,7 @@ impl Storage {
                         "UPDATE clips SET ocr_text = '', is_sensitive = 1 WHERE id = ?1 AND deleted_at != 1",
                         [id],
                     ).map_err(migration_error)?;
+                    self.clear_masked_thumbnails(&conn, Some(id), Some(generation))?;
                     None
                 }
                 None => {
@@ -1695,17 +1746,24 @@ impl Storage {
             }
             return Ok(false);
         }
-        self.write_ocr(id, text, generation, sensitive)?;
+        self.write_ocr(id, text, generation, sensitive, manual)?;
         Ok(false)
     }
 
-    fn write_ocr(&self, id: i64, ocr_text: &str, generation: u64, mark_sensitive: bool) -> Result<(), String> {
+    fn write_ocr(&self, id: i64, ocr_text: &str, generation: u64, mark_sensitive: bool, manual: bool) -> Result<(), String> {
+        let _files = self.file_gate.lock().map_err(migration_error)?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        if self.generation()!=generation {return Err("旧数据目录的 OCR 任务已取消".into());}
-        conn.execute(
-            "UPDATE clips SET ocr_text = ?1, is_sensitive = CASE WHEN ?3 THEN 1 ELSE is_sensitive END WHERE id = ?2 AND deleted_at != 1",
-            params![ocr_text.trim(), id, mark_sensitive],
+        if self.generation() != generation || self.pause.is_maintenance_paused() {
+            return Err("旧数据目录的 OCR 任务已取消".into());
+        }
+        let changed = conn.execute(
+            "UPDATE clips SET ocr_text = ?1, is_sensitive = CASE WHEN ?3 THEN 1 ELSE is_sensitive END
+             WHERE id = ?2 AND deleted_at != 1 AND (?4 OR is_sensitive = 0)",
+            params![ocr_text.trim(), id, mark_sensitive, manual],
         ).map_err(migration_error)?;
+        if mark_sensitive && changed != 0 {
+            self.clear_masked_thumbnails(&conn, Some(id), Some(generation))?;
+        }
         Ok(())
     }
 
@@ -1840,6 +1898,63 @@ impl Storage {
             .map_err(|e| e.to_string())?;
 
         Ok(rows.next().and_then(Result::ok))
+    }
+
+    pub fn set_item_sensitive(&self, id: i64, sensitive: bool) -> Result<(), String> {
+        self.set_item_sensitive_at_generation(id, sensitive, self.generation())
+    }
+
+    pub fn set_item_sensitive_at_generation(&self, id: i64, sensitive: bool, generation: u64) -> Result<(), String> {
+        let _files = self.file_gate.lock().map_err(migration_error)?;
+        let conn = self.conn.lock().map_err(migration_error)?;
+        if self.generation() != generation || self.pause.is_maintenance_paused() {
+            return Err("数据目录正在维护或已切换，请重试".into());
+        }
+        // 先提交遮罩，缓存被占用时也不能回退为明文。
+        let has_thumb: bool = conn.query_row(
+            "UPDATE clips SET is_sensitive=?1 WHERE id=?2 AND deleted_at=0 RETURNING thumb_path!=''",
+            params![sensitive, id], |row| row.get(0),
+        ).optional().map_err(migration_error)?.ok_or("记录已不存在")?;
+        if sensitive && has_thumb {
+            self.clear_masked_thumbnails(&conn, Some(id), Some(generation))?;
+        }
+        Ok(())
+    }
+
+    // 仅供初次打开或持锁恢复后的维护阶段使用，缓存占用不能阻止打开数据。
+    pub(crate) fn retry_masked_thumbnail_cleanup(&self, conn: &Connection) {
+        if self.clear_masked_thumbnails(conn, None, None).is_err() {
+            crate::diagnostics::event("storage", "cleanup", "busy", 1);
+        }
+    }
+
+    // 持有 file_gate 和 conn。先解除缩略图引用，再检查原图和其它记录的引用。
+    // 文件占用时只回滚缓存路径，重启可据此重试；不可撤销墓碑交由专用清理流程处理。
+    fn clear_masked_thumbnails(&self, conn: &Connection, id: Option<i64>, generation: Option<u64>) -> Result<(), String> {
+        let tx = conn.unchecked_transaction().map_err(migration_error)?;
+        let thumbs = {
+            let sql = if id.is_some() {
+                "SELECT id,thumb_path FROM clips WHERE id=?1 AND is_sensitive!=0 AND deleted_at!=1 AND thumb_path!=''"
+            } else {
+                "SELECT id,thumb_path FROM clips WHERE ?1 IS NULL AND is_sensitive!=0 AND deleted_at!=1 AND thumb_path!=''"
+            };
+            let mut stmt = tx.prepare(sql).map_err(migration_error)?;
+            let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(migration_error)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(migration_error)?
+        };
+        if thumbs.is_empty() { return Ok(()); }
+        for (clip, _) in &thumbs {
+            tx.execute("UPDATE clips SET thumb_path='' WHERE id=?1", [clip]).map_err(migration_error)?;
+        }
+        let refs = ImageReferences::load(&tx, &self.data_dir())?;
+        for (_, path) in thumbs {
+            if path.to_ascii_lowercase().ends_with("_thumb.png") {
+                self.remove_managed_file_checked(&path, None, generation, &refs)
+                    .map_err(|e| format!("已遮罩，缩略图清理失败，重启后重试：{e}"))?;
+            }
+        }
+        tx.commit().map_err(migration_error)
     }
 
     /// 切换收藏状态
@@ -2068,7 +2183,7 @@ impl Storage {
             if let (Some(first), None) = (lines.next(), lines.next()) {
                 let first = first.trim();
                 let p = PathBuf::from(first);
-                if crate::fs_guard::is_unc_like(&p)
+                if !p.is_absolute() || crate::fs_guard::is_unc_like(&p)
                     || p.components().any(|c| matches!(c, Component::ParentDir))
                 {
                     return None;
@@ -2088,6 +2203,31 @@ impl Storage {
         None
     }
 
+    // 只校验图片身份，不重复取出可能含有敏感信息的 OCR 和备注。
+    fn check_thumb_source(conn: &Connection, item: &ClipItem) -> Option<()> {
+        conn.query_row(
+            "SELECT 1 FROM clips WHERE id=?1 AND deleted_at=0 AND kind=?2 AND is_sensitive=?3
+             AND hash=?4 AND hash_ver=?5 AND image_path=?6 AND (kind='image' OR content=?7)",
+            params![item.id, item.kind, item.is_sensitive, item.hash, item.hash_ver, item.image_path, item.content],
+            |_| Ok(()),
+        ).ok()
+    }
+
+    /// 仅供用户主动揭示一条记录时调用。直接从受信原图生成内存缩略图，不接触磁盘缓存。
+    pub fn reveal_thumb_at_generation(&self, item: &ClipItem, generation: u64) -> Option<image::RgbaImage> {
+        let check = || {
+            let _files = self.file_gate.lock().ok()?;
+            if self.pause.is_maintenance_paused() || self.generation() != generation { return None; }
+            let conn = self.conn.lock().ok()?;
+            Self::check_thumb_source(&conn, item)
+        };
+        check()?;
+        let path = self.resolve_image_source_path(item)?;
+        let thumb = scaled_thumbnail(decode_image_bounded(&path)?).into_rgba8();
+        check()?;
+        Some(thumb)
+    }
+
     /// 按需为缺少缩略图的图片记录（含 EcoPaste 旧图及单张图片文件记录）懒生成缩略图并缓存路径
     #[cfg(test)]
     pub fn ensure_thumb_for_item(&self, item: &ClipItem) -> Option<PathBuf> {
@@ -2095,7 +2235,8 @@ impl Storage {
     }
 
     pub fn ensure_thumb_at_generation(&self, item: &ClipItem, generation: u64) -> Option<PathBuf> {
-        if self.generation() != generation || self.pause.is_maintenance_paused() { return None; }
+        let files = self.file_gate.lock().ok()?;
+        if item.is_sensitive || self.generation() != generation || self.pause.is_maintenance_paused() { return None; }
         let current = self.get_by_id(item.id).ok()??;
         if !thumb_content_matches(item, &current) { return None; }
         let root = self.data_dir();
@@ -2107,39 +2248,34 @@ impl Storage {
                 return Some(p);
             }
         }
-        let src = self.resolve_image_source_path(&current)?;
         // 外部图片解码不持有 file_gate，避免慢磁盘或大图阻塞采集与敏感擦除。
-        let dyn_img = decode_image_bounded(&src)?;
-        let src_str = src.to_string_lossy().to_string();
-        let hash = Self::sha256_hex(src_str.as_bytes());
-        let thumb_fname = format!("th_{hash}_thumb.png");
-        let thumb = if dyn_img.width() > 360 || dyn_img.height() > 200 {
-            dyn_img.resize(360, 200, FilterType::Triangle)
-        } else {
-            dyn_img
-        };
+        drop(files);
+        let src = self.resolve_image_source_path(&current)?;
+        let thumb = scaled_thumbnail(decode_image_bounded(&src)?);
+        self.cache_thumbnail(&current, generation, &src, &thumb)
+    }
+
+    fn cache_thumbnail(&self, current: &ClipItem, generation: u64, src: &Path, thumb: &image::DynamicImage) -> Option<PathBuf> {
         let _files = self.file_gate.lock().ok()?;
-        if self.generation() != generation || self.pause.is_maintenance_paused() { return None; }
+        if current.is_sensitive || self.generation() != generation || self.pause.is_maintenance_paused() { return None; }
         let conn = self.conn.lock().ok()?;
-        let live: Option<(String, String)> = conn.query_row(
-            "SELECT content, image_path FROM clips WHERE id = ?1 AND deleted_at = 0",
-            [item.id], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional().ok()?;
-        let (live_content, live_image) = live?;
-        if live_content != current.content || live_image != current.image_path { return None; }
+        // 解码期间用户可能点了遮罩。核对当前行后再写入，直至更新完成均持有同一把文件锁。
+        Self::check_thumb_source(&conn, current)?;
+        let hash = Self::sha256_hex(src.to_string_lossy().as_bytes());
+        let thumb_fname = format!("th_{hash}_thumb.png");
         let managed_images = self.data_dir().join("images");
         let thumb_path = crate::backup::encode_png_to_managed_asset(
             &managed_images,
             &thumb_fname,
             true,
-            &thumb,
+            thumb,
         )
         .ok()?;
         let thumb_str = thumb_path.to_string_lossy().to_string();
-        let _ = conn.execute(
-            "UPDATE clips SET thumb_path = ?1 WHERE id = ?2 AND deleted_at = 0",
-            params![thumb_str, item.id],
-        );
+        conn.execute(
+            "UPDATE clips SET thumb_path=?1 WHERE id=?2 AND deleted_at=0 AND is_sensitive=0",
+            params![thumb_str, current.id],
+        ).ok()?;
         Some(thumb_path)
     }
 
@@ -2524,6 +2660,7 @@ impl Storage {
         }
         tx.commit().map_err(|e| e.to_string())?;
         staged.commit();
+        self.clear_masked_thumbnails(&conn, None, Some(gen_before))?;
         let trust_res = if self.generation() == gen_before && !self.is_degraded_fallback() {
             Self::try_register_trusted_ecopaste_root(root, self.paths.config_dir.as_deref())
                 .map_err(|e| format!("历史已导入，但保存 EcoPaste 资源信任记录失败：{e}"))
@@ -3829,6 +3966,170 @@ pub mod tests {
                     && normalize_cjk_ocr_spaces(text).to_lowercase().contains(&key.to_lowercase())));
             }
         }
+    }
+
+    #[test]
+    fn privacy_settings_roundtrip_and_normalize_invalid_badges() {
+        let store = fixture();
+        let mut settings = store.load_settings();
+        assert_eq!(settings.shortcut_badges, "hide");
+        assert!(!settings.privacy_mode && !settings.prevent_capture);
+        settings.privacy_mode = true;
+        settings.prevent_capture = true;
+        for mode in ["hide", "hold_ctrl", "always"] {
+            settings.shortcut_badges = mode.into();
+            store.save_settings(&settings).unwrap();
+            let loaded = store.load_settings();
+            assert_eq!(loaded.shortcut_badges, mode);
+            assert!(loaded.privacy_mode && loaded.prevent_capture);
+        }
+        settings.shortcut_badges = "unknown".into();
+        store.save_settings(&settings).unwrap();
+        let root = store.data_dir();
+        drop(store);
+        let reopened = Storage::open_at(root).unwrap();
+        let loaded = reopened.load_settings();
+        assert_eq!(loaded.shortcut_badges, "hide");
+        assert!(loaded.privacy_mode && loaded.prevent_capture);
+        assert_eq!(reopened.conn.lock().unwrap().query_row(
+            "SELECT value FROM settings WHERE key='shortcut_badges'", [], |r| r.get::<_,String>(0),
+        ).unwrap(), "hide");
+        let mut invalid = loaded;
+        Storage::apply_setting_kv(&mut invalid, "shortcut_badges", "show".into());
+        Storage::apply_setting_kv(&mut invalid, "privacy_mode", "0".into());
+        Storage::apply_setting_kv(&mut invalid, "prevent_capture", "unexpected".into());
+        assert_eq!(invalid.shortcut_badges, "hide");
+        assert!(!invalid.privacy_mode && !invalid.prevent_capture);
+    }
+
+    #[test]
+    fn manual_mask_survives_dedup_restart_and_rejects_stale_changes() {
+        let store = fixture();
+        let id = store.upsert_text("1925438", "test").unwrap();
+        store.set_item_sensitive(id, true).unwrap();
+        assert_eq!(store.upsert_text_full("1925438", "another", "", Some(b"<p>1925438</p>"), None, false).unwrap(), id);
+        let root = store.data_dir();
+        drop(store);
+        let store = Storage::open_at(root).unwrap();
+        assert!(store.get_by_id(id).unwrap().unwrap().is_sensitive);
+        assert!(store.set_item_sensitive_at_generation(id, false, store.generation() + 1).is_err());
+        store.pause.maintenance_paused.store(true, Ordering::Release);
+        assert!(store.set_item_sensitive(id, false).is_err());
+        store.pause.maintenance_paused.store(false, Ordering::Release);
+        assert!(store.get_by_id(id).unwrap().unwrap().is_sensitive);
+        store.set_item_sensitive(id, false).unwrap();
+        assert!(!store.get_by_id(id).unwrap().unwrap().is_sensitive);
+        store.soft_delete(id).unwrap();
+        assert!(store.set_item_sensitive(id, true).is_err());
+    }
+
+    #[test]
+    fn masked_image_reveal_and_duplicate_repair_do_not_cache_or_queue_ocr() {
+        let store = fixture();
+        let generation = store.generation();
+        let pixels = [15, 20, 30, 255].repeat(720 * 200);
+        let copy = || store.upsert_image(&pixels, None, 720, 200, "test").unwrap();
+        let (id, original, _) = copy();
+        let stale = store.get_by_id(id).unwrap().unwrap();
+        let thumbnail = Path::new(&stale.thumb_path);
+        let decoded = decode_image_bounded(&original).unwrap();
+        assert!(thumbnail.is_file());
+        store.set_item_sensitive(id, true).unwrap();
+        assert!(!thumbnail.exists() && original.is_file());
+        assert!(store.ensure_thumb_for_item(&stale).is_none());
+        // 模拟缩略图刚解码、遮罩已生效、旧任务才尝试提交的顺序。
+        assert!(store.cache_thumbnail(&stale, generation, &original, &decoded).is_none());
+        for repair in [false, true] {
+            if repair { fs::remove_file(&original).unwrap(); }
+            let (again, path, needs_ocr) = copy();
+            assert_eq!(again, id);
+            assert!(path.is_file() && !needs_ocr);
+            let masked = store.get_by_id(id).unwrap().unwrap();
+            assert!(masked.is_sensitive && masked.thumb_path.is_empty());
+            assert!(store.ensure_thumb_for_item(&masked).is_none());
+            assert!(store.reveal_thumb_at_generation(&masked, generation + 1).is_none());
+            let revealed = store.reveal_thumb_at_generation(&masked, generation).unwrap();
+            assert_eq!(revealed.dimensions(), (360, 100));
+            assert_eq!(fs::read_dir(store.data_dir().join("images")).unwrap().count(), 1);
+        }
+        let masked = store.get_by_id(id).unwrap().unwrap();
+        store.set_item_sensitive(id, false).unwrap();
+        assert!(store.reveal_thumb_at_generation(&masked, generation).is_none());
+        let normal = store.get_by_id(id).unwrap().unwrap();
+        assert!(store.ensure_thumb_for_item(&normal).unwrap().is_file());
+    }
+
+    #[test]
+    fn masking_a_file_keeps_the_source_and_ignores_forged_thumbnail_paths() {
+        let store = fixture();
+        let source = store.data_dir().join("private.png");
+        image::RgbaImage::new(32, 32).save(&source).unwrap();
+        let copy = || store.upsert_files(&[source.to_string_lossy().into_owned()], "test").unwrap();
+        let id = copy();
+        let thumb = store.ensure_thumb_for_item(&store.get_by_id(id).unwrap().unwrap()).unwrap();
+        store.set_item_sensitive(id, true).unwrap();
+        let masked = store.get_by_id(copy()).unwrap().unwrap();
+        assert!(masked.is_sensitive && masked.thumb_path.is_empty());
+        assert_eq!(store.reveal_thumb_at_generation(&masked, store.generation()).unwrap().dimensions(), (32, 32));
+        assert!(!thumb.exists() && source.is_file());
+        let (other, original, _) = store.upsert_image(&[4, 3, 2, 255], None, 1, 1, "test").unwrap();
+        let shared = PathBuf::from(store.get_by_id(other).unwrap().unwrap().thumb_path);
+        let foreign = store.data_dir().join(format!("{}_thumb.png", "f".repeat(64)));
+        fs::write(&foreign, b"private").unwrap();
+        for path in [original, shared, foreign] {
+            store.conn.lock().unwrap().execute(
+                "UPDATE clips SET thumb_path=?1 WHERE id=?2", params![path.to_string_lossy(), id],
+            ).unwrap();
+            store.set_item_sensitive(id, true).unwrap();
+            assert!(path.is_file());
+            assert!(store.get_by_id(id).unwrap().unwrap().thumb_path.is_empty());
+        }
+    }
+
+    #[test]
+    fn locked_cache_retries_after_restart_without_unmasking() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let store = fixture();
+        let (id, original, _) = store.upsert_image(&[4, 5, 6, 255], None, 1, 1, "test").unwrap();
+        let row = store.get_by_id(id).unwrap().unwrap();
+        let guard = fs::OpenOptions::new().read(true).share_mode(1).open(&row.thumb_path).unwrap();
+        assert!(store.set_item_sensitive(id, true).is_err());
+        assert!(store.get_by_id(id).unwrap().unwrap().is_sensitive);
+        assert!(store.ensure_thumb_for_item(&row).is_none());
+        let root = store.data_dir();
+        drop(guard);
+        drop(store);
+        let store = Storage::open_at(root).unwrap();
+        let masked = store.get_by_id(id).unwrap().unwrap();
+        assert!(masked.is_sensitive && masked.thumb_path.is_empty());
+        assert!(original.is_file() && !Path::new(&row.thumb_path).exists());
+    }
+
+    #[test]
+    fn masked_image_ignores_late_automatic_ocr_and_new_secret_ocr_removes_cache() {
+        let store = fixture();
+        let (id, original, _) = store.upsert_image(&[2, 3, 4, 255], None, 1, 1, "test").unwrap();
+        let thumb = store.get_by_id(id).unwrap().unwrap().thumb_path;
+        let write = |policy, manual, sensitive| {
+            let mut text = "late OCR".to_owned();
+            store.store_ocr_result_classified(id, &mut text, store.generation(), policy, manual, sensitive).unwrap()
+        };
+        assert!(!write("mask", false, true));
+        assert!(!Path::new(&thumb).exists());
+        let masked = store.get_by_id(id).unwrap().unwrap();
+        assert!(masked.is_sensitive && masked.thumb_path.is_empty());
+        assert_eq!(masked.ocr_text, "late OCR");
+        store.update_ocr_text(id, "manual").unwrap();
+        assert!(!write("off", false, false));
+        assert!(!write("skip", false, true));
+        assert_eq!(store.get_by_id(id).unwrap().unwrap().ocr_text, "manual");
+        assert!(original.is_file());
+        store.set_item_sensitive(id, false).unwrap();
+        let thumb = store.ensure_thumb_for_item(&store.get_by_id(id).unwrap().unwrap()).unwrap();
+        assert!(!write("skip", true, true));
+        assert!(!thumb.exists() && original.is_file());
+        let masked = store.get_by_id(id).unwrap().unwrap();
+        assert!(masked.is_sensitive && masked.ocr_text.is_empty() && masked.thumb_path.is_empty());
     }
 
     #[test]
