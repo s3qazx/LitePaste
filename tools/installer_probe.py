@@ -18,10 +18,12 @@ import win32process as proc
 import win32service
 import win32ui
 
+from verify_bundle import is_release_dir
+
 
 def launch(setup):
     project = Path(__file__).resolve().parents[1]
-    if setup.parent != project / "dist" or not setup.name.endswith("-setup.exe"):
+    if not is_release_dir(setup.parent) or not setup.name.endswith("-setup.exe"):
         raise ValueError("请选择 dist 中的本地安装包")
     sums = setup.with_name(setup.name.removesuffix("-setup.exe") + ".sha256")
     digest = hashlib.sha256(setup.read_bytes()).hexdigest()

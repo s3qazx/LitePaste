@@ -32,9 +32,8 @@ pub enum Mode {
 
 #[derive(Clone)]
 pub enum PreviewMsg {
-    Loaded(u64, Result<Option<Arc<Document>>, String>),
-    Updated(u64, u64, Result<(bool, String, String), String>),
-    Reveal,
+    Loaded(u64, Result<Arc<Document>, String>),
+    Updated(u64, u64, Result<(String, String), String>),
     Mode(Mode),
     CloseDrawer,
     Zoom(Option<f32>),
@@ -65,8 +64,6 @@ pub struct Preview {
     revision: u64,
     refresh: u64,
     generation: u64,
-    locked: bool,
-    revealing: bool,
     doc: Option<Arc<Document>>,
     failure: Option<String>,
     mode: Mode,
@@ -128,25 +125,6 @@ impl Preview {
 
 impl App {
     pub fn preview_clip(&mut self, id: i64) -> Task<Msg> {
-        self.load_preview(id, false)
-    }
-
-    pub fn relock_preview(&mut self) {
-        let p = &mut self.preview;
-        if let Some(id) = p.id {
-            if self.cfg.privacy_mode
-                || p.revealing
-                || p.doc.as_ref().is_some_and(|d| d.item.is_sensitive)
-            {
-                p.clear();
-                p.id = Some(id);
-                p.generation = self.list_generation;
-                p.locked = true;
-            }
-        }
-    }
-
-    fn load_preview(&mut self, id: i64, reveal: bool) -> Task<Msg> {
         self.preview.clear();
         let generation = self.list_generation;
         if !data::current(&self.storage, generation) {
@@ -155,16 +133,10 @@ impl App {
         let p = &mut self.preview;
         p.id = Some(id);
         p.generation = generation;
-        let shield = self.cfg.privacy_mode;
-        if (shield && !reveal) || self.changing_mask == Some(id) {
-            p.locked = true;
-            return Task::none();
-        }
-        p.revealing = reveal;
         let revision = p.revision;
         let storage = self.storage.clone();
         Task::perform(
-            async move { data::load(storage, generation, id, reveal, shield) },
+            async move { data::load(storage, generation, id) },
             move |result| Msg::Preview(PreviewMsg::Loaded(revision, result)),
         )
     }
@@ -193,20 +165,15 @@ impl App {
             return Task::none();
         }
         let (revision, refresh, generation) = (p.revision, p.refresh, p.generation);
-        let revealed = p.doc.as_ref().is_some_and(|d| d.item.is_sensitive);
         let storage = self.storage.clone();
         Task::perform(
             async move {
                 let _guard = data::guard(&storage, generation)?;
                 let mut clip = storage.get_by_id(id)?.ok_or("记录已不存在")?;
-                if clip.is_sensitive && !revealed {
-                    crate::privacy::redact(&mut clip, false);
-                    return Ok((true, String::new(), String::new()));
-                }
                 let note = std::mem::take(&mut clip.note);
                 let ocr = std::mem::take(&mut clip.ocr_text);
-                crate::privacy::redact(&mut clip, false);
-                Ok((clip.is_sensitive, note, ocr))
+                crate::privacy::redact(&mut clip);
+                Ok((note, ocr))
             },
             move |result| Msg::Preview(PreviewMsg::Updated(revision, refresh, result)),
         )
@@ -230,32 +197,21 @@ impl App {
         }
         match msg {
             Loaded(rev, result) if rev == p.revision => match result {
-                // 图片解码时 OCR 可能刚把该条标为敏感或移除，先重新读库再展示。
-                Ok(Some(doc)) if p.refresh != 0 => {
-                    return Ok(self.load_preview(id, doc.item.is_sensitive))
-                }
-                Ok(Some(doc)) => p.install(doc),
-                Ok(None) => p.locked = true,
+                // 图片解码期间备注或 OCR 结果可能变化，先重新读库再展示。
+                Ok(_) if p.refresh != 0 => return Ok(self.preview_clip(id)),
+                Ok(doc) => p.install(doc),
                 Err(error) => p.failure = Some(error),
             },
             Updated(rev, req, result) if rev == p.revision && req == p.refresh => {
-                let Ok((sensitive, note, ocr)) = result else {
+                let Ok((note, ocr)) = result else {
                     return Ok(self.preview_clip(id));
                 };
-                if sensitive && p.doc.as_ref().is_some_and(|d| !d.item.is_sensitive) {
-                    return Ok(self.preview_clip(id));
-                }
                 p.note = note;
                 if p.ocr_text != ocr {
                     p.editor = text_editor::Content::with_text(&ocr);
                     p.ocr_text = ocr;
                     p.drawer = true;
                 }
-            }
-            Reveal => {
-                let reveal = p.locked;
-                self.clear_reveal();
-                return Ok(self.load_preview(id, reveal));
             }
             Mode(mode) => p.show_mode(mode),
             CloseDrawer => p.drawer = !p.drawer,
@@ -392,14 +348,6 @@ impl App {
             ]
             .spacing(8)
             .align_y(Center);
-            if doc.item.is_sensitive {
-                heading = heading.push(tool(
-                    "lock",
-                    "隐藏敏感内容",
-                    Msg::Preview(PreviewMsg::Reveal),
-                    true,
-                ));
-            }
             if matches!(doc.item.sub_kind.as_str(), "url" | "email" | "path") {
                 heading = heading.push(tool("external", "打开或定位", Msg::External(id), false));
             }
@@ -410,19 +358,6 @@ impl App {
                 Viewer::Text(data) => p.text(id, data, self.theme() == Theme::Dark),
             };
             base = base.push(heading).push(body).push(p.notes());
-        } else if p.locked {
-            base = base.push(
-                container(
-                    column![
-                        accent_icon("lock", 26.0),
-                        text("隐私内容已遮罩").size(16),
-                        action("显示内容", Msg::Preview(PreviewMsg::Reveal), true),
-                    ]
-                    .align_x(Center)
-                    .spacing(14),
-                )
-                .center(Fill),
-            );
         } else {
             base = base.push(
                 container(text(p.failure.as_deref().unwrap_or("正在加载预览…")).size(14))
@@ -1061,11 +996,10 @@ mod tests {
             .storage
             .upsert_text_full("模拟私密内容", "测试", "", None, None, true)
             .unwrap();
+        app.storage.update_note(id, "只在列表显示").unwrap();
         let task = app.preview_clip(id);
         drive(&mut app, task);
-        assert!(app.preview.locked && !app.preview.ready());
-        assert!(app.preview.editor.is_empty());
-        click(&mut app, "显示内容");
+        assert!(app.preview.ready());
         assert_eq!(app.preview.editor.text(), "模拟私密内容");
         let lock = app.update(Msg::Locked);
         drive(&mut app, lock);

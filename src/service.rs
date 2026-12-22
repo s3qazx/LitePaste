@@ -197,32 +197,36 @@ fn store_snapshot(
             source_app,
             source_exe,
         } => {
-            let sensitive = settings.secret_policy != "off"
-                && secrets::contains_secret_in_payload(&text, html.as_deref(), rtf.as_deref());
-            if sensitive && settings.secret_policy == "skip" {
+            if settings.secret_policy == "skip"
+                && secrets::contains_secret_in_payload(&text, html.as_deref(), rtf.as_deref())
+            {
                 return Ok(false);
             }
-            storage.upsert_text_full_at_generation(
-                &text,
-                &source_app,
-                &source_exe,
-                html.as_deref(),
-                rtf.as_deref(),
-                sensitive,
-                Some(generation),
-            )?;
+            return storage
+                .upsert_text_full_at_generation(
+                    &text,
+                    &source_app,
+                    &source_exe,
+                    html.as_deref(),
+                    rtf.as_deref(),
+                    false,
+                    Some(generation),
+                )
+                .map(|id| id.is_some());
         }
         ClipboardSnapshot::Files {
             paths,
             source_app,
             source_exe,
         } => {
-            storage.upsert_files_with_exe_at_generation(
-                &paths,
-                &source_app,
-                &source_exe,
-                Some(generation),
-            )?;
+            return storage
+                .upsert_files_with_exe_at_generation(
+                    &paths,
+                    &source_app,
+                    &source_exe,
+                    Some(generation),
+                )
+                .map(|id| id.is_some());
         }
         ClipboardSnapshot::Image {
             rgba,
@@ -235,6 +239,12 @@ fn store_snapshot(
             source_exe,
             ..
         } => {
+            // 标记覆盖写回后用户已删除或清空原记录的情况。
+            if trust != clipboard::SourceTrust::Authoritative
+                && clipboard::check_clip_writeback(&hash).is_some()
+            {
+                return Ok(false);
+            }
             match storage.upsert_image_snapshot_at_generation(
                 rgba,
                 raw_original
@@ -315,20 +325,30 @@ pub fn write_clip(storage: &Storage, id: i64, plain: bool, touch: bool) -> Resul
     if generation != storage.generation() || win_hooks::is_maintenance_paused() {
         return Err("数据目录正在切换，请稍后重试".into());
     }
-    match data {
-        Payload::Text(text) => clipboard::write_text_to_clipboard(&text),
+    let seq = match &data {
+        Payload::Text(text) => clipboard::write_text_to_clipboard(text),
         Payload::Rich(text, html, rtf) => clipboard::write_rich_text_to_clipboard(
-            &text,
+            text,
             (!html.is_empty()).then_some(html.as_slice()),
             (!rtf.is_empty()).then_some(rtf.as_slice()),
         ),
-        Payload::Files(paths) => clipboard::write_files_to_clipboard(&paths),
-        Payload::Image(path, hash) => {
-            let seq = clipboard::write_image_file_to_clipboard(&path)?;
-            clipboard::record_image_writeback(&hash, touch);
-            Ok(seq)
+        Payload::Files(paths) => clipboard::write_files_to_clipboard(paths),
+        Payload::Image(path, _) => clipboard::write_image_file_to_clipboard(path),
+    }?;
+    record_writeback(&data, touch);
+    Ok(seq)
+}
+
+fn record_writeback(data: &Payload, touch: bool) {
+    // 纯文本粘贴可能来自 OCR 或文件路径，必须按实际写入的内容计算。
+    let hash = match data {
+        Payload::Text(text) | Payload::Rich(text, ..) => {
+            Storage::compute_kind_content_hash("text", text)
         }
-    }
+        Payload::Files(paths) => Storage::compute_kind_content_hash("files", &paths.join("\n")),
+        Payload::Image(_, hash) => hash.clone(),
+    };
+    clipboard::record_clip_writeback(&hash, touch);
 }
 
 #[cfg(test)]
@@ -381,9 +401,10 @@ mod tests {
             .query_filtered("all", "text", 0, "updated", "", "", 1)
             .unwrap();
         assert_eq!(count, 1);
-        assert!(rows[0].is_sensitive);
+        assert!(!rows[0].is_sensitive);
         assert!(rows[0].content.is_empty());
         let id = rows[0].id;
+        storage.update_note(id, "生产数据库密码").unwrap();
         assert!(
             matches!(payload(&storage, id, true).unwrap(), Payload::Text(value) if value == text)
         );
@@ -391,6 +412,81 @@ mod tests {
             Payload::Rich(value, h, r) if value == text && h.as_slice() == html && r.as_slice() == rtf));
         storage.soft_delete(id).unwrap();
         assert!(payload(&storage, id, false).is_err());
+    }
+
+    #[test]
+    fn writebacks_are_marked_by_actual_payload_and_relays_cannot_trigger_sound_or_ocr() {
+        let store = fixture("all-writebacks");
+        let content = "a pasted line";
+        let rich = "rich pasted line";
+        let files = vec![r"D:\Docs\pasted.pdf".to_owned()];
+        let image = [61, 33, 100, 255];
+        let image_hash = clipboard::compute_static_rgba_hash(1, 1, &image);
+        let generation = store.generation();
+        let ids = [
+            store.upsert_text(content, "Original").unwrap(),
+            store
+                .upsert_text_full(rich, "Original", "", Some(b"<p>R</p>"), None, false)
+                .unwrap(),
+            store.upsert_files(&files, "Original").unwrap(),
+            store
+                .upsert_image(&image, None, 1, 1, "Original")
+                .unwrap()
+                .0,
+        ];
+        for id in ids {
+            store.update_note(id, "only the label").unwrap();
+            let original = store.get_by_id(id).unwrap().unwrap();
+            record_writeback(&payload(&store, id, false).unwrap(), false);
+            assert_eq!(clipboard::check_clip_writeback(&original.hash), Some(false));
+        }
+        let text_echo = |value: &str| ClipboardSnapshot::Text {
+            text: value.into(),
+            html: None,
+            rtf: None,
+            source_app: "SyncClipboard.exe".into(),
+            source_exe: String::new(),
+        };
+        let echoes = [
+            text_echo(content),
+            text_echo(rich),
+            ClipboardSnapshot::Files {
+                paths: files.clone(),
+                source_app: "GameViewer.exe".into(),
+                source_exe: String::new(),
+            },
+            ClipboardSnapshot::Image {
+                rgba: image.to_vec(),
+                width: 1,
+                height: 1,
+                raw_original: None,
+                is_animated: false,
+                hash: image_hash,
+                trust: clipboard::SourceTrust::Relay,
+                source_app: "wetype_server.exe".into(),
+                source_exe: String::new(),
+            },
+        ];
+        let store_echo = |snapshot| {
+            store_snapshot(
+                &store,
+                &AppSettings::default(),
+                generation,
+                snapshot,
+                |_, _| panic!(),
+            )
+            .unwrap()
+        };
+        for snapshot in echoes {
+            assert!(!store_echo(snapshot));
+        }
+        for id in ids {
+            assert_eq!(store.get_by_id(id).unwrap().unwrap().source_app, "Original");
+        }
+        // 以纯文本粘贴文件列表时，返回的文本回声没有对应的 text 行。
+        record_writeback(&payload(&store, ids[2], true).unwrap(), true);
+        assert!(!store_echo(text_echo(&files[0])));
+        assert_eq!(store.total_count(), 4);
     }
 
     #[test]
@@ -469,6 +565,7 @@ mod tests {
         )
         .unwrap());
         let (id, path) = queued.unwrap();
+        storage.update_note(id, "图片备注").unwrap();
         assert!(path.is_file());
         assert!(
             matches!(payload(&storage, id, false).unwrap(), Payload::Image(original, _) if original == path)

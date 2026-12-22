@@ -73,20 +73,6 @@ fn header(app: &App) -> Element<'_, Msg> {
         logo(),
         input,
         tool(
-            if app.cfg.privacy_mode {
-                "eye-off"
-            } else {
-                "eye"
-            },
-            if app.cfg.privacy_mode {
-                "关闭全局隐私遮罩"
-            } else {
-                "开启全局隐私遮罩 (防窥模式)"
-            },
-            Msg::TogglePrivacy,
-            app.cfg.privacy_mode
-        ),
-        tool(
             if app.paused { "play" } else { "pause" },
             if app.paused {
                 "继续采集"
@@ -331,35 +317,51 @@ mod tests {
     }
 
     #[test]
-    fn global_shield_short_circuits_old_layout_and_uses_safe_placeholders() {
-        let mut app = sample("popup-shield-ui");
+    fn header_ends_with_capture_pin_and_settings() {
+        let mut app = sample("popup-controls");
         app.size = Size::new(360., 600.);
         let mut ui = Simulator::with_size(iced::Settings::default(), app.size, app.popup());
-        ui.point_at(Point::new(244., 22.));
-        ui.simulate(iced_test::simulator::click());
+        for x in [275., 306., 337.] {
+            ui.point_at(Point::new(x, 22.));
+            ui.simulate(iced_test::simulator::click());
+        }
         assert!(matches!(
             ui.into_messages().collect::<Vec<_>>().as_slice(),
-            [Msg::TogglePrivacy]
+            [Msg::Pause, Msg::Pin, Msg::Open(Page::Settings)]
         ));
-        app.cfg.privacy_mode = true;
-        let original = &app.history.items[0].preview;
+    }
+
+    #[test]
+    fn notes_replace_both_text_and_cached_images_even_during_layout_refresh() {
+        let mut app = sample("popup-note-ui");
+        app.size = Size::new(360., 600.);
+        let original = app.history.items[0].preview.clone();
+        app.history.items[0].note = "生产数据库密码".into();
+        let photo = app
+            .history
+            .items
+            .iter_mut()
+            .find(|i| i.kind == "image")
+            .unwrap();
+        assert!(app.thumbs.contains_key(&photo.id));
+        photo.note = "周六日出参考图".into();
         let mut stale = Simulator::with_size(iced::Settings::default(), app.size, app.popup());
         assert!(stale.find(original.as_str()).is_err());
         drop(stale);
         for compact in [false, true] {
             app.cfg.card_density = if compact { "compact" } else { "comfortable" }.into();
             app.cfg.theme_mode = if compact { "dark" } else { "light" }.into();
-            app.layout = crate::Layout::masked(&app.history.items, compact);
+            app.layout = crate::Layout::new(&app.history.items, "", compact);
             let mut ui = Simulator::with_size(iced::Settings::default(), app.size, app.popup());
             assert!(ui.find(original.as_str()).is_err());
-            assert!(ui.find("隐私已遮罩").is_ok());
-            assert!(ui.find("图片已隐私遮罩 · 点击显示").is_ok());
+            assert!(ui.find("生产数据库密码").is_ok());
+            assert!(ui.find("周六日出参考图").is_ok());
             assert!(ui.find("微信").is_ok());
             assert!(ui.find("旅行").is_ok());
             let name = if compact {
-                "popup-shield-dark"
+                "popup-note-ui-dark"
             } else {
-                "popup-shield-ui"
+                "popup-note-ui"
             };
             capture(&app, name, app.size, app.popup());
         }

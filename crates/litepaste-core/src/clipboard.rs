@@ -28,7 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// 内部回填剪贴板时的防自触发标记
-static WRITEBACK: Mutex<WritebackGuard> = Mutex::new(WritebackGuard { entries: Vec::new(), image_echoes: Vec::new() });
+static WRITEBACK: Mutex<WritebackGuard> = Mutex::new(WritebackGuard { entries: Vec::new(), clip_echoes: Vec::new() });
+const CLIP_ECHO_WINDOW: Duration = Duration::from_secs(60);
 static LAST_WRITEBACK_SEQ: AtomicU32 = AtomicU32::new(0);
 
 #[allow(dead_code)] // 供诊断读取，自动粘贴直接携带本次写入返回的序列号。
@@ -39,22 +40,45 @@ pub fn last_writeback_sequence() -> u32 {
 type FormatFingerprint = (u32, usize, [u8; 32]);
 
 #[derive(Default)]
-struct WritebackGuard { image_echoes: Vec<(String,bool,Instant)>, entries: Vec<(u32, Vec<FormatFingerprint>, Instant)> }
-pub fn record_image_writeback(hash:&str, allow_touch_updated:bool) {
-    let mut guard=WRITEBACK.lock().unwrap_or_else(|e| e.into_inner()); let now=Instant::now();
-    guard.image_echoes.retain(|(key,_,at)| key!=hash && now.duration_since(*at)<Duration::from_secs(10));
-    guard.image_echoes.push((hash.into(),allow_touch_updated,now));
+struct WritebackGuard {
+    clip_echoes: Vec<(String, bool, Instant)>,
+    entries: Vec<(u32, Vec<FormatFingerprint>, Instant)>,
 }
-pub fn check_image_writeback(hash:&str)->Option<bool> {
-    let mut guard=WRITEBACK.lock().unwrap_or_else(|e| e.into_inner()); guard.image_echoes.retain(|(_,_,at)|at.elapsed()<Duration::from_secs(10));
-    guard.image_echoes.iter().find(|entry|entry.0==hash).map(|entry|entry.1)
+
+/// 只在显式写入剪贴板成功后记录内容哈希。中继重打包会改变序列号及格式。
+pub fn record_clip_writeback(hash: &str, allow_touch_updated: bool) {
+    let mut guard = WRITEBACK.lock().unwrap_or_else(|e| e.into_inner());
+    guard.record_clip(hash, allow_touch_updated, Instant::now());
 }
+
+/// 同一次写入可能被多个中继反复同步。命中不会消费标记，也不延长有效期。
+pub fn check_clip_writeback(hash: &str) -> Option<bool> {
+    let mut guard = WRITEBACK.lock().unwrap_or_else(|e| e.into_inner());
+    guard.check_clip(hash, Instant::now())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceTrust { Authoritative, FallbackForeground, Relay }
-pub fn is_clipboard_relay_app(app:&str)->bool {
-    Path::new(app).file_stem().and_then(|s|s.to_str()).is_some_and(|s|matches!(s.to_ascii_lowercase().as_str(),"syncclipboard"|"wetype"|"wetype_service"|"wetyperenderer"))
+pub fn is_clipboard_relay_app(app: &str) -> bool {
+    Path::new(app).file_stem().and_then(|s| s.to_str()).is_some_and(|stem| {
+        matches!(stem.to_ascii_lowercase().as_str(),
+            "syncclipboard" | "wetype" | "wetype_server" | "wetype_service" | "wetyperenderer"
+            | "gameviewer" | "kdeconnectd" | "localsend" | "phoneexperiencehost"
+            | "crossdeviceservice" | "todesk" | "todesk_service" | "sunloginclient"
+            | "rustdesk" | "anydesk" | "scrcpy")
+    })
 }
 impl WritebackGuard {
+    fn record_clip(&mut self, hash: &str, touch: bool, now: Instant) {
+        if hash.is_empty() { return; }
+        self.clip_echoes.retain(|(key, _, at)| key != hash && now.duration_since(*at) < CLIP_ECHO_WINDOW);
+        self.clip_echoes.push((hash.to_owned(), touch, now));
+    }
+    fn check_clip(&mut self, hash: &str, now: Instant) -> Option<bool> {
+        self.clip_echoes.retain(|(_, _, at)| now.duration_since(*at) < CLIP_ECHO_WINDOW);
+        self.clip_echoes.iter().find(|entry| entry.0 == hash).map(|entry| entry.1)
+    }
+
     fn record(&mut self, seq: u32, fingerprints: Vec<FormatFingerprint>, now: Instant) {
         self.entries.retain(|e| now.duration_since(e.2) < Duration::from_secs(2));
         self.entries.push((seq, fingerprints, now));
@@ -227,14 +251,26 @@ pub fn is_image_file_path(path: &str) -> bool {
     )
 }
 
+// 当剪贴板所有者为空时，从有明确特征的图片目录恢复中继来源。
+fn relay_image_directory(path: &str, lower: &str) -> Option<&'static str> {
+    if lower.contains("\\syncclipboard\\")
+        || (lower.contains("\\appdata\\file\\")
+            && Path::new(path).file_name().and_then(|s| s.to_str())
+                .is_some_and(|name| name.starts_with("Image_") && name.len() >= 70))
+    {
+        Some("SyncClipboard")
+    } else if lower.contains("\\wetype\\") {
+        Some("WeType")
+    } else if lower.contains("\\gameviewer\\") {
+        Some("GameViewer")
+    } else {
+        None
+    }
+}
+
 /// 判断路径是否来自微信/微信输入法/SyncClipboard 等临时剪贴板图片目录
 pub fn is_ephemeral_clipboard_image(path: &str) -> bool {
-    let stripped = path.strip_prefix(r"\\?\").unwrap_or(path);
-    if stripped.starts_with(r"\\")
-        || stripped.starts_with("//")
-        || stripped.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("unc\\") || p.eq_ignore_ascii_case("unc/"))
-        || !is_image_file_path(path)
-    {
+    if !is_image_file_path(path) || crate::fs_guard::is_unc_like(Path::new(path)) {
         return false;
     }
     let lower = path.replace('/', "\\").to_lowercase();
@@ -245,7 +281,7 @@ pub fn is_ephemeral_clipboard_image(path: &str) -> bool {
         || lower.contains("\\appdata\\locallow\\")
         || lower.contains("\\clipboardtmp\\")
         || lower.contains("\\rwtemp\\")
-        || lower.contains("\\syncclipboard\\")
+        || relay_image_directory(path, &lower).is_some()
         || lower.contains("\\appdata\\local\\pixpin\\temp\\")
         || lower.match_indices("\\wechat").chain(lower.match_indices("\\xwechat")).any(|(offset,_)| lower[offset..].contains("\\temp\\"))
 
@@ -402,28 +438,73 @@ impl CapturedFormats {
     fn classify(self,managed:Option<&Path>,app:String,exe:String,trust:SourceTrust,empty:bool)->Option<ClipboardSnapshot>{
         self.classify_with_fallback(managed,app,exe,trust,empty,||None)
     }
-    fn classify_with_fallback(self,managed:Option<&Path>,mut source_app:String,mut source_exe:String,mut trust:SourceTrust,owner_empty:bool,fallback:impl FnOnce()->Option<Vec<u8>>)->Option<ClipboardSnapshot>{
-    let Self{paths,plain,png,dib,html,rtf,shell,effect,im}=self;
-    let bitmap=png.as_deref().and_then(png_dimensions).is_some() || dib.as_deref().is_some_and(is_valid_dib);
-    let echo=plain.as_deref().is_some_and(|text|is_path_echo_text(text,&paths));
-    let multi=paths.len()>1 && (plain.is_none() || echo);
-    if !paths.is_empty() && ((shell && !bitmap) || effect==Some(2) || paths.iter().any(|p|!is_image_file_path(p)) || (multi && !(plain.is_none() && paths.iter().all(|p|is_ephemeral_clipboard_image(p) && !Path::new(p).exists())))) {
-        return Some(ClipboardSnapshot::Files {paths,source_app,source_exe});
+    fn classify_with_fallback(
+        self, managed: Option<&Path>, mut source_app: String, mut source_exe: String,
+        mut trust: SourceTrust, owner_empty: bool, fallback: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<ClipboardSnapshot> {
+        let Self { paths, plain, png, dib, html, rtf, shell, effect, im } = self;
+        let bitmap = png.as_deref().and_then(png_dimensions).is_some() || dib.as_deref().is_some_and(is_valid_dib);
+        let echo = plain.as_deref().is_some_and(|text| is_path_echo_text(text, &paths));
+        let single_local_image = paths.len() == 1
+            && !crate::fs_guard::is_unc_like(Path::new(&paths[0]))
+            && is_image_file_path(&paths[0]);
+        let temp = single_local_image && is_ephemeral_clipboard_image(&paths[0]);
+        let relay_or_cache_image = single_local_image
+            && (trust == SourceTrust::Relay || temp || is_im_or_managed_cache_image(&paths[0], managed));
+
+        // 同步软件也会附带 Shell IDList、剪切标志或路径文本。只放行中继和缓存单图。
+        if !paths.is_empty() && ((!relay_or_cache_image && ((shell && !bitmap) || effect == Some(2)))
+            || paths.iter().any(|p| !is_image_file_path(p)))
+        {
+            return Some(ClipboardSnapshot::Files { paths, source_app, source_exe });
+        }
+        if paths.len() > 1 && (plain.is_none() || echo) {
+            if plain.is_none() && paths.iter().all(|p| is_ephemeral_clipboard_image(p) && !Path::new(p).exists()) {
+                return None;
+            }
+            return Some(ClipboardSnapshot::Files { paths, source_app, source_exe });
+        }
+        if let Some(text) = plain.filter(|_| paths.is_empty() || (!shell && !echo && !relay_or_cache_image)) {
+            return Some(ClipboardSnapshot::Text { text, html, rtf, source_app, source_exe });
+        }
+        let convert = relay_or_cache_image || (single_local_image && !shell && (bitmap || im));
+        if convert {
+            if relay_or_cache_image {
+                // 粘贴历史中的单图文件后，回声若改按像素入库会绕过原文件哈希。
+                let hash = crate::storage::Storage::compute_kind_content_hash("files", &paths[0]);
+                if check_clip_writeback(&hash).is_some() { return None; }
+            }
+            let relay_app = is_clipboard_relay_app(&source_app);
+            if temp || relay_app { trust = SourceTrust::Relay; }
+            if temp && owner_empty && !relay_app {
+                let lower = paths[0].replace('/', "\\").to_ascii_lowercase();
+                if let Some(name) = relay_image_directory(&paths[0], &lower) {
+                    source_app = name.into();
+                    source_exe.clear();
+                }
+            }
+            if let Some(img) = read_image_bytes(Path::new(&paths[0])).ok()
+                .and_then(|b| image_snapshot(b, source_app.clone(), source_exe.clone(), trust))
+            {
+                return Some(img);
+            }
+        }
+        if paths.is_empty() || convert {
+            if let Some(img) = png.and_then(|b| image_snapshot(b, source_app.clone(), source_exe.clone(), trust)) {
+                return Some(img);
+            }
+            if let Some((rgba, width, height)) = dib.or_else(fallback).as_deref().and_then(read_dib_rgba) {
+                let hash = compute_static_rgba_hash(width, height, &rgba);
+                return Some(ClipboardSnapshot::Image {
+                    rgba, width, height, hash, raw_original: None, is_animated: false, trust, source_app, source_exe,
+                });
+            }
+        }
+        if paths.is_empty() || (relay_or_cache_image && !Path::new(&paths[0]).exists()) {
+            return None;
+        }
+        Some(ClipboardSnapshot::Files { paths, source_app, source_exe })
     }
-    if let Some(text)=plain.filter(|_|paths.is_empty() || (!shell && !echo)) {return Some(ClipboardSnapshot::Text{text,html,rtf,source_app,source_exe});}
-    let temp=paths.len()==1 && is_ephemeral_clipboard_image(&paths[0]);
-    let single_local_image=paths.len()==1 && !crate::fs_guard::is_unc_like(Path::new(&paths[0])) && is_image_file_path(&paths[0]);
-    let convert=single_local_image && !shell && (bitmap || im || temp || is_im_or_managed_cache_image(&paths[0],managed));
-    if convert {
-        if temp {trust=SourceTrust::Relay;if owner_empty && !is_clipboard_relay_app(&source_app) && paths[0].replace('/',"\\").to_lowercase().contains("\\syncclipboard\\") {source_app="SyncClipboard".into();source_exe.clear();}}
-        if let Some(img)=read_image_bytes(Path::new(&paths[0])).ok().and_then(|b|image_snapshot(b,source_app.clone(),source_exe.clone(),trust)){return Some(img);}
-    }
-    if paths.is_empty() || convert {
-        if let Some(img)=png.and_then(|b|image_snapshot(b,source_app.clone(),source_exe.clone(),trust)){return Some(img);}
-        if let Some((rgba,width,height))=dib.or_else(fallback).as_deref().and_then(read_dib_rgba) {let hash=compute_static_rgba_hash(width,height,&rgba);return Some(ClipboardSnapshot::Image{rgba,width,height,hash,raw_original:None,is_animated:false,trust,source_app,source_exe});}
-    }
-    (!paths.is_empty() && !(temp && convert) && !(multi && paths.iter().all(|p|is_ephemeral_clipboard_image(p) && !Path::new(p).exists()))).then_some(ClipboardSnapshot::Files{paths,source_app,source_exe})
-}
 }
 fn is_path_echo_text(text:&str,paths:&[String])->bool {
     let mut lines=text.lines().map(str::trim).filter(|line|!line.is_empty()).peekable();
@@ -1055,6 +1136,9 @@ pub fn choose_rapidocr_executable() -> Result<Option<std::path::PathBuf>, String
 }
 
 #[cfg(test)]
+mod relay_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1111,7 +1195,7 @@ mod tests {
         copy_image_as_png(&jpeg,&dest).unwrap();assert_eq!(image::guess_format(&std::fs::read(dest).unwrap()).unwrap(),image::ImageFormat::Png);
     }
 
-    fn dib(height: i32, pixels: &[u8]) -> Vec<u8> {
+    pub(super) fn dib(height: i32, pixels: &[u8]) -> Vec<u8> {
         let mut b = vec![0; 40];
         let header = BITMAPINFOHEADER { biSize: 40, biWidth: 1, biHeight: height, biPlanes: 1, biBitCount: 32, ..Default::default() };
         unsafe { ptr::write_unaligned(b.as_mut_ptr() as *mut BITMAPINFOHEADER, header); }

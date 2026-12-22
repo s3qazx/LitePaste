@@ -47,11 +47,10 @@ pub struct Cache {
 }
 
 pub fn supports_thumbnail(item: &ClipItem) -> bool {
-    !item.is_sensitive
-        && (item.kind == "image"
-            || (item.kind == "files"
-                && item.char_count == 1
-                && clipboard::is_image_file_path(&item.preview)))
+    item.kind == "image"
+        || (item.kind == "files"
+            && item.char_count == 1
+            && clipboard::is_image_file_path(&item.preview))
 }
 
 fn local_path(value: &str) -> Option<&Path> {
@@ -64,8 +63,7 @@ fn local_path(value: &str) -> Option<&Path> {
 
 // 仅在后台探测首个本地路径。没有权限或不受信任时不猜测文件已删除。
 pub fn file_info(item: &ClipItem) -> (bool, Option<String>) {
-    if item.is_sensitive
-        || (item.kind != "files" && item.sub_kind != "path")
+    if (item.kind != "files" && item.sub_kind != "path")
         || (item.kind == "files" && matches!(item.hash_ver, 1 | 3))
     {
         return (false, None);
@@ -96,13 +94,19 @@ pub fn file_info(item: &ClipItem) -> (bool, Option<String>) {
 
 fn decode(storage: &Storage, job: &Job) -> Option<(Handle, usize)> {
     let key = &job.key;
-    if key.generation != storage.generation()
-        || job.item.is_sensitive
-        || win_hooks::is_maintenance_paused()
-    {
+    if key.generation != storage.generation() || win_hooks::is_maintenance_paused() {
         return None;
     }
     let single_file = key.thumb && job.item.kind == "files";
+    if key.thumb && job.item.is_sensitive && !single_file {
+        // 兼容旧标记：允许查看未加备注的记录，但不重新生成明文磁盘缓存。
+        let img = storage.reveal_thumb_at_generation(&job.item, key.generation)?;
+        let size = img.len();
+        return Some((
+            crate::privacy::private_image(img.width(), img.height(), img.into_raw()),
+            size,
+        ));
+    }
     let path = if single_file {
         let current = storage.get_by_id(key.id).ok()??;
         if current.content != job.item.content
@@ -206,20 +210,16 @@ impl Cache {
         }
     }
 
-    pub fn forget_sensitive(&mut self, items: &[ClipItem]) {
+    pub fn forget_noted(&mut self, items: &[ClipItem]) {
         let ids: HashSet<_> = items
             .iter()
-            .filter(|i| i.is_sensitive)
+            .filter(|i| !i.note.trim().is_empty())
             .map(|i| i.id)
             .collect();
         if ids.is_empty() {
             return;
         }
         self.forget_thumbs(|id| ids.contains(&id));
-    }
-
-    pub fn forget_id(&mut self, id: i64) {
-        self.forget_thumbs(|key| key == id);
     }
 
     fn forget_thumbs(&mut self, remove: impl Fn(i64) -> bool) {
@@ -255,10 +255,10 @@ impl App {
         for i in self.layout.range(self.offset, self.viewport) {
             let row = &self.layout.rows[i];
             let item = &self.history.items[i];
-            if item.is_sensitive || item.id != row.id {
+            if item.id != row.id {
                 continue;
             }
-            if let Some(identity) = row.thumb_key.as_ref().filter(|_| !self.cfg.privacy_mode) {
+            if let Some(identity) = row.thumb_key.as_ref().filter(|_| !row.masked) {
                 let key = Key {
                     generation,
                     id: row.id,
@@ -300,9 +300,7 @@ impl App {
         }
         if self.layout.rows.iter().any(|row| {
             if key.thumb {
-                !self.cfg.privacy_mode
-                    && row.id == key.id
-                    && row.thumb_key.as_ref() == Some(&key.identity)
+                !row.masked && row.id == key.id && row.thumb_key.as_ref() == Some(&key.identity)
             } else {
                 row.source_exe_key == key.identity
             }
@@ -367,8 +365,8 @@ mod tests {
         assert_eq!(app.assets.bytes, 4);
         assert!(rx.try_recv().is_err());
         item.id = 0;
-        item.is_sensitive = true;
-        app.assets.forget_sensitive(&[item]);
+        item.note = "摘要".into();
+        app.assets.forget_noted(&[item]);
         assert_eq!(app.assets.recent.len(), 1);
     }
 
@@ -386,7 +384,7 @@ mod tests {
         app.history.items = vec![app.storage.get_by_id(id).unwrap().unwrap()];
         let (tx, rx) = mpsc::sync_channel(4);
         app.assets.queue = Some(tx);
-        app.layout = Layout::for_query(&app.history.items, "", true);
+        app.layout = Layout::for_query(&app.history.items, "", true, true);
         assert!(app.layout.rows[0].image_height > 0.);
         app.load_assets();
         let job = rx.try_recv().unwrap();
@@ -409,7 +407,7 @@ mod tests {
         });
         assert!(app.thumbs.contains_key(&id));
         std::fs::remove_file(path).unwrap();
-        app.layout = Layout::for_query(&app.history.items, "", true);
+        app.layout = Layout::for_query(&app.history.items, "", true, true);
         app.load_assets();
         assert!(app.layout.rows[0].file_missing);
         assert!(app.thumbs.is_empty() && rx.try_recv().is_err());
@@ -434,7 +432,48 @@ mod tests {
         assert!(!supports_thumbnail(item));
         item.char_count = 1;
         item.is_sensitive = true;
-        assert!(!supports_thumbnail(item));
+        assert!(supports_thumbnail(item));
+    }
+
+    #[test]
+    fn old_sensitive_image_without_a_note_is_visible_without_disk_cache() {
+        let mut app = sample("legacy-thumbnail");
+        let id = app
+            .history
+            .items
+            .iter()
+            .find(|i| i.kind == "image")
+            .unwrap()
+            .id;
+        app.storage.set_item_sensitive(id, true).unwrap();
+        let item = app.storage.get_by_id(id).unwrap().unwrap();
+        assert!(item.thumb_path.is_empty());
+        let (tx, rx) = mpsc::sync_channel(4);
+        app.assets.queue = Some(tx);
+        app.history.items = vec![item];
+        app.layout = Layout::for_query(&app.history.items, "", false, true);
+        app.load_assets();
+        let job = rx.try_recv().unwrap();
+        let data = decode(&app.storage, &job);
+        assert!(data.is_some());
+        app.accept_asset(Decoded {
+            key: job.key,
+            ticket: job.ticket,
+            data,
+        });
+        assert!(app.thumbs.contains_key(&id));
+        assert!(app
+            .storage
+            .get_by_id(id)
+            .unwrap()
+            .unwrap()
+            .thumb_path
+            .is_empty());
+        app.history.items[0].note = "only note".into();
+        app.assets.forget_noted(&app.history.items);
+        app.layout = Layout::for_query(&app.history.items, "", false, true);
+        app.load_assets();
+        assert!(app.thumbs.is_empty() && app.assets.recent.is_empty() && rx.try_recv().is_err());
     }
 
     #[test]

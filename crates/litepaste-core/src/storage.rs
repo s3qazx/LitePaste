@@ -13,6 +13,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 pub use crate::content::detect_text_sub_kind;
 
+mod relay;
+mod relay_repair;
+use relay::compute_visual_signature;
+
 /// EcoPaste 导入结果统计
 #[derive(Debug, Clone)]
 pub struct ImportReport {
@@ -64,7 +68,7 @@ pub struct AppSettings {
     /// EcoPaste 交互：false=单击选中、双击粘贴（经典）；true=单击即粘贴
     pub single_click_paste: bool,
     pub shortcut_badges: String,   // "hide" | "hold_ctrl" | "always"
-    pub privacy_mode: bool,
+    pub mask_with_note: bool,
     pub prevent_capture: bool,
     /// 卡片密度："comfortable" | "compact"
     pub card_density: String,
@@ -108,14 +112,14 @@ impl Default for AppSettings {
             copy_sound: false,
             run_as_admin: false,
             auto_check_update: false,
-            secret_policy: "mask".into(),
+            secret_policy: "off".into(),
             excluded_apps: String::new(),
             auto_favorite_on_note: false,
             max_history: 0,
             retention_days: 0,
             single_click_paste: false,
             shortcut_badges: "hide".into(),
-            privacy_mode: false,
+            mask_with_note: true,
             prevent_capture: false,
             card_density: "comfortable".into(),
             window_backdrop: "mica".into(),
@@ -522,7 +526,12 @@ impl Storage {
                 }
             }
         }
-        let _ = storage.run_phase_a_fast_clean();
+        if !storage.pause.is_capture_paused() && !storage.is_degraded_fallback() && !storage.is_policy_untrusted() {
+            let _ = storage.run_phase_a_fast_clean();
+            if storage.repair_relay_file_images_v1().is_err() {
+                crate::diagnostics::event("storage", "cleanup", "failed", 1);
+            }
+        }
         // 隔离重建或离线时，启动清理不裁决旧实例的图片凭证。
         let sweep_assets = storage.warning.is_none() && !storage.is_degraded_fallback();
         storage.purge_deleted_inner(300_000, 200, sweep_assets, None)?;
@@ -796,11 +805,17 @@ impl Storage {
         if rows.iter().any(|row| row.1 == 1) { return Ok(vec![]); }
         rows.sort_by_key(|r|(r.1!=0,!authoritative(&r.2),r.3,r.0));let Some(first)=rows.first() else{return Ok(vec![]);};let winner=first.0;
         let source=rows.iter().find(|r|authoritative(&r.2)).or_else(||rows.iter().find(|r|!r.2.is_empty())).unwrap_or(first);
-        let choose=|thumb:bool|{rows.iter().map(|r|if thumb{&r.6}else{&r.5}).filter(|p|!p.is_empty()).map(|p|root.join(p)).filter(|p|p.is_file()).min_by_key(|p|!clipboard::path_under_dir(p,&root.join("images"))).map(|p|p.to_string_lossy().into_owned()).unwrap_or_else(||if thumb{first.6.clone()}else{first.5.clone()})};let image=choose(false);
+        let choose=|thumb:bool|{rows.iter().map(|r|if thumb{&r.6}else{&r.5}).filter(|p|!p.is_empty()).map(|p|root.join(p)).filter(|p|!crate::fs_guard::is_unc_like(p) && p.is_file()).min_by_key(|p|!clipboard::path_under_dir(p,&root.join("images"))).map(|p|p.to_string_lossy().into_owned()).unwrap_or_else(||if thumb{first.6.clone()}else{first.5.clone()})};let image=choose(false);
         let thumb=if rows.iter().any(|row|row.9!=0){String::new()}else{choose(true)};
         let mut notes=Vec::new();for row in &rows {if !row.13.trim().is_empty() && !notes.contains(&row.13.as_str()){notes.push(row.13.as_str());}for path in [&row.5,&row.6]{if !path.is_empty() && path!=&image && path!=&thumb {garbage.push(path.clone());}}}
         let losers:Vec<_>=rows.iter().skip(1).map(|r|r.0).collect();for id in &losers {conn.execute("DELETE FROM clips WHERE id=?1",[id])?;}
-        conn.execute("UPDATE clips SET hash=?1,hash_ver=2,content=?2,image_path=?2,thumb_path=?3,width=?4,height=?5,source_app=?6,source_exe=?7,deleted_at=?8,pinned=?9,top_pinned=?10,is_sensitive=?11,use_count=?12,created_at=?13,updated_at=?14,group_id=?15,note=?16,ocr_text=?17,rich_flags=?18,preview=?19 WHERE id=?20",params![hash,image,thumb,width,height,source.2,source.4,rows.iter().map(|r|r.1).min(),rows.iter().map(|r|r.7).max(),rows.iter().map(|r|r.8).max(),rows.iter().map(|r|r.9).max(),rows.iter().map(|r|r.10).max(),rows.iter().map(|r|r.3).min(),rows.iter().map(|r|r.11).max(),rows.iter().map(|r|r.12).find(|v|*v!=0).unwrap_or(0),notes.join(" | "),rows.iter().map(|r|&r.14).max_by_key(|v|v.chars().count()),rows.iter().fold(0,|flags,r|flags|r.15),format!("图片 {width} × {height}"),winner])?;Ok(losers.into_iter().map(|id|(id,winner)).collect())
+        let mut ocr = Vec::new();
+        for row in &rows {
+            if !row.14.trim().is_empty() && !ocr.contains(&row.14.as_str()) {
+                ocr.push(row.14.as_str());
+            }
+        }
+        conn.execute("UPDATE clips SET hash=?1,hash_ver=2,content=?2,image_path=?2,thumb_path=?3,width=?4,height=?5,source_app=?6,source_exe=?7,deleted_at=?8,pinned=?9,top_pinned=?10,is_sensitive=?11,use_count=?12,created_at=?13,updated_at=?14,group_id=?15,note=?16,ocr_text=?17,rich_flags=?18,preview=?19 WHERE id=?20",params![hash,image,thumb,width,height,source.2,source.4,rows.iter().map(|r|r.1).min(),rows.iter().map(|r|r.7).max(),rows.iter().map(|r|r.8).max(),rows.iter().map(|r|r.9).max(),rows.iter().map(|r|r.10).max(),rows.iter().map(|r|r.3).min(),rows.iter().map(|r|r.11).max(),rows.iter().map(|r|r.12).find(|v|*v!=0).unwrap_or(0),notes.join(" | "),ocr.join("\n"),rows.iter().fold(0,|flags,r|flags|r.15),format!("图片 {width} × {height}"),winner])?;Ok(losers.into_iter().map(|id|(id,winner)).collect())
     }
     pub fn run_phase_b_batch(&self,batch_size:usize,cache:&mut FileHashCache)->Result<(usize,Vec<(i64,i64)>),String>{
         if self.pause.is_maintenance_paused() { return Ok((0, vec![])); }
@@ -966,7 +981,7 @@ impl Storage {
             "copy_sound" => s.copy_sound = v == "1",
             "run_as_admin" => s.run_as_admin = v == "1",
             "auto_check_update" => s.auto_check_update = v == "1",
-            "secret_policy" => s.secret_policy = v,
+            "secret_policy" => s.secret_policy = if v == "skip" { v } else { "off".into() },
             "excluded_apps" => s.excluded_apps = v,
             "auto_favorite_on_note" => s.auto_favorite_on_note = v == "1",
             "auto_sort_on_paste" => s.auto_sort_on_paste = v == "1",
@@ -974,7 +989,7 @@ impl Storage {
             "retention_days" => s.retention_days = v.parse().unwrap_or(0),
             "single_click_paste" => s.single_click_paste = v == "1",
             "shortcut_badges" => s.shortcut_badges = shortcut_badges(&v).into(),
-            "privacy_mode" => s.privacy_mode = v == "1",
+            "mask_with_note" => s.mask_with_note = v != "0",
             "prevent_capture" => s.prevent_capture = v == "1",
             "card_density" => {
                 s.card_density = match v.as_str() {
@@ -1032,7 +1047,7 @@ impl Storage {
             ("copy_sound", if s.copy_sound { "1" } else { "0" }.into()),
             ("run_as_admin", if s.run_as_admin { "1" } else { "0" }.into()),
             ("auto_check_update", if s.auto_check_update { "1" } else { "0" }.into()),
-            ("secret_policy", s.secret_policy.clone()),
+            ("secret_policy", if s.secret_policy == "skip" { "skip" } else { "off" }.into()),
             ("excluded_apps", s.excluded_apps.clone()),
             ("auto_favorite_on_note", if s.auto_favorite_on_note { "1" } else { "0" }.into()),
             ("auto_sort_on_paste", if s.auto_sort_on_paste { "1" } else { "0" }.to_string()),
@@ -1040,7 +1055,7 @@ impl Storage {
             ("retention_days", s.retention_days.to_string()),
             ("single_click_paste", if s.single_click_paste { "1" } else { "0" }.to_string()),
             ("shortcut_badges", shortcut_badges(&s.shortcut_badges).into()),
-            ("privacy_mode", if s.privacy_mode { "1" } else { "0" }.into()),
+            ("mask_with_note", if s.mask_with_note { "1" } else { "0" }.into()),
             ("prevent_capture", if s.prevent_capture { "1" } else { "0" }.into()),
             ("card_density", s.card_density.clone()),
             ("window_backdrop", s.window_backdrop.clone()),
@@ -1065,7 +1080,7 @@ impl Storage {
         s.ocr_model_dir.clear();
         s.ocr_vision_auto = false;
         if s.secret_policy == "off" {
-            s.secret_policy = "mask".into();
+            s.secret_policy = "skip".into();
         }
     }
 
@@ -1441,14 +1456,18 @@ impl Storage {
         self.upsert_text_full(text, source_app, source_exe, None, None, false)
     }
     pub fn upsert_text_full(&self, text: &str, source_app: &str, source_exe: &str, html: Option<&[u8]>, rtf: Option<&[u8]>, is_sensitive: bool) -> Result<i64, String> {
-        self.upsert_text_full_at_generation(text, source_app, source_exe, html, rtf, is_sensitive, None)
+        self.upsert_text_full_at_generation(text, source_app, source_exe, html, rtf, is_sensitive, None)?
+            .ok_or_else(|| "文本已被静默吸收".into())
     }
 
+    /// 实时采集命中中继回声时返回 None，调用者无需刷新列表或播放提示音。
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_text_full_at_generation(
         &self, text: &str, source_app: &str, source_exe: &str, html: Option<&[u8]>,
         rtf: Option<&[u8]>, is_sensitive: bool, expected_generation: Option<u64>,
-    ) -> Result<i64, String> {
+    ) -> Result<Option<i64>, String> {
+        let hash = Self::compute_kind_content_hash("text", text);
+        let now = Local::now().timestamp_millis();
         let html = html.filter(|b| !b.is_empty() && b.len() <= crate::clipboard::RICH_LIMIT);
         let rtf = rtf.filter(|b| !b.is_empty() && b.len() <= crate::clipboard::RICH_LIMIT);
         let flags = i64::from(html.is_some()) | (i64::from(rtf.is_some()) << 1);
@@ -1456,19 +1475,23 @@ impl Storage {
         let sub = if !detected.is_empty() { detected } else if html.is_some() { "html" } else if rtf.is_some() { "rtf" } else { "" };
         let conn = self.conn.lock().map_err(|e|e.to_string())?;
         self.check_live_capture_generation(expected_generation)?;
+        if expected_generation.is_some() && relay::absorbs_content(&conn, &hash, source_app, now)? {
+            return Ok(None);
+        }
+        let replace_source = !clipboard::is_clipboard_relay_app(source_app);
         let tx = conn.unchecked_transaction().map_err(|e|e.to_string())?;
         let id = tx.query_row("INSERT INTO clips(kind,content,preview,hash,char_count,source_app,source_exe,created_at,updated_at,sub_kind,rich_flags,is_sensitive)
             VALUES('text',?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,?10)
-            ON CONFLICT(hash) DO UPDATE SET updated_at=excluded.updated_at,source_app=excluded.source_app,
-            source_exe=CASE WHEN excluded.source_exe!='' THEN excluded.source_exe ELSE clips.source_exe END,
+            ON CONFLICT(hash) DO UPDATE SET updated_at=excluded.updated_at,source_app=CASE WHEN ?11 THEN excluded.source_app ELSE clips.source_app END,
+            source_exe=CASE WHEN ?11 AND excluded.source_exe!='' THEN excluded.source_exe ELSE clips.source_exe END,
             deleted_at=0,sub_kind=excluded.sub_kind,rich_flags=excluded.rich_flags,is_sensitive=MAX(clips.is_sensitive,excluded.is_sensitive) RETURNING id",
-            params![text,Self::make_preview(text,240),Self::compute_kind_content_hash("text", text),text.chars().count() as i32,
-                source_app,source_exe,Local::now().timestamp_millis(),sub,flags,is_sensitive], |r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?;
+            params![text,Self::make_preview(text,240),hash,text.chars().count() as i32,
+                source_app,source_exe,now,sub,flags,is_sensitive,replace_source], |r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?;
         if flags != 0 {
             tx.execute("INSERT OR REPLACE INTO clip_payloads(clip_id,html_blob,rtf_blob) VALUES(?1,?2,?3)",params![id,html.unwrap_or_default(),rtf.unwrap_or_default()]).map_err(|e|e.to_string())?;
         } else { tx.execute("DELETE FROM clip_payloads WHERE clip_id=?1",[id]).map_err(|e|e.to_string())?; }
         tx.commit().map_err(|e|e.to_string())?;
-        Ok(id)
+        Ok(Some(id))
     }
     pub fn get_rich_payload(&self, id: i64) -> Result<(Vec<u8>,Vec<u8>),String> {
         use rusqlite::OptionalExtension;
@@ -1492,12 +1515,14 @@ impl Storage {
         let mut preview=names.by_ref().take(4).collect::<Vec<_>>().join("\n");let rest=names.count();if rest>0 {preview.push_str(&format!("\n… 共 {} 个文件",4+rest));}preview
     }
     pub fn upsert_files_with_exe(&self, paths: &[String], source_app: &str, source_exe: &str) -> Result<i64, String> {
-        self.upsert_files_with_exe_at_generation(paths, source_app, source_exe, None)
+        self.upsert_files_with_exe_at_generation(paths, source_app, source_exe, None)?
+            .ok_or_else(|| "文件已被静默吸收".into())
     }
 
+    /// 与文本采集一样，None 表示已静默吸收。
     pub fn upsert_files_with_exe_at_generation(
         &self, paths: &[String], source_app: &str, source_exe: &str, expected_generation: Option<u64>,
-    ) -> Result<i64, String> {
+    ) -> Result<Option<i64>, String> {
         let now = Local::now().timestamp_millis();
         let joined = paths.join("\n");
         let hash = Self::compute_kind_content_hash("files", &joined);
@@ -1506,17 +1531,21 @@ impl Storage {
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         self.check_live_capture_generation(expected_generation)?;
+        if expected_generation.is_some() && relay::absorbs_content(&conn, &hash, source_app, now)? {
+            return Ok(None);
+        }
+        let replace_source = !clipboard::is_clipboard_relay_app(source_app);
         if let Ok(existing_id) =
             conn.query_row("SELECT id FROM clips WHERE hash = ?1", params![hash], |r| {
                 r.get::<_, i64>(0)
             })
         {
             conn.execute(
-                "UPDATE clips SET updated_at = ?1, source_app = ?2, source_exe = CASE WHEN ?4 != '' THEN ?4 ELSE source_exe END, deleted_at = 0, hash_ver = 2, preview = ?5 WHERE id = ?3",
-                params![now, source_app, existing_id, source_exe, preview],
+                "UPDATE clips SET updated_at = ?1, source_app = CASE WHEN ?6 THEN ?2 ELSE source_app END, source_exe = CASE WHEN ?6 AND ?4 != '' THEN ?4 ELSE source_exe END, deleted_at = 0, hash_ver = 2, preview = ?5 WHERE id = ?3",
+                params![now, source_app, existing_id, source_exe, preview, replace_source],
             )
             .map_err(|e| e.to_string())?;
-            return Ok(existing_id);
+            return Ok(Some(existing_id));
         }
 
         conn.execute(
@@ -1525,7 +1554,7 @@ impl Storage {
             params![joined, preview, hash, paths.len() as i32, source_app, now, source_exe],
         )
         .map_err(|e| e.to_string())?;
-        Ok(conn.last_insert_rowid())
+        Ok(Some(conn.last_insert_rowid()))
     }
 
     /// 写入或置顶图片记录，返回 (记录ID, 原图路径, 是否为新图片需触发OCR)
@@ -1561,7 +1590,7 @@ impl Storage {
         hash: &str, source_app: &str, source_exe: &str, trust: crate::clipboard::SourceTrust,
         expected_generation: Option<u64>,
     ) -> Result<UpsertImageOutcome, String> {
-        use crate::clipboard::{SourceTrust,check_image_writeback};
+        let trust = if clipboard::is_clipboard_relay_app(source_app) { SourceTrust::Relay } else { trust };
         let _files=self.file_gate.lock().map_err(|e|e.to_string())?;
         self.check_live_capture_generation(expected_generation)?;
         let now=Local::now().timestamp_millis();
@@ -1576,18 +1605,19 @@ impl Storage {
                     r.get::<_,String>(4)?, r.get::<_,i64>(5)?, r.get::<_,i64>(6)?, r.get::<_,bool>(7)?,
                 )),
             ).optional().map_err(migration_error)? {
-                if deleted == 1 { return Ok(UpsertImageOutcome::AbsorbedSilent { id }); }
+                if deleted == 1 || (trust != SourceTrust::Authoritative && clipboard::check_clip_writeback(hash).is_some()) {
+                    return Ok(UpsertImageOutcome::AbsorbedSilent { id });
+                }
                 let resolve_local = |raw: &str| {
                     let p = Path::new(raw);
                     if p.is_absolute() { p.to_path_buf() } else { self.data_dir().join(p) }
                 };
                 let has_original=!path.is_empty() && resolve_local(&path).is_file();
                 let intact=has_original && (masked || (!thumb.is_empty() && resolve_local(&thumb).is_file()));
-                if has_original && deleted==0 && trust!=SourceTrust::Authoritative {
-                    if let Some(touch)=check_image_writeback(hash).or_else(||(0..10_000).contains(&now.saturating_sub(updated)).then_some(false)) {
-                        if touch {conn.execute("UPDATE clips SET updated_at=?1 WHERE id=?2",params![now,id]).map_err(|e|e.to_string())?;}
-                        return Ok(UpsertImageOutcome::AbsorbedSilent{id});
-                    }
+                if has_original && deleted == 0 && trust != SourceTrust::Authoritative
+                    && relay::absorbs_echo(&conn,id,updated,now)? {
+                    // 用户粘贴时 record_item_use 已按设置排序。回声不能再次改写时间。
+                    return Ok(UpsertImageOutcome::AbsorbedSilent { id });
                 }
                 let replace=!source_app.is_empty() && (trust==SourceTrust::Authoritative || !authoritative(&previous));
                 if intact {
@@ -1604,6 +1634,25 @@ impl Storage {
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_raw(width, height, rgba.into())
                 .ok_or_else(|| "构造 RGBA 图像缓冲区失败".to_string())?;
+        if existing.is_none() && original.is_none_or(|(bytes, _)| clipboard::detect_animated_format(bytes).is_none()) {
+            if let Some((item, image_path)) = self.near_relay_image(&img, trust, now)? {
+                let conn = self.conn.lock().map_err(migration_error)?;
+                self.check_live_capture_generation(expected_generation)?;
+                let id = item.id;
+                if trust != SourceTrust::Authoritative {
+                    return Ok(UpsertImageOutcome::AbsorbedSilent { id });
+                }
+                let updated = conn.execute(
+                    "UPDATE clips SET updated_at=?1,source_app=?2,source_exe=?3
+                     WHERE id=?4 AND deleted_at=0 AND hash=?5",
+                    params![now,source_app,source_exe,id,item.hash],
+                ).map_err(migration_error)?;
+                if updated == 1 {
+                    let need_ocr = !item.is_sensitive && item.ocr_text.is_empty();
+                    return Ok(UpsertImageOutcome::UpdatedVisible { id, image_path, need_ocr });
+                }
+            }
+        }
         let dyn_img = image::DynamicImage::ImageRgba8(img);
 
         let (orig_bytes, ext) = match original {
@@ -3209,11 +3258,24 @@ pub mod tests {
         let UpsertImageOutcome::Inserted{id,..}=capture("PixPin.exe",SourceTrust::Authoritative) else{panic!()};
         let set_age=|age|{let time=Local::now().timestamp_millis()-age;store.conn.lock().unwrap().execute("UPDATE clips SET updated_at=?1 WHERE id=?2",params![time,id]).unwrap();time};
         for (age,trust) in [(300,SourceTrust::Relay),(8000,SourceTrust::FallbackForeground)]{let time=set_age(age);assert!(matches!(capture("SyncClipboard",trust),UpsertImageOutcome::AbsorbedSilent{..}));let row=store.get_by_id(id).unwrap().unwrap();assert_eq!(row.updated_at,time);assert_eq!(row.source_app,"PixPin.exe");assert_eq!(row.source_exe,"PixPin.exe");}
-        set_age(-90000);assert!(matches!(capture("SyncClipboard",SourceTrust::Relay),UpsertImageOutcome::UpdatedVisible{..}));
-        store.upsert_image_snapshot(&pixel,None,1,1,&hash,"pixpin.EXE","",SourceTrust::Authoritative).unwrap();assert_eq!(store.get_by_id(id).unwrap().unwrap().source_exe,"PixPin.exe");
+        set_age(600_000);
+        assert!(matches!(capture("SyncClipboard",SourceTrust::Relay), UpsertImageOutcome::AbsorbedSilent { .. }));
+        store.upsert_image_snapshot(&pixel,None,1,1,&hash,"pixpin.EXE","",SourceTrust::Authoritative).unwrap();
+        assert_eq!(store.get_by_id(id).unwrap().unwrap().source_exe,"PixPin.exe");
         capture("PixPin.exe",SourceTrust::Authoritative);
-        set_age(12000);assert!(matches!(capture("SyncClipboard",SourceTrust::Relay),UpsertImageOutcome::UpdatedVisible{..}));assert_eq!(store.get_by_id(id).unwrap().unwrap().source_app,"PixPin.exe");
-        for touch in [false,true]{let time=set_age(60000);clipboard::record_image_writeback(&hash,touch);assert!(matches!(capture("SyncClipboard",SourceTrust::Relay),UpsertImageOutcome::AbsorbedSilent{..}));assert_eq!(store.get_by_id(id).unwrap().unwrap().updated_at>time,touch);}assert_eq!(store.total_count(),1);
+        store.upsert_text("newer", "Editor").unwrap();
+        set_age(290_000);
+        assert!(matches!(capture("SyncClipboard",SourceTrust::Relay),UpsertImageOutcome::AbsorbedSilent{..}));
+        set_age(310_000);
+        assert!(matches!(capture("SyncClipboard",SourceTrust::Relay),UpsertImageOutcome::UpdatedVisible{..}));
+        assert_eq!(store.get_by_id(id).unwrap().unwrap().source_app,"PixPin.exe");
+        for touch in [false,true] {
+            let time=set_age(600_000);
+            clipboard::record_clip_writeback(&hash,touch);
+            assert!(matches!(capture("SyncClipboard",SourceTrust::Relay),UpsertImageOutcome::AbsorbedSilent{..}));
+            assert_eq!(store.get_by_id(id).unwrap().unwrap().updated_at,time);
+        }
+        assert_eq!(store.total_count(),2);
         let pixel=[128,22,10,255];let hash=clipboard::compute_static_rgba_hash(1,1,&pixel);let UpsertImageOutcome::Inserted{id,..}=store.upsert_image_snapshot(&pixel,None,1,1,&hash,"SyncClipboard","",SourceTrust::Relay).unwrap()else{panic!()};assert_eq!(store.get_by_id(id).unwrap().unwrap().source_app,"SyncClipboard");
     }
     #[test]
@@ -3354,7 +3416,7 @@ pub mod tests {
         let rows=store.query("all","","",10).unwrap().0;let file=|name:&str|rows.iter().find(|row|row.kind=="files" && row.preview==name).unwrap();assert_eq!(file("noted.png").note,"keep note");assert!(file("star.png").pinned);file("real.png");file("opaque.png");
         let img=rows.iter().find(|row|row.kind=="image").unwrap();assert_eq!(img.hash,clipboard::compute_static_rgba_hash(3,2,pixels.as_raw()));assert_eq!(fs::read(&img.image_path).unwrap(),fs::read(&live).unwrap());assert!(Path::new(&img.image_path).starts_with(store.data_dir().join("images")));
         assert_eq!(store.conn.lock().unwrap().query_row("SELECT hash_ver FROM clips WHERE id=?1",[img.id],|r|r.get::<_,i64>(0)).unwrap(),2);
-        assert!(img.thumb_path.is_empty());clipboard::record_image_writeback(&img.hash,false);
+        assert!(img.thumb_path.is_empty());clipboard::record_clip_writeback(&img.hash,false);
         assert!(matches!(store.upsert_image_snapshot(pixels.as_raw(),None,3,2,&img.hash,"SyncClipboard","",SourceTrust::Relay).unwrap(),UpsertImageOutcome::AbsorbedSilent{..}));
         assert_eq!(store.get_by_id(img.id).unwrap().unwrap().updated_at,img.updated_at);
     }
@@ -3929,7 +3991,7 @@ pub mod tests {
         assert_eq!(store.query("all", "", "Bearer", 10).unwrap().1, 0);
         store.save_settings(&AppSettings::default()).unwrap();
         assert_eq!(store.import_ecopaste_at(&root, false).unwrap().imported, 1);
-        assert!(store.query("all", "", "Bearer", 10).unwrap().0[0].is_sensitive);
+        assert!(!store.query("all", "", "Bearer", 10).unwrap().0[0].is_sensitive);
     }
 
     #[test]
@@ -3947,7 +4009,7 @@ pub mod tests {
         assert!(capture(&store).is_err());
         assert!(capture(&other).is_ok());
         pause.capture_paused.store(false, Ordering::Release);
-        let id = capture(&store).unwrap();
+        let id = capture(&store).unwrap().unwrap();
         store.soft_delete(id).unwrap();
         pause.maintenance_paused.store(true, Ordering::Release);
         assert_eq!(store.purge_expired_deleted(0, 0).unwrap(), 0);
@@ -3973,15 +4035,18 @@ pub mod tests {
         let store = fixture();
         let mut settings = store.load_settings();
         assert_eq!(settings.shortcut_badges, "hide");
-        assert!(!settings.privacy_mode && !settings.prevent_capture);
-        settings.privacy_mode = true;
+        assert!(settings.mask_with_note && !settings.prevent_capture);
+        assert_eq!(settings.secret_policy, "off");
+        Storage::apply_setting_kv(&mut settings, "secret_policy", "mask".into());
+        assert_eq!(settings.secret_policy, "off");
+        settings.mask_with_note = false;
         settings.prevent_capture = true;
         for mode in ["hide", "hold_ctrl", "always"] {
             settings.shortcut_badges = mode.into();
             store.save_settings(&settings).unwrap();
             let loaded = store.load_settings();
             assert_eq!(loaded.shortcut_badges, mode);
-            assert!(loaded.privacy_mode && loaded.prevent_capture);
+            assert!(!loaded.mask_with_note && loaded.prevent_capture);
         }
         settings.shortcut_badges = "unknown".into();
         store.save_settings(&settings).unwrap();
@@ -3990,16 +4055,16 @@ pub mod tests {
         let reopened = Storage::open_at(root).unwrap();
         let loaded = reopened.load_settings();
         assert_eq!(loaded.shortcut_badges, "hide");
-        assert!(loaded.privacy_mode && loaded.prevent_capture);
+        assert!(!loaded.mask_with_note && loaded.prevent_capture);
         assert_eq!(reopened.conn.lock().unwrap().query_row(
             "SELECT value FROM settings WHERE key='shortcut_badges'", [], |r| r.get::<_,String>(0),
         ).unwrap(), "hide");
         let mut invalid = loaded;
         Storage::apply_setting_kv(&mut invalid, "shortcut_badges", "show".into());
-        Storage::apply_setting_kv(&mut invalid, "privacy_mode", "0".into());
+        Storage::apply_setting_kv(&mut invalid, "mask_with_note", "0".into());
         Storage::apply_setting_kv(&mut invalid, "prevent_capture", "unexpected".into());
         assert_eq!(invalid.shortcut_badges, "hide");
-        assert!(!invalid.privacy_mode && !invalid.prevent_capture);
+        assert!(!invalid.mask_with_note && !invalid.prevent_capture);
     }
 
     #[test]

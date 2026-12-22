@@ -56,11 +56,8 @@ enum Msg {
     Idle,
     Locked,
     ControlChanged(bool),
-    TogglePrivacy,
     ToggleReveal(i64),
     Revealed(u64, Result<Arc<RevealedClip>, String>),
-    SetSensitive(i64, bool),
-    SensitivitySaved(i64, u64, Result<(), String>),
     Drag,
     ResizeEdge(window::Direction),
     WindowMotion(u64),
@@ -172,7 +169,6 @@ struct App {
     revealed_clip: Option<RevealedClip>,
     reveal_seq: Arc<AtomicU64>,
     pending_reveal: Option<i64>,
-    changing_mask: Option<i64>,
     sources: Vec<(String, usize)>,
     cursor: Point,
     menu_point: Point,
@@ -240,7 +236,6 @@ impl App {
             revealed_clip: None,
             reveal_seq: Arc::default(),
             pending_reveal: None,
-            changing_mask: None,
             cursor: Point::ORIGIN,
             menu_point: Point::ORIGIN,
             press: None,
@@ -289,11 +284,7 @@ impl App {
             self.search_waiting = false;
             self.reset_rows();
         }
-        if !self.visible
-            || self.search_waiting
-            || self.changing_mask.is_some()
-            || hooks::is_maintenance_paused()
-        {
+        if !self.visible || self.search_waiting || hooks::is_maintenance_paused() {
             return Task::none();
         }
         self.loading = true;
@@ -319,7 +310,7 @@ impl App {
         let storage = self.storage.clone();
         let sort = self.cfg.sort_mode.clone();
         let compact = self.cfg.card_density == "compact";
-        let shield = self.cfg.privacy_mode;
+        let mask_with_note = self.cfg.mask_with_note;
         Task::perform(
             async move {
                 if revision.load(Ordering::Acquire) != ticket {
@@ -327,21 +318,18 @@ impl App {
                 }
                 let generation = storage.generation();
                 history.load(&storage, &sort, true, limit)?;
+                let layout =
+                    Layout::for_query(&history.items, &history.query, compact, mask_with_note);
                 for item in history
                     .items
                     .iter_mut()
-                    .filter(|i| shield || i.is_sensitive)
+                    .filter(|i| mask_with_note && !i.note.trim().is_empty())
                 {
-                    privacy::redact(item, shield && !item.is_sensitive);
+                    privacy::redact(item);
                 }
                 if revision.load(Ordering::Acquire) != ticket {
                     return Err(String::new());
                 }
-                let layout = if shield {
-                    Layout::masked(&history.items, compact)
-                } else {
-                    Layout::for_query(&history.items, &history.query, compact)
-                };
                 Ok(Arc::new(Results {
                     history,
                     layout,
@@ -383,7 +371,9 @@ impl App {
         let prev = self.selected();
         let index = self.history.selected;
         self.list_generation = data.generation;
-        self.assets.forget_sensitive(&data.history.items);
+        if self.cfg.mask_with_note {
+            self.assets.forget_noted(&data.history.items);
+        }
         self.history = data.history;
         if let Some(id) = self.reveal_id() {
             if !self
@@ -396,6 +386,7 @@ impl App {
             }
         }
         self.layout = data.layout;
+        self.sync_reveal_layout();
         self.can_undo = data.can_undo;
         self.dirty = false;
         self.history.selected = prev
@@ -438,7 +429,6 @@ impl App {
     }
 
     fn search(&mut self, typing: bool) -> Task<Msg> {
-        self.relock_preview();
         self.page_revision += 1;
         self.page = Page::List;
         self.status.clear();
@@ -507,16 +497,12 @@ impl App {
                 self.hide_other_reveal(Some(id));
                 let item = &self.history.items[i];
                 if page == Page::Note(id) {
-                    if self.is_masked(item) {
-                        return Ok(self.open_preview(id));
-                    }
                     self.edit.clone_from(&item.note);
                 }
                 if page == Page::Delete(id)
                     && !self.cfg.confirm_delete
                     && !item.pinned
                     && !item.top_pinned
-                    && !item.is_sensitive
                     && item.note.is_empty()
                 {
                     self.page = page;
@@ -626,7 +612,7 @@ impl App {
             || self.storage.is_policy_untrusted()
             || self.storage.is_degraded_fallback();
         self.viewport = Self::list_height(self.size.height, self.protected);
-        let privacy_changed = self.cfg.privacy_mode != cfg.privacy_mode;
+        let privacy_changed = self.cfg.mask_with_note != cfg.mask_with_note;
         let capture_changed = reload || self.cfg.prevent_capture != cfg.prevent_capture;
         let refresh = reload
             || privacy_changed
@@ -671,7 +657,7 @@ impl App {
             tasks.push(self.close_role(Role::Preview));
         }
         if refresh {
-            tasks.push(self.query(reload, false));
+            tasks.push(self.query(reload || privacy_changed, false));
         }
         Task::batch(tasks)
     }
@@ -720,13 +706,8 @@ impl App {
             Msg::Ui(id, event) => return self.ui_event(id, event),
             Msg::Idle => return Ok(self.reclaim()),
             Msg::ControlChanged(down) => self.registry.ctrl = self.visible && down,
-            Msg::TogglePrivacy => return self.toggle_privacy(),
             Msg::ToggleReveal(id) => return self.toggle_reveal(id),
             Msg::Revealed(ticket, result) => self.accept_reveal(ticket, result)?,
-            Msg::SetSensitive(id, on) => return self.set_sensitive(id, on),
-            Msg::SensitivitySaved(id, generation, result) => {
-                return Ok(self.sensitivity_saved(id, generation, result))
-            }
             Msg::Locked => {
                 self.prefs_closed();
                 let clear = self.invalidate_history();
@@ -920,8 +901,12 @@ impl App {
             Msg::Save => {
                 let value = self.edit.trim().to_owned();
                 return match self.page {
-                    Page::Note(id) => Ok(self
-                        .mutate(move |db| db.update_note(id, &value).map(|_| "备注已保存".into()))),
+                    Page::Note(id) => {
+                        self.clear_reveal();
+                        Ok(self.mutate(move |db| {
+                            db.update_note(id, &value).map(|_| "备注已保存".into())
+                        }))
+                    }
                     Page::Rename(id) => Ok(self.mutate(move |db| {
                         db.rename_group(id, &value).map(|_| "分组已重命名".into())
                     })),
@@ -1153,7 +1138,7 @@ impl App {
             async move {
                 let item = storage
                     .get_by_id(id)?
-                    .filter(|i| i.kind == "image" && !i.is_sensitive)
+                    .filter(|i| i.kind == "image")
                     .ok_or("当前记录不可复制图片路径")?;
                 let path = storage
                     .resolve_image_source_path(&item)
@@ -1240,15 +1225,15 @@ impl App {
         let storage = self.storage.clone();
         let generation = self.list_generation;
         let revealed = self.preview.id == Some(id) && self.preview.ready();
-        let shield = self.cfg.privacy_mode;
+        let mask_with_note = self.cfg.mask_with_note;
         Ok(Task::perform(
             async move {
                 let item = storage.get_by_id(id)?.ok_or("记录已不存在")?;
                 if storage.generation() != generation || hooks::is_maintenance_paused() {
                     return Err("数据库已切换，请重试".into());
                 }
-                if (shield || item.is_sensitive) && !revealed {
-                    return Err("请先在预览中显示敏感内容".into());
+                if mask_with_note && !item.note.trim().is_empty() && !revealed {
+                    return Err("请先按空格预览原文".into());
                 }
                 match (item.kind.as_str(), item.sub_kind.as_str()) {
                     ("image", _) => {

@@ -35,10 +35,8 @@ pub struct Document {
 
 impl Drop for Document {
     fn drop(&mut self) {
-        if !self.item.is_sensitive {
-            return;
-        }
-        crate::privacy::redact(&mut self.item, false);
+        crate::privacy::redact(&mut self.item);
+        self.item.note.zeroize();
         if let Viewer::Files(files) = &mut self.view {
             for file in files {
                 file.path.zeroize();
@@ -119,20 +117,9 @@ pub fn size_label(bytes: u64) -> String {
     }
 }
 
-pub fn load(
-    storage: Storage,
-    generation: u64,
-    id: i64,
-    reveal: bool,
-    shield: bool,
-) -> Result<Option<Arc<Document>>, String> {
+pub fn load(storage: Storage, generation: u64, id: i64) -> Result<Arc<Document>, String> {
     let lock = guard(&storage, generation)?;
     let mut item = storage.get_by_id(id)?.ok_or("记录已不存在")?;
-    item.is_sensitive |= shield;
-    if item.is_sensitive && !reveal {
-        crate::privacy::redact(&mut item, false);
-        return Ok(None);
-    }
     let view = match item.kind.as_str() {
         "image" => {
             let path = storage
@@ -203,7 +190,7 @@ pub fn load(
     if !current(&storage, generation) {
         return Err("预览记录已过期".into());
     }
-    Ok(Some(Arc::new(Document { item, view })))
+    Ok(Arc::new(Document { item, view }))
 }
 
 fn detect_language(value: &str) -> Option<&'static str> {

@@ -1561,11 +1561,6 @@ fn control_change(msg: u32, vk: u32, is_down: impl Fn(i32) -> bool) -> Option<bo
     }
 }
 
-fn repeating_shield_key(vk: u32, modifiers: u32, is_down: impl FnOnce(i32) -> bool) -> bool {
-    // 钩子先于异步键状态更新。长按 Ctrl+H 时，第二次到达前 H 已处于按下状态。
-    vk == 0x48 && modifiers == 2 && is_down(vk as i32)
-}
-
 /// 低级键盘钩子：拦截 Win + V 并防止松开 Win 时触发开始菜单
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
@@ -1641,9 +1636,6 @@ unsafe extern "system" fn low_level_keyboard_proc(
             let typing = !ctrl && !win && !alt && popup_printable_key(kb.vkCode);
             if typing || crate::shortcuts::is_hook_panel_nav_key(kb.vkCode, ctrl, shift, alt, win) {
                 if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
-                    if repeating_shield_key(kb.vkCode, modifiers, |vk| GetAsyncKeyState(vk) < 0) {
-                        return LRESULT(1);
-                    }
                     let host = HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _);
                     let _ = PostMessageW(host, WM_APP_NAVIGATE, WPARAM(kb.vkCode as usize | ((ctrl as usize)<<8) | ((shift as usize)<<9) | ((alt as usize)<<10)), LPARAM(0));
                 }
@@ -2044,14 +2036,6 @@ mod tests {
         assert_eq!(attempts, 2);
         assert_eq!(live, previous);
         assert_eq!(result.unwrap_err(), "F10 被占用");
-    }
-
-    #[test]
-    fn holding_ctrl_h_is_a_single_toggle_and_does_not_affect_typing() {
-        assert!(!repeating_shield_key(0x48, 2, |_| false));
-        assert!(repeating_shield_key(0x48, 2, |key| key == 0x48));
-        assert!(!repeating_shield_key(0x48, 0, |_| true));
-        assert!(!repeating_shield_key(0x28, 2, |_| true));
     }
 
     #[test]

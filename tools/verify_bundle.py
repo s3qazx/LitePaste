@@ -78,10 +78,15 @@ def verify_setup(path):
                 "安装器不是有效的 x86/x64 Windows 可执行文件")
 
 
+def is_release_dir(folder):
+    dist = PROJECT / "dist"
+    return folder == dist or (folder.parent == dist and re.fullmatch(r"r[1-9][0-9]*", folder.name) is not None)
+
+
 def unpack(archive, root, version):
     archive = archive.resolve(strict=True)
     name = f"LitePaste-v{version}-windows-x64"
-    require(archive == PROJECT / "dist" / f"{name}.zip", "请指定 dist 下对应版本的本地 ZIP")
+    require(is_release_dir(archive.parent) and archive.name == f"{name}.zip", "请指定 dist 下对应版本的本地 ZIP")
     setup = archive.with_name(f"{name}-setup.exe")
     sums = archive.with_suffix(".sha256").read_text(encoding="ascii").splitlines()
     hashes = [sha256(archive), sha256(setup)]

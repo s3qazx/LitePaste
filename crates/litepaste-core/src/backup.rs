@@ -1903,13 +1903,13 @@ pub fn write_machine_policy_to_conn(
 }
 
 /// 针对首次升级的旧版 (v1.0.0) 自定义目录策略映射表执行无损隐私升级：
-/// 完整保留 `excluded_apps`、隐私策略（若原为 `"off"` 则提升为 `"mask"`）与全部快捷键，仅隔离未经验证的外部可执行程序与自动提权项。
+/// 完整保留 `excluded_apps`、隐私策略（旧版 mask 与 off 合并）与全部快捷键，仅隔离未经验证的外部可执行程序与自动提权项。
 fn sanitize_legacy_custom_policy_map(
     conn_for_backup: Option<&Connection>,
     map: &mut std::collections::BTreeMap<String, String>,
 ) -> Option<String> {
-    if map.get("secret_policy").map(String::as_str) == Some("off") {
-        map.insert("secret_policy".into(), "mask".into());
+    if map.get("secret_policy").map(String::as_str) == Some("mask") {
+        map.insert("secret_policy".into(), "off".into());
     }
     if map.get("ocr_vision_auto").map(String::as_str) == Some("1") {
         map.insert("ocr_vision_auto".into(), "0".into());
@@ -4790,7 +4790,7 @@ mod tests {
                 fallback
             };
             let offline = open_offline();
-            assert_eq!(offline.load_settings().secret_policy, "mask");
+            assert_eq!(offline.load_settings().secret_policy, "off");
             assert!(!offline.is_policy_untrusted());
             drop(offline);
 
@@ -6915,7 +6915,8 @@ mod tests {
         let recovered_cfg = degraded_store.load_settings();
         assert!(!recovered_cfg.run_as_admin);
         assert!(recovered_cfg.ocr_rapidocr_exe.is_empty());
-        assert_eq!(recovered_cfg.secret_policy, "mask");
+        // 已验证的本机策略优先，旧 mask 与正常默认值都映射为 off。
+        assert_eq!(recovered_cfg.secret_policy, "off");
         let f_row = degraded_store
             .query("all", "files", "", 10)
             .unwrap()

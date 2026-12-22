@@ -178,6 +178,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         storage
     } else {
         diagnostics::install_panic_hook(Storage::app_config_dir()?);
+        if options.safe_mode {
+            // 启动迁移先于窗口和监听线程，安全模式必须在打开数据库前生效。
+            hooks::set_capture_paused(true);
+        }
         Storage::open()?
     };
     let mut cfg = storage.load_settings();

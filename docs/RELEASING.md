@@ -38,7 +38,7 @@ python .\tools\verify_bundle.py .\dist\LitePaste-v1.2.1-windows-x64.zip
 
 [冒烟脚本](../.github/scripts/windows-smoke.ps1)在本地调用 [verify_bundle.py](../tools/verify_bundle.py)，在隔离副本中检查脱敏诊断、合成图片推理和识别进程退出情况。该路径不启动托盘或剪贴板监听。最后一条命令使用生成的 ZIP 重做检查。测试数据与报告位于 `target\validation\`。
 
-[本地打包脚本](../tools/package-local.ps1)校验程序版本、文档和 OCR 资产，复查 ZIP 内容，并调用 [Inno Setup 配置](../.github/installer/LitePaste.iss)生成安装器。脚本不会执行安装或上传文件。若 `dist\` 已存在同名文件或展开目录，脚本会停止。先检查旧目录中是否有用户数据，避免覆盖或误删。
+[本地打包脚本](../tools/package-local.ps1)校验程序版本、文档和 OCR 资产，复查 ZIP 内容，并调用 [Inno Setup 配置](../.github/installer/LitePaste.iss)生成安装器。脚本不会执行安装或上传文件。若 `dist\` 已存在同名文件或展开目录，脚本会停止。同版本修订可给打包命令追加 `-Revision r2`，本次输出和后续校验路径均改用 `dist\r2\`，保留旧包和便携数据。
 
 | `dist\` 中的本地输出 | 核对内容 |
 | --- | --- |

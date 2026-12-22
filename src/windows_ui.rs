@@ -406,17 +406,17 @@ impl App {
                     if position.distance(origin) >= 6.0 {
                         self.press = None;
                         if !self.demo {
-                            if self.changing_mask == Some(clip)
-                                || self
-                                    .history
-                                    .items
-                                    .iter()
-                                    .find(|item| item.id == clip)
-                                    .is_none_or(|item| self.is_masked(item))
+                            if self
+                                .history
+                                .items
+                                .iter()
+                                .find(|item| item.id == clip)
+                                .is_none_or(|item| self.is_masked(item))
                             {
                                 return Err("已遮罩的记录不能直接拖出".into());
                             }
                             let db = self.storage.clone();
+                            let mask_with_note = self.cfg.mask_with_note;
                             let generation = self.list_generation;
                             return Ok(Task::perform(
                                 async move {
@@ -428,8 +428,8 @@ impl App {
                                         return Err("数据目录已切换，请重新拖出".into());
                                     }
                                     let item = db.get_by_id(clip)?.ok_or("记录已不存在")?;
-                                    if item.is_sensitive {
-                                        return Err("敏感记录不能直接拖出".into());
+                                    if mask_with_note && !item.note.trim().is_empty() {
+                                        return Err("已遮罩的记录不能直接拖出".into());
                                     }
                                     if stale() {
                                         return Err("数据目录已切换，请重新拖出".into());
@@ -605,6 +605,16 @@ impl App {
     pub fn sync_preview(&mut self) -> Task<Msg> {
         if self.registry.preview.is_some() {
             return match self.selected() {
+                // 仅用户主动打开详情时展示有备注的原文，搜索与自动跟随不能揭示它。
+                Some(id)
+                    if self.preview.id != Some(id)
+                        && self
+                            .history
+                            .current()
+                            .is_some_and(|item| self.is_masked(item)) =>
+                {
+                    self.close_role(Role::Preview)
+                }
                 Some(id) if self.preview.id != Some(id) => self.preview_clip(id),
                 None => self.close_role(Role::Preview),
                 _ => Task::none(),

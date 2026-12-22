@@ -119,19 +119,6 @@ impl App {
         match action {
             "" if !preview && c && !s && !a && vk == 0x4C => return self.open(Page::Filter),
             "" if !preview && c && !s && !a && vk == 0x47 => return self.open(Page::Groups),
-            "" if !preview && c && !s && !a && vk == 0x48 => {
-                if [
-                    &self.cfg.wake_hotkey,
-                    &self.cfg.settings_hotkey,
-                    &self.cfg.pause_hotkey,
-                ]
-                .iter()
-                .any(|key| key.eq_ignore_ascii_case("Ctrl+H"))
-                {
-                    return Ok(Task::none());
-                }
-                return self.handle(Msg::TogglePrivacy);
-            }
             "focus_search" => {
                 self.focus_popup();
                 return Ok(operation::focus("search").chain(operation::select_all("search")));

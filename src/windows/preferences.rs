@@ -775,21 +775,23 @@ impl App {
         let p = &self.prefs;
         let privacy = group(column![
             field(
+                "有备注时默认隐藏原内容（显示备注）",
+                "卡片显示备注，粘贴仍使用原内容。悬停时点击眼睛可临时查看原内容。",
+                container(switch(self.cfg.mask_with_note, S::MaskWithNote)).id("mask-with-note")
+            ),
+            line(),
+            field(
+                "自动跳过敏感凭据不录",
+                "仅针对新复制的内容。检测到密钥、令牌等凭据时不写入历史。",
+                container(switch(self.cfg.secret_policy == "skip", S::SkipSecrets))
+                    .id("skip-secrets")
+            ),
+            line(),
+            field(
                 "防截屏与录屏捕获",
                 "请求 Windows 从屏幕捕获中排除三个窗口，效果取决于捕获方式。",
                 switch(self.cfg.prevent_capture, S::PreventCapture)
             ),
-            line(),
-            field(
-                "新记录中的敏感凭据",
-                "",
-                choice(
-                    &self.cfg.secret_policy,
-                    &[("mask", "自动遮罩"), ("skip", "跳过不录"), ("off", "关闭")],
-                    S::Secrets
-                )
-            ),
-            muted("自动遮罩仍将原文保存在本地。跳过不录会忽略检测到的敏感内容。"),
             line(),
             text("排除指定应用").size(14),
             row![
@@ -890,8 +892,7 @@ impl App {
                 hint("切换分组", "Tab / Shift+Tab"),
                 hint("打开记录菜单", "Shift+F10 / 菜单键"),
                 hint("筛选来源 · 管理分组", "Ctrl+L  ·  Ctrl+G"),
-                hint("全局隐私遮罩", "Ctrl+H"),
-                muted("Ctrl+H、Ctrl+L 和 Ctrl+G 如已绑定面板动作，优先执行自定义动作。"),
+                muted("Ctrl+L 和 Ctrl+G 如已绑定面板动作，优先执行自定义动作。"),
                 line(),
                 hint("菜单移动 · 首尾", "↑ / ↓ 或 Tab / Shift+Tab  ·  Home / End"),
                 hint("执行 · 返回", "Enter  ·  Esc"),
@@ -1054,5 +1055,37 @@ impl App {
             line(),
             row![space().width(Fill), btn("取消", P::Cancel), confirm].spacing(8)
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::sample;
+    use iced::Size;
+    use iced_test::{selector, Simulator};
+
+    #[test]
+    fn privacy_switches_control_note_display_and_skipping_independently() {
+        let mut app = sample("privacy-switches");
+        app.prefs.tab = Tab::Privacy;
+        for enabled in [true, false] {
+            app.cfg.mask_with_note = enabled;
+            app.cfg.secret_policy = if enabled { "off" } else { "skip" }.into();
+            let mut ui = Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(780., 560.),
+                app.preferences_view(),
+            );
+            assert!(ui.find("有备注时默认隐藏原内容（显示备注）").is_ok());
+            assert!(ui.find("自动跳过敏感凭据不录").is_ok());
+            ui.click(selector::id("mask-with-note")).unwrap();
+            ui.click(selector::id("skip-secrets")).unwrap();
+            assert!(matches!(
+                ui.into_messages().collect::<Vec<_>>().as_slice(),
+                [Msg::Prefs(P::Set(S::MaskWithNote(mask))), Msg::Prefs(P::Set(S::SkipSecrets(skip)))]
+                    if *mask != enabled && *skip == enabled
+            ));
+        }
     }
 }

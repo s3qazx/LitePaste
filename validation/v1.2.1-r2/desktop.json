@@ -1,0 +1,583 @@
+{
+  "desktop": {
+    "path": "LPProbe-42256-455900",
+    "backend": "default",
+    "safe_mode": true,
+    "demo": {
+      "private_mib": 15.43,
+      "working_set_mib": 34.36
+    },
+    "popup": [
+      570,
+      900,
+      1,
+      [
+        [
+          3,
+          255
+        ],
+        [
+          22,
+          255
+        ],
+        [
+          17,
+          255
+        ]
+      ]
+    ],
+    "demo_concealed": true,
+    "safe_mode_skips_repair": true,
+    "hidden": {
+      "private_mib": 3.99,
+      "working_set_mib": 15.84
+    },
+    "first_ms": 64.348,
+    "dpi": 144,
+    "panel": {
+      "private_mib": 15.77,
+      "working_set_mib": 34.41
+    },
+    "dark": [
+      570,
+      900,
+      1,
+      [
+        [
+          10,
+          255
+        ],
+        [
+          21,
+          249
+        ],
+        [
+          17,
+          253
+        ]
+      ]
+    ],
+    "noactivate": true,
+    "toolwindow": true,
+    "topmost": true,
+    "ctrl-down": [
+      570,
+      900,
+      1,
+      [
+        [
+          10,
+          255
+        ],
+        [
+          21,
+          249
+        ],
+        [
+          17,
+          253
+        ]
+      ]
+    ],
+    "ctrl-up": [
+      570,
+      900,
+      1,
+      [
+        [
+          10,
+          255
+        ],
+        [
+          21,
+          249
+        ],
+        [
+          17,
+          253
+        ]
+      ]
+    ],
+    "ctrl_badges": true,
+    "preview": [
+      998,
+      754,
+      1,
+      [
+        [
+          19,
+          255
+        ],
+        [
+          21,
+          255
+        ],
+        [
+          27,
+          255
+        ]
+      ]
+    ],
+    "preview_docking": {
+      "panel": [
+        60,
+        64,
+        630,
+        964
+      ],
+      "companion": [
+        648,
+        109,
+        1668,
+        919
+      ],
+      "overlap_px": 0,
+      "topmost": true,
+      "above": true
+    },
+    "normal_settings": true,
+    "settings": [
+      1148,
+      784,
+      1,
+      [
+        [
+          10,
+          255
+        ],
+        [
+          21,
+          255
+        ],
+        [
+          26,
+          255
+        ]
+      ]
+    ],
+    "pinned_settings": {
+      "panel": [
+        60,
+        64,
+        630,
+        964
+      ],
+      "companion": [
+        648,
+        94,
+        1818,
+        934
+      ],
+      "overlap_px": 0,
+      "topmost": true,
+      "above": true
+    },
+    "settings_demoted": true,
+    "hot_ms": [
+      1.355,
+      1.09,
+      1.382,
+      1.204,
+      1.469,
+      1.18,
+      1.105,
+      1.069,
+      1.196,
+      1.211,
+      1.022,
+      1.247,
+      1.28,
+      1.434,
+      1.616,
+      1.251,
+      1.286,
+      1.541,
+      1.206,
+      1.034
+    ],
+    "hot_median_ms": 1.229,
+    "retained_mib": 51.43,
+    "idle_seconds": 60.007,
+    "idle_mib": [
+      2.68,
+      2.71,
+      2.72
+    ],
+    "cold_ms": 29.256,
+    "rebuilt": [
+      570,
+      900,
+      1,
+      [
+        [
+          10,
+          255
+        ],
+        [
+          21,
+          249
+        ],
+        [
+          17,
+          253
+        ]
+      ]
+    ],
+    "session_lock_cleared": true,
+    "exit_ms": 71.91,
+    "worker_count": 0,
+    "worker_exit_codes": [],
+    "clean_exit": true,
+    "scroll": [
+      570,
+      900,
+      1,
+      [
+        [
+          10,
+          248
+        ],
+        [
+          21,
+          249
+        ],
+        [
+          17,
+          253
+        ]
+      ]
+    ],
+    "scroll_test": {
+      "redraws": 336,
+      "redraws_per_second": 67.10277612972116,
+      "rows": 10000,
+      "seconds": 5.0072444
+    }
+  },
+  "notes": {
+    "path": "LPProbe-31080-501500",
+    "backend": "default",
+    "safe_mode": true,
+    "demo": {
+      "private_mib": 16.01,
+      "working_set_mib": 34.83
+    },
+    "popup": [
+      570,
+      900,
+      1,
+      [
+        [
+          3,
+          255
+        ],
+        [
+          22,
+          255
+        ],
+        [
+          17,
+          255
+        ]
+      ]
+    ],
+    "notes": [
+      570,
+      900,
+      1,
+      [
+        [
+          3,
+          255
+        ],
+        [
+          22,
+          255
+        ],
+        [
+          17,
+          255
+        ]
+      ]
+    ],
+    "notes-preview": [
+      998,
+      754,
+      1,
+      [
+        [
+          15,
+          255
+        ],
+        [
+          23,
+          255
+        ],
+        [
+          42,
+          255
+        ]
+      ]
+    ],
+    "notes-off": [
+      570,
+      900,
+      1,
+      [
+        [
+          3,
+          255
+        ],
+        [
+          22,
+          255
+        ],
+        [
+          17,
+          255
+        ]
+      ]
+    ],
+    "notes-restarted": [
+      570,
+      900,
+      1,
+      [
+        [
+          3,
+          255
+        ],
+        [
+          22,
+          255
+        ],
+        [
+          17,
+          255
+        ]
+      ]
+    ],
+    "notes-cleared": [
+      570,
+      900,
+      1,
+      [
+        [
+          3,
+          255
+        ],
+        [
+          22,
+          255
+        ],
+        [
+          17,
+          255
+        ]
+      ]
+    ],
+    "notes_persisted_and_cleared": true,
+    "capture_on": [
+      17,
+      17,
+      17
+    ],
+    "capture_off": [
+      0,
+      0,
+      0
+    ]
+  },
+  "dialog": {
+    "path": "LPProbe-51456-056600",
+    "backend": "default",
+    "safe_mode": true,
+    "demo": {
+      "private_mib": 15.54,
+      "working_set_mib": 34.44
+    },
+    "popup": [
+      570,
+      900,
+      1,
+      [
+        [
+          3,
+          255
+        ],
+        [
+          22,
+          255
+        ],
+        [
+          17,
+          255
+        ]
+      ]
+    ],
+    "demo_concealed": true,
+    "safe_mode_skips_repair": true,
+    "hidden": {
+      "private_mib": 3.98,
+      "working_set_mib": 15.82
+    },
+    "first_ms": 64.927,
+    "dpi": 144,
+    "panel": {
+      "private_mib": 15.93,
+      "working_set_mib": 34.57
+    },
+    "dark": [
+      570,
+      900,
+      1,
+      [
+        [
+          10,
+          255
+        ],
+        [
+          21,
+          249
+        ],
+        [
+          17,
+          253
+        ]
+      ]
+    ],
+    "noactivate": true,
+    "toolwindow": true,
+    "topmost": true,
+    "save_dialog": {
+      "above_preview": true,
+      "topmost_owner": true,
+      "own_thread": true,
+      "separate_owner": true
+    },
+    "exit_ms": 77.97,
+    "worker_count": 0,
+    "worker_exit_codes": [],
+    "clean_exit": true
+  },
+  "ocr-exit": {
+    "path": "LPProbe-46100-459100",
+    "backend": "default",
+    "safe_mode": true,
+    "demo": {
+      "private_mib": 15.55,
+      "working_set_mib": 34.46
+    },
+    "popup": [
+      570,
+      900,
+      1,
+      [
+        [
+          3,
+          255
+        ],
+        [
+          22,
+          255
+        ],
+        [
+          17,
+          255
+        ]
+      ]
+    ],
+    "demo_concealed": true,
+    "safe_mode_skips_repair": true,
+    "hidden": {
+      "private_mib": 3.98,
+      "working_set_mib": 15.81
+    },
+    "first_ms": 66.432,
+    "dpi": 144,
+    "panel": {
+      "private_mib": 15.75,
+      "working_set_mib": 34.35
+    },
+    "dark": [
+      570,
+      900,
+      1,
+      [
+        [
+          10,
+          255
+        ],
+        [
+          21,
+          249
+        ],
+        [
+          17,
+          253
+        ]
+      ]
+    ],
+    "noactivate": true,
+    "toolwindow": true,
+    "topmost": true,
+    "ocr-menu": [
+      570,
+      900,
+      1,
+      [
+        [
+          19,
+          255
+        ],
+        [
+          21,
+          246
+        ],
+        [
+          17,
+          252
+        ]
+      ]
+    ],
+    "ocr": [
+      570,
+      900,
+      1,
+      [
+        [
+          10,
+          255
+        ],
+        [
+          21,
+          249
+        ],
+        [
+          17,
+          253
+        ]
+      ]
+    ],
+    "exit_ms": 69.36,
+    "worker_count": 1,
+    "worker_exit_codes": [
+      0
+    ],
+    "clean_exit": true
+  },
+  "early-exit": {
+    "path": "LPProbe-40388-650900",
+    "backend": "default",
+    "safe_mode": true,
+    "early_exit_ms": [
+      67.57,
+      59.2,
+      62.61
+    ],
+    "exit_ms": 62.61,
+    "worker_count": 0,
+    "worker_exit_codes": [],
+    "clean_exit": true
+  }
+}

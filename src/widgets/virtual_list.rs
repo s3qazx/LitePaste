@@ -1,5 +1,5 @@
 //! 视图只为可见条目和两侧各 240px 缓冲区创建组件。
-use crate::{assets, skin, App, Msg};
+use crate::{assets, privacy::RevealedClip, skin, App, Msg};
 use chrono::Local;
 use iced::widget::{button, column, container, scrollable, space, text};
 use iced::{color, highlighter, Center, Color, Element, Fill, Padding};
@@ -73,11 +73,27 @@ impl Drop for CardRowVm {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LayoutMode {
-    Memory,
-    Query,
-    Masked,
+#[derive(Clone, Copy)]
+struct LayoutMode {
+    probe_files: bool,
+    mask_with_note: bool,
+}
+
+fn text_height(chars: impl Iterator<Item = char>, compact: bool) -> f32 {
+    let (max_lines, line_height): (usize, f32) = if compact { (2, 17.55) } else { (3, 19.17) };
+    let mut lines = 1;
+    let mut width = 0;
+    for ch in chars {
+        width += if ch.is_ascii() { 1 } else { 2 };
+        if ch == '\n' || width > 46 {
+            lines += 1;
+            if lines == max_lines {
+                break;
+            }
+            width = 0;
+        }
+    }
+    (lines as f32 * line_height).ceil()
 }
 
 fn language(body: &str) -> Option<(&'static str, &'static str)> {
@@ -132,7 +148,7 @@ fn highlighted(token: &str, body: &str, lines: usize) -> Vec<Span> {
 }
 
 fn classify(item: &ClipItem, masked: bool) -> (Tag, String, Option<&'static str>) {
-    // 隐私记录仅由元数据判定类型。长度、尺寸、文件数量和域名都不能进入标签。
+    // 备注卡片只标明基础类型，不带原文长度、尺寸、文件数量或域名。
     if masked {
         let (tag, label) = match (item.kind.as_str(), item.sub_kind.as_str()) {
             ("image", _) => (Tag::Image, "图片"),
@@ -143,8 +159,10 @@ fn classify(item: &ClipItem, masked: bool) -> (Tag, String, Option<&'static str>
             (_, "path") => (Tag::Files, "路径"),
             (_, "color") => (Tag::Color, "颜色"),
             (_, "url") => (Tag::Link, "链接"),
+            (_, "code") => (Tag::Code, "代码"),
             _ if item.rich_flags & 1 != 0 => (Tag::Html, "HTML"),
             _ if item.rich_flags & 2 != 0 => (Tag::Rtf, "RTF"),
+            _ if language(&item.preview).is_some() => (Tag::Code, "代码"),
             _ => (Tag::Text, "文本"),
         };
         return (tag, label.into(), None);
@@ -202,7 +220,8 @@ impl CardRowVm {
         now: chrono::DateTime<Local>,
         mode: LayoutMode,
     ) -> Self {
-        let masked = item.is_sensitive || mode == LayoutMode::Masked;
+        let note = item.note.trim();
+        let masked = mode.mask_with_note && !note.is_empty();
         let (tag, label, syntax) = classify(item, masked);
         let max_lines = if compact { 2 } else { 3 };
         let swatch = if !masked && tag == Tag::Color {
@@ -211,12 +230,9 @@ impl CardRowVm {
         } else {
             None
         };
-        // 敏感项在切分搜索片段、色块和代码之前即短路，不生成含明文的展示缓存。
-        let body = if masked {
-            vec![]
-        } else if let Some((before, hit, after)) =
-            extract_match_snippet(&item.match_source, "", query)
-        {
+        // 原文或 OCR 即使命中搜索，也只能从备注中截取展示片段。
+        let search = if masked { note } else { &item.match_source };
+        let body = if let Some((before, hit, after)) = extract_match_snippet(search, "", query) {
             vec![
                 Span::plain(before),
                 Span {
@@ -226,6 +242,8 @@ impl CardRowVm {
                 },
                 Span::plain(after),
             ]
+        } else if masked {
+            vec![Span::plain(note.to_owned())]
         } else if let Some(token) = syntax {
             highlighted(token, &item.preview, max_lines)
         } else if tag == Tag::Image {
@@ -241,7 +259,7 @@ impl CardRowVm {
             (false, None)
         } else if tag == Tag::Image {
             (false, Some(item.hash.clone()))
-        } else if mode == LayoutMode::Query {
+        } else if mode.probe_files {
             assets::file_info(item)
         } else {
             (false, None)
@@ -267,25 +285,7 @@ impl CardRowVm {
         } else {
             0.0
         };
-        let line_height = if compact { 13.0 * 1.35 } else { 13.5 * 1.42 };
-        let mut lines = 1;
-        let mut width = 0;
-        for ch in body.iter().flat_map(|span| span.text.chars()) {
-            width += if ch.is_ascii() { 1 } else { 2 };
-            if ch == '\n' || width > 46 {
-                width = 0;
-                lines += 1;
-            }
-        }
-        // 单条显隐只替换内容，不让列表高度暴露原文长度或随揭示动作跳动。
-        let body_height = if masked {
-            match (tag, compact) {
-                (Tag::Image, true) => 62.0,
-                (Tag::Image, false) => 92.0,
-                (_, true) => 36.0,
-                (_, false) => 40.0,
-            }
-        } else if tag == Tag::Image {
+        let body_height = if !masked && tag == Tag::Image {
             let caption = if body.is_empty() { 0.0 } else { 22.0 };
             if compact {
                 image_height.max(38.0)
@@ -293,20 +293,10 @@ impl CardRowVm {
                 image_height + caption
             }
         } else {
-            (lines.min(max_lines) as f32 * line_height)
-                .ceil()
-                .max(image_height)
+            text_height(body.iter().flat_map(|span| span.text.chars()), compact).max(image_height)
         };
-        let safe = |value: &str| {
-            if item.is_sensitive {
-                String::new()
-            } else {
-                value.to_owned()
-            }
-        };
-        let note = safe(&item.note);
-        let group = safe(&item.group_name);
-        let labels = if !masked && note.is_empty() && group.is_empty() {
+        let group = item.group_name.clone();
+        let labels = if (masked || note.is_empty()) && group.is_empty() {
             0.0
         } else {
             24.0
@@ -324,15 +314,11 @@ impl CardRowVm {
             label,
             swatch,
             source: item.source_app.clone(),
-            source_exe_key: if item.is_sensitive {
-                String::new()
-            } else {
-                item.source_exe.to_ascii_lowercase()
-            },
+            source_exe_key: item.source_exe.to_ascii_lowercase(),
             thumb_key,
             file_missing,
             body,
-            note,
+            note: note.to_owned(),
             group,
             shortcut_slot: (i < litepaste_core::shortcuts::QUICK_COUNT).then_some(i),
             time: format_relative_time_at(item.updated_at, now),
@@ -348,6 +334,8 @@ impl CardRowVm {
 pub struct Layout {
     pub prefix_y: Vec<f32>,
     pub rows: Vec<CardRowVm>,
+    // 仅记录临时展开行的索引和备注原高，不缓存原文或图片。
+    expanded: Option<(usize, f32)>,
 }
 
 impl Default for Layout {
@@ -355,6 +343,7 @@ impl Default for Layout {
         Self {
             prefix_y: vec![0.0],
             rows: Vec::new(),
+            expanded: None,
         }
     }
 }
@@ -372,25 +361,60 @@ fn row_padding(index: usize, len: usize, compact: bool) -> Padding {
 
 impl Layout {
     pub fn new(items: &[ClipItem], query: &str, compact: bool) -> Self {
-        Self::build(items, query, compact, LayoutMode::Memory)
+        Self::build(
+            items,
+            query,
+            compact,
+            LayoutMode {
+                probe_files: false,
+                mask_with_note: true,
+            },
+        )
     }
 
     /// 仅供后台查询任务使用，渲染和滚动压测使用纯内存布局。
-    pub fn for_query(items: &[ClipItem], query: &str, compact: bool) -> Self {
-        Self::build(items, query, compact, LayoutMode::Query)
+    pub fn for_query(items: &[ClipItem], query: &str, compact: bool, mask_with_note: bool) -> Self {
+        Self::build(
+            items,
+            query,
+            compact,
+            LayoutMode {
+                probe_files: true,
+                mask_with_note,
+            },
+        )
     }
 
-    pub fn masked(items: &[ClipItem], compact: bool) -> Self {
-        Self::build(items, "", compact, LayoutMode::Masked)
-    }
-
-    pub fn mask_row(&mut self, index: usize, item: &ClipItem, compact: bool) {
-        let Some(row) = self.rows.get_mut(index).filter(|row| row.id == item.id) else {
+    pub fn set_reveal(&mut self, reveal: Option<&RevealedClip>, compact: bool) {
+        if let Some((index, height)) = self.expanded.take() {
+            self.resize_body(index, height);
+        }
+        let Some(clip) = reveal else { return };
+        let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.masked && row.id == clip.id)
+        else {
             return;
         };
-        let masked = CardRowVm::new(item, index, "", compact, Local::now(), LayoutMode::Masked);
-        let delta = masked.estimated_height - row.estimated_height;
-        *row = masked;
+        self.expanded = Some((index, self.rows[index].body_height));
+        let height = if clip.thumb.is_some() {
+            if compact {
+                72.
+            } else {
+                116.
+            }
+        } else {
+            text_height(clip.text_preview.chars(), compact)
+        };
+        self.resize_body(index, height);
+    }
+
+    fn resize_body(&mut self, index: usize, height: f32) {
+        let row = &mut self.rows[index];
+        let delta = height - row.body_height;
+        row.body_height = height;
+        row.estimated_height += delta;
         for y in &mut self.prefix_y[index + 1..] {
             *y += delta;
         }
@@ -407,7 +431,11 @@ impl Layout {
             prefix_y.push(prefix_y[i] + row.estimated_height + padding.top + padding.bottom);
             rows.push(row);
         }
-        Self { prefix_y, rows }
+        Self {
+            prefix_y,
+            rows,
+            expanded: None,
+        }
     }
 
     pub fn range(&self, offset: f32, viewport: f32) -> Range<usize> {
@@ -670,7 +698,7 @@ mod tests {
             .insert(failed.id, "private OCR detail".into());
         app.history.items = vec![picture, missing, photo, failed];
         app.history.total = app.history.items.len();
-        app.layout = Layout::for_query(&app.history.items, "", true);
+        app.layout = Layout::for_query(&app.history.items, "", true, true);
         assert!(app.layout.rows[0].image_height > 0.);
         assert!(app.layout.rows[1].file_missing);
         let mut ui = Simulator::with_size(iced::Settings::default(), app.size, view(&app));
@@ -682,86 +710,138 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_items_keep_source_and_type_but_no_content_or_notes() {
-        let mut item = item();
-        item.kind = "image".into();
-        item.is_sensitive = true;
-        item.note = "private note".into();
-        item.source_exe = "secret.exe".into();
-        item.group_name = "private group".into();
-        item.match_source = "private match".into();
-        item.ocr_text = "private OCR".into();
-        let layout = Layout::new(&[item], "private", false);
-        let vm = &layout.rows[0];
-        assert!(vm.masked);
-        assert_eq!(vm.tag, Tag::Image);
-        assert_eq!(vm.label, "图片");
-        assert_eq!(vm.source, "记事本");
-        assert_eq!(vm.image_height, 0.0);
-        assert!(vm.note.is_empty() && vm.group.is_empty());
-        assert!(vm.source_exe_key.is_empty() && vm.thumb_key.is_none() && !vm.file_missing);
-        assert!(vm.body.is_empty());
+    fn note_masks_only_the_original_and_searches_the_note_exclusively() {
+        let mut clip = item();
+        clip.kind = "image".into();
+        clip.is_sensitive = true;
+        clip.note = "  生产数据库密码  ".into();
+        clip.source_exe = "Notepad.exe".into();
+        clip.group_name = "项目".into();
+        clip.match_source = "private match".into();
+        clip.ocr_text = "private OCR".into();
+        for query in ["", "private", "OCR", "数据库"] {
+            let layout = Layout::for_query(std::slice::from_ref(&clip), query, false, true);
+            let vm = &layout.rows[0];
+            assert!(vm.masked && vm.thumb_key.is_none() && !vm.file_missing);
+            assert_eq!(vm.tag, Tag::Image);
+            assert_eq!(vm.label, "图片");
+            assert_eq!(vm.source, "记事本");
+            assert_eq!(vm.source_exe_key, "notepad.exe");
+            assert_eq!(vm.group, "项目");
+            assert_eq!(vm.image_height, 0.);
+            assert_eq!(vm.body_height, 20.);
+            let displayed: String = vm.body.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(displayed, "生产数据库密码");
+            assert_eq!(
+                vm.body.iter().any(|s| s.matched && s.text == "数据库"),
+                query == "数据库"
+            );
+        }
+        let normal = Layout::for_query(&[clip], "", false, false);
+        assert!(!normal.rows[0].masked);
+        assert!(normal.rows[0].thumb_key.is_some());
+        assert_eq!(normal.rows[0].note, "生产数据库密码");
     }
 
     #[test]
-    fn global_mask_never_uses_preview_or_length_to_build_cards() {
-        let mut item = item();
-        item.note = "待处理".into();
-        item.group_name = "项目".into();
-        item.source_exe = "NotePad.exe".into();
-        item.match_source = "private match".into();
-        item.ocr_text = "private OCR".into();
+    fn note_content_uses_normal_text_height_and_generic_type_labels() {
+        let mut clip = item();
+        clip.note = "待处理".into();
+        clip.match_source = "private match".into();
+        let plain = Layout::new(&[item()], "", false);
         for (kind, subtype, preview, expected) in [
             ("text", "", "private", "文本"),
+            ("text", "", "fn private() {}", "代码"),
             ("text", "url", "https://private.example/", "链接"),
             ("text", "color", "#5E5CE6", "颜色"),
             ("files", "", "private.pdf", "文件"),
             ("image", "", "private.png", "图片"),
         ] {
-            item.kind = kind.into();
-            item.sub_kind = subtype.into();
-            item.preview = preview.into();
-            let short = Layout::masked(std::slice::from_ref(&item), false);
-            item.preview = preview.repeat(100);
-            item.char_count += 1000;
-            item.width += 100;
-            item.height += 200;
-            let long = Layout::masked(std::slice::from_ref(&item), false);
-            assert_eq!(short.prefix_y, long.prefix_y);
-            for vm in [&short.rows[0], &long.rows[0]] {
-                assert!(vm.masked && vm.body.is_empty());
-                assert!(vm.swatch.is_none() && vm.thumb_key.is_none() && !vm.file_missing);
-                assert_eq!(vm.label, expected);
-                assert_eq!(vm.note, "待处理");
-                assert_eq!(vm.group, "项目");
-                assert_eq!(vm.source_exe_key, "notepad.exe");
+            clip.kind = kind.into();
+            clip.sub_kind = subtype.into();
+            clip.preview = preview.repeat(100);
+            clip.char_count = 1000;
+            clip.width = 1024;
+            clip.height = 768;
+            let layout = Layout::for_query(std::slice::from_ref(&clip), "private", false, true);
+            assert_eq!(plain.prefix_y, layout.prefix_y);
+            let vm = &layout.rows[0];
+            assert!(vm.masked && vm.body.len() == 1);
+            assert!(vm.swatch.is_none() && vm.thumb_key.is_none() && !vm.file_missing);
+            assert_eq!(vm.label, expected);
+            assert_eq!(vm.body[0].text, "待处理");
+            assert!(vm.body[0].syntax.is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_sensitive_flag_alone_does_not_hide_any_format() {
+        let mut clip = item();
+        clip.is_sensitive = true;
+        for note in ["", " \t\n "] {
+            clip.note = note.into();
+            for (kind, preview, expected) in [
+                ("text", "private", Tag::Text),
+                ("text", "fn private() {}", Tag::Code),
+                ("files", "private.pdf", Tag::Files),
+                ("image", "private.png", Tag::Image),
+            ] {
+                clip.kind = kind.into();
+                clip.preview = preview.into();
+                let layout = Layout::new(std::slice::from_ref(&clip), "", false);
+                let vm = &layout.rows[0];
+                assert!(!vm.masked && vm.note.is_empty());
+                assert_eq!(vm.tag, expected);
+                if expected == Tag::Image {
+                    assert!(vm.thumb_key.is_some() && vm.image_height > 0.);
+                } else {
+                    let rendered: String = vm.body.iter().map(|s| s.text.as_str()).collect();
+                    assert_eq!(rendered, preview);
+                }
             }
         }
     }
 
     #[test]
-    fn masking_one_card_reflows_only_the_following_offsets() {
+    fn reveal_reflows_only_the_active_row_and_restores_the_note_height() {
         for compact in [true, false] {
             let mut items = vec![item(); 3];
             items[1].kind = "image".into();
-            items[1].height = 100;
-            items[1].width = 100;
+            items[1].note = "图片备注".into();
+            items[2].id = 43;
+            items[2].note = "文本备注".into();
             let mut layout = Layout::new(&items, "", compact);
-            assert!(layout.rows[1].thumb_key.is_some());
-            items[1].is_sensitive = true;
-            layout.mask_row(1, &items[1], compact);
-            assert!(layout.rows[1].masked && layout.rows[1].thumb_key.is_none());
-            assert_eq!(layout.prefix_y, Layout::new(&items, "", compact).prefix_y);
-            assert_eq!(layout.rows[2].body[0].text, "private");
+            let folded = layout.prefix_y.clone();
+            let mut clip = RevealedClip {
+                id: 42,
+                generation: 0,
+                text_preview: Default::default(),
+                thumb: Some(iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4])),
+            };
+            layout.set_reveal(Some(&clip), compact);
+            assert_eq!(layout.prefix_y[1], folded[1]);
+            assert!(layout.prefix_y[2] > folded[2]);
+            assert!(layout.rows[1].thumb_key.is_none());
+            clip.id = 43;
+            clip.thumb = None;
+            *clip.text_preview = "temporary\nsecond line".into();
+            layout.set_reveal(Some(&clip), compact);
+            assert_eq!(layout.prefix_y[2], folded[2]);
+            assert!(layout.prefix_y[3] > folded[3]);
+            assert_eq!(layout.rows[2].body[0].text, "文本备注");
+            layout.set_reveal(None, compact);
+            assert_eq!(layout.prefix_y, folded);
         }
     }
 
     #[test]
-    fn masked_card_inline_and_hover_controls_do_not_paste() {
+    fn note_hover_reveals_without_triggering_paste_or_duplicating_the_note() {
         use super::super::clip_card::{card, Media};
         let cfg = litepaste_core::storage::AppSettings::default();
         for compact in [false, true] {
-            let layout = Layout::masked(&[item()], compact);
+            let mut clip = item();
+            clip.note = "备注内容".into();
+            let layout = Layout::new(&[clip], "", compact);
             let vm = &layout.rows[0];
             for revealed in [false, true] {
                 let media = Media {
@@ -776,16 +856,15 @@ mod tests {
                 );
                 assert!(ui.find("private").is_err());
                 assert_eq!(ui.find("temporary").is_ok(), revealed);
-                assert_eq!(ui.find("隐私已遮罩").is_ok(), !revealed);
-                ui.click(if revealed { "隐藏" } else { "显示" }).unwrap();
+                assert_eq!(ui.find("备注内容").is_ok(), !revealed);
                 ui.point_at(Point::new(200., 20.));
                 ui.simulate(iced_test::simulator::click());
                 assert!(matches!(
                     ui.into_messages().collect::<Vec<_>>().as_slice(),
-                    [Msg::ToggleReveal(42), Msg::ToggleReveal(42)]
+                    [Msg::ToggleReveal(42)]
                 ));
             }
-            assert!(vm.body.is_empty());
+            assert_eq!(vm.body[0].text, "备注内容");
         }
     }
 

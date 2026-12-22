@@ -142,53 +142,52 @@ def affinity(hwnd):
     return value.value
 
 
-def demo_action(panel, index):
-    # 只在演示模式确认菜单项。该模式在系统剪贴板写入前拦截粘贴。
-    send_key(panel, con.VK_APPS)
-    for _ in range(index):
-        send_key(panel, con.VK_DOWN)
-    send_key(panel, con.VK_RETURN)
-    time.sleep(0.35)
-
-
 def privacy():
-    panel = start_demo()
-    demo_action(panel, 4)
-    send_key(panel, con.VK_DOWN)
-    demo_action(panel, 5)
-    shot(panel, "manual")
-    send(panel, con.WM_CLOSE)
-    end()
-    panel = start_demo()
-    shot(panel, "manual-restarted")
-    send(panel, con.WM_CLOSE)
-    end()
-    with sqlite3.connect(OUT / "LitePaste-demo" / "litepaste.db") as db:
-        masked_rows = db.execute("SELECT kind,thumb_path FROM clips WHERE is_sensitive=1 ORDER BY kind").fetchall()
+    # 初始数据和更新都仅限本次已退出的演示实例。
+    db_path = OUT / "LitePaste-demo" / "litepaste.db"
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("UPDATE clips SET note='生产数据库密码' WHERE top_pinned=1").rowcount == 1
+        assert db.execute("UPDATE clips SET note='私人照片' WHERE kind='image'").rowcount == 1
     db.close()
-    assert masked_rows == [("image", ""), ("text", "")], masked_rows
-    report["manual_persisted"] = True
-    demo_settings(privacy_mode="1")
-    panel = start_demo()
-    scale = ctypes.windll.user32.GetDpiForWindow(ctypes.c_void_p(panel)) / 96
+
+    def regions(name, scale):
+        # 分别比较正文、备注标签和图片。关闭遮罩时，正文与清空备注后相同，标签仍应保留。
+        with Image.open(OUT / f"{name}.png") as image:
+            return tuple(image.crop(tuple(round(v * scale) for v in area)) for area in (
+                (24, 129, 310, 150), (73, 152, 206, 175), (36, 233, 342, 345)))
 
     def body(name):
+        panel = start_demo()
+        scale = ctypes.windll.user32.GetDpiForWindow(ctypes.c_void_p(panel)) / 96
         shot(panel, name)
-        with Image.open(OUT / f"{name}.png") as image:
-            return image.crop(tuple(round(v * scale) for v in (25, 129, 310, 164)))
+        crop = regions(name, scale)
+        send(panel, con.WM_CLOSE)
+        end()
+        return crop
 
-    masked = body("shield")
-    demo_action(panel, 4)
-    revealed = body("revealed")
-    assert ImageChops.difference(masked, revealed).getbbox()
-    send(panel, con.WM_CLOSE)
-    end()
+    masked = body("notes")
     panel = start_demo()
-    restored = body("shield-restarted")
-    assert not ImageChops.difference(masked, restored).getbbox()
-    report["shield_persisted_reveal_cleared"] = True
+    send_key(panel, con.VK_SPACE)
+    preview = wait(PREVIEW)
+    time.sleep(0.5)
+    shot(preview, "notes-preview")
+    send(preview, con.WM_CLOSE)
+    time.sleep(0.25)
     send(panel, con.WM_CLOSE)
     end()
+    demo_settings(mask_with_note="0")
+    original = body("notes-off")
+    assert all(ImageChops.difference(a, b).getbbox() for a, b in zip(masked, original))
+    demo_settings(mask_with_note="1")
+    restored = body("notes-restarted")
+    assert all(not ImageChops.difference(a, b).getbbox() for a, b in zip(masked, restored))
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("UPDATE clips SET note='' WHERE note!=''").rowcount == 2
+    db.close()
+    unnoted = body("notes-cleared")
+    assert [bool(ImageChops.difference(a, b).getbbox()) for a, b in zip(original, unnoted)] == [False, True, False]
+    assert not ImageChops.difference(masked[1], unnoted[1]).getbbox()
+    report["notes_persisted_and_cleared"] = True
     for enabled, expected in [(True, 0x11), (False, 0)]:
         demo_settings(prevent_capture=str(int(enabled)))
         panel = start_demo()
@@ -337,9 +336,12 @@ def run():
                        (str(OUT / "LitePaste-demo"), str(OUT / "data")))
     db.close()
     if "--ocr-exit" in sys.argv:
-        from verify_bundle import verify_assets, sha256
+        from verify_bundle import is_release_dir, verify_assets, sha256
         digest = sha256(EXE)
-        release = next(path for path in (PROJECT / "dist").glob("LitePaste-v*-windows-x64/BUILD-INFO.json")
+        dist = PROJECT / "dist"
+        release = next(path for folder in (dist, *dist.glob("r[0-9]*"))
+                       if is_release_dir(folder.resolve())
+                       for path in folder.glob("LitePaste-v*-windows-x64/BUILD-INFO.json")
                        if json.loads(path.read_text(encoding="utf-8"))["exe_sha256"] == digest)
         meta = json.loads(release.read_text(encoding="utf-8"))
         assert meta["exe_sha256"] == sha256(EXE)
@@ -350,6 +352,10 @@ def run():
     host = wait(HOST, "created")
     time.sleep(1)
     assert PANEL not in windows()
+    with sqlite3.connect(OUT / "data" / "litepaste.db") as db:
+        assert db.execute("SELECT 1 FROM settings WHERE key='relay_file_images_repaired_v1'").fetchone() is None
+    db.close()
+    report["safe_mode_skips_repair"] = True
     measure("hidden")
     panel, report["first_ms"] = wake(host)
     time.sleep(1)
@@ -398,15 +404,15 @@ def run():
         send(panel, con.WM_KEYDOWN, con.VK_DOWN, 0x01500001)
         send(panel, con.WM_KEYUP, con.VK_DOWN, 0xC1500001)
         time.sleep(0.25)
-        # 演示图无识别文本，菜单第四项为“识别文字”。确认蓝色高亮位置再派发回车。
-        for key, scan in [(con.VK_APPS, 0x015D)] + [(con.VK_DOWN, 0x0150)] * 3:
+        # 演示图无识别文本，菜单第五项为“识别文字”。确认蓝色高亮位置再派发回车。
+        for key, scan in [(con.VK_APPS, 0x015D)] + [(con.VK_DOWN, 0x0150)] * 4:
             send(panel, con.WM_KEYDOWN, key, scan << 16 | 1)
             send(panel, con.WM_KEYUP, key, scan << 16 | 0xC0000001)
             time.sleep(0.14)
         shot(panel, "ocr-menu")
         scale = report["dpi"] / 96
         with Image.open(OUT / "ocr-menu.png") as image:
-            x, y = round(140 * scale), round(117 * scale)
+            x, y = round(140 * scale), round(146 * scale)
             r, g, b = image.getpixel((x, y))
             if not (b - r > 22 and r < 55 and g < 70):
                 raise RuntimeError("未确认识别菜单高亮，停止派发")

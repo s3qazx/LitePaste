@@ -151,79 +151,25 @@ fn source<'a>(
     .into()
 }
 
-fn privacy_controls<'a>(id: i64, revealed: bool, p: Palette) -> Element<'a, Msg> {
-    let ink = if p.dark {
-        color!(0xFDA4AF)
-    } else {
-        color!(0xB42336)
-    };
-    let shield = container(
-        row![
-            glyph("shield", 13., move |_| ink),
-            text(if revealed {
-                "临时显示中"
-            } else {
-                "隐私已遮罩"
-            })
-            .size(11)
-            .color(ink)
-        ]
-        .spacing(4)
-        .align_y(Center),
-    )
-    .padding([0, 7])
-    .center_y(20)
-    .style(move |_| container::Style {
-        background: Some(color!(0xF05E70).scale_alpha(0.14).into()),
-        border: border::rounded(6),
-        ..Default::default()
-    });
-    let toggle = button(
-        row![
-            glyph(if revealed { "eye-off" } else { "eye" }, 14., move |_| p
-                .blue()),
-            text(if revealed { "隐藏" } else { "显示" }).size(11)
-        ]
-        .spacing(4)
-        .align_y(Center),
-    )
-    .on_press(Msg::ToggleReveal(id))
-    .padding([2, 7])
-    .height(20)
-    .style(move |_, status| {
-        let over = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: Some(
-                p.accent
-                    .scale_alpha(if revealed || over { 0.18 } else { 0.08 })
-                    .into(),
-            ),
-            text_color: p.blue(),
-            border: border::rounded(6),
-            ..Default::default()
-        }
-    });
-    row![shield, toggle].spacing(5).align_y(Center).into()
-}
-
 fn header<'a>(
     vm: &'a CardRowVm,
     media: &Media<'_>,
     p: Palette,
     shortcut: Option<&'a str>,
 ) -> Element<'a, Msg> {
-    let mut left = row![].spacing(5).align_y(Center);
-    if vm.masked {
-        // 显隐固定在左侧。最窄面板也能容纳右侧悬浮的五个动作。
-        left = left.push(privacy_controls(vm.id, media.revealed_text.is_some(), p));
+    let state = if vm.masked {
+        None
     } else {
-        let state = status(vm, media, p);
-        left = left
-            .push(source(vm, media, p, state.is_none()))
-            .push(badge(vm, p));
-        if let Some(status) = state {
-            left = left.push(status);
-        }
+        status(vm, media, p)
+    };
+    let mut left = row![source(vm, media, p, state.is_none()), badge(vm, p)]
+        .spacing(5)
+        .align_y(Center);
+    if vm.masked {
+        left = left.push(glyph("note", 14., move |_| p.blue()));
+    }
+    if let Some(status) = state {
+        left = left.push(status);
     }
     if vm.top_pinned {
         left = left.push(glyph("pin", 13.0, move |_| p.blue()));
@@ -266,7 +212,8 @@ fn lines(vm: &CardRowVm, compact: bool, p: Palette) -> Element<'_, Msg> {
     } else {
         (13.5, 19.17)
     };
-    if vm.body.len() == 1 && vm.tag != Tag::Code {
+    let code = vm.tag == Tag::Code && !vm.masked;
+    if vm.body.len() == 1 && !code {
         return text(&vm.body[0].text)
             .size(size)
             .line_height(Pixels(height))
@@ -295,20 +242,15 @@ fn lines(vm: &CardRowVm, compact: bool, p: Palette) -> Element<'_, Msg> {
         .width(Fill)
         .line_height(Pixels(height))
         .wrapping(text::Wrapping::WordOrGlyph);
-    if vm.tag == Tag::Code {
+    if code {
         text.font(Font::with_name("Consolas")).into()
     } else {
         text.into()
     }
 }
 
-fn private_body<'a>(
-    vm: &CardRowVm,
-    media: &Media<'a>,
-    compact: bool,
-    p: Palette,
-) -> Element<'a, Msg> {
-    if let Some(value) = media.revealed_text {
+fn body<'a>(vm: &'a CardRowVm, compact: bool, p: Palette, media: &Media<'a>) -> Element<'a, Msg> {
+    if let Some(value) = media.revealed_text.filter(|_| vm.masked) {
         if let Some(handle) = media.thumb {
             return image(handle.clone())
                 .width(Fill)
@@ -317,7 +259,7 @@ fn private_body<'a>(
                 .border_radius(7)
                 .into();
         }
-        // 直接借用会话缓冲区，绝不把揭示内容写回布局、搜索片段或缩略图缓存。
+        // 只借用会话缓冲区，收起后继续渲染原有备注。
         return container(
             text(value)
                 .size(if compact { 13. } else { 13.5 })
@@ -330,63 +272,6 @@ fn private_body<'a>(
         .width(Fill)
         .clip(true)
         .into();
-    }
-    if vm.tag == Tag::Image {
-        let show = button(
-            row![
-                glyph("lock", 15., move |_| p.muted),
-                text("图片已隐私遮罩 · 点击显示").size(12)
-            ]
-            .align_y(Center)
-            .spacing(5),
-        )
-        .padding([5, 9])
-        .on_press(Msg::ToggleReveal(vm.id))
-        .style(move |_, status| button::Style {
-            text_color: p.muted,
-            background: matches!(status, button::Status::Hovered | button::Status::Pressed)
-                .then(|| p.subtle.into()),
-            border: border::rounded(6),
-            ..Default::default()
-        });
-        return container(show)
-            .center_x(Fill)
-            .center_y(vm.body_height)
-            .style(move |_| container::Style {
-                background: Some(p.muted.scale_alpha(0.08).into()),
-                border: border::rounded(8).width(1).color(p.subtle),
-                ..Default::default()
-            })
-            .into();
-    }
-    let strip = |dots: &'static str| {
-        container(
-            text(dots)
-                .size(13)
-                .font(Font::with_name("Consolas"))
-                .color(p.muted.scale_alpha(0.76))
-                .wrapping(text::Wrapping::None),
-        )
-        .center_y(if compact { 16 } else { 18 })
-        .padding([0, 8])
-        .style(move |_| container::Style {
-            background: Some(p.muted.scale_alpha(0.09).into()),
-            border: border::rounded(5),
-            ..Default::default()
-        })
-    };
-    column![
-        strip("••••••••••••••••••••••••"),
-        strip("••••••••••••••••••")
-    ]
-    .spacing(4)
-    .height(vm.body_height)
-    .into()
-}
-
-fn body<'a>(vm: &'a CardRowVm, compact: bool, p: Palette, media: &Media<'a>) -> Element<'a, Msg> {
-    if vm.masked {
-        return private_body(vm, media, compact, p);
     }
     if vm.image_height == 0.0 {
         return container(lines(vm, compact, p))
@@ -453,9 +338,9 @@ fn actions<'a>(vm: &CardRowVm, copy: bool, revealed: bool, p: Palette) -> Elemen
         controls = controls.push(tool(
             if revealed { "eye-off" } else { "eye" },
             if revealed {
-                "隐藏遮罩内容"
+                "恢复显示备注"
             } else {
-                "显示遮罩内容"
+                "临时查看原内容"
             },
             Msg::ToggleReveal(id),
             revealed,
@@ -509,12 +394,10 @@ pub fn card<'a>(
         body(vm, compact, p, &media),
     ]
     .width(Fill);
-    if vm.masked || !vm.group.is_empty() || !vm.note.is_empty() {
+    let footer_note = if vm.masked { "" } else { vm.note.as_str() };
+    if !vm.group.is_empty() || !footer_note.is_empty() {
         let mut labels = row![].spacing(5).align_y(Center).height(19);
-        if vm.masked {
-            labels = labels.push(source(vm, &media, p, true)).push(badge(vm, p));
-        }
-        for (name, value) in [("layers", &vm.group), ("note", &vm.note)] {
+        for (name, value) in [("layers", vm.group.as_str()), ("note", footer_note)] {
             if value.is_empty() {
                 continue;
             }

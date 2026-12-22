@@ -69,7 +69,8 @@ pub enum Setting {
     Position(&'static str),
     Click(&'static str),
     Sort(&'static str),
-    Secrets(&'static str),
+    MaskWithNote(bool),
+    SkipSecrets(bool),
     Engine(&'static str),
     Admin(bool),
     Taskbar(bool),
@@ -104,7 +105,8 @@ impl Setting {
                 cfg.single_click_paste = mode == "single";
             }
             Self::Sort(mode) => cfg.sort_mode = mode.into(),
-            Self::Secrets(mode) => cfg.secret_policy = mode.into(),
+            Self::MaskWithNote(on) => cfg.mask_with_note = on,
+            Self::SkipSecrets(on) => cfg.secret_policy = if on { "skip" } else { "off" }.into(),
             Self::Engine(mode) => {
                 if mode == "openai_vision" && cfg.ocr_backend != mode {
                     cfg.ocr_vision_auto = false;
@@ -833,7 +835,7 @@ impl App {
                     return Ok(Task::none());
                 }
                 let save_drafts = self.prefs.dirty()
-                    && matches!(setting, Setting::Secrets(_) | Setting::Engine(_));
+                    && matches!(setting, Setting::SkipSecrets(_) | Setting::Engine(_));
                 if save_drafts {
                     if let Err(err) = self.prefs.apply_drafts(&mut cfg) {
                         self.prefs.save_error = Some(err.clone());

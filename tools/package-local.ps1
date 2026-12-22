@@ -2,7 +2,8 @@
 # 只编译和检查本机产物，不运行安装器或接触便携版用户数据。
 param(
     [string]$Exe = 'target/x86_64-pc-windows-msvc/release/litepaste.exe',
-    [string]$Assets = 'target/ocr-assets'
+    [string]$Assets = 'target/ocr-assets',
+    [ValidatePattern('^r[1-9][0-9]*$')][string]$Revision
 )
 $ErrorActionPreference = 'Stop'
 
@@ -19,8 +20,10 @@ try {
     $name = "LitePaste-v$version-windows-x64"
     $setupBase = "$name-setup"
     $dist = Join-Path $root 'dist'
+    $outputRoot = $dist
+    if ($Revision) { $dist = Join-Path $dist $Revision }
     $target = Join-Path $root 'target'
-    foreach ($dir in $dist, $target) {
+    foreach ($dir in $outputRoot, $dist, $target) {
         if ((Test-Path -LiteralPath $dir) -and
             ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "打包目录不能是链接或重解析点 $dir"
@@ -29,7 +32,7 @@ try {
     $outputs = @("$name.zip", "$setupBase.exe", "$name.sha256")
     foreach ($leaf in @($name) + $outputs) {
         if (Test-Path -LiteralPath (Join-Path $dist $leaf)) {
-            throw "已有同名输出 dist/$leaf，请先将旧包和便携数据移至独立目录。"
+            throw "已有同名输出 $dist/$leaf，请先将旧包和便携数据移至独立目录。"
         }
     }
 
@@ -168,7 +171,7 @@ try {
         [IO.File]::Move((Join-Path $work $leaf), (Join-Path $dist $leaf))
     }
     Write-Output $lines
-    Write-Output "校验清单位于 dist/$name.sha256"
+    Write-Output "校验清单位于 $dist/$name.sha256"
 } finally {
     Pop-Location
 }
