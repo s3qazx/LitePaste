@@ -359,6 +359,7 @@ pub fn is_hook_panel_nav_key(vk: u32, ctrl: bool, shift: bool, alt: bool, win: b
     let mods = (alt as u32) | ((ctrl as u32) << 1) | ((shift as u32) << 2);
     // 1. 系统固定导航与菜单快捷键
     if (mods == 0 && matches!(vk, 0x21..=0x24))
+        || (mods == MOD_CTRL && matches!(vk, 0x47 | 0x4C))
         || (!(mods == MOD_CTRL && (0x30..=0x39).contains(&vk))
             && reserved_panel_conflict(KeyCombo { modifiers: mods, key: vk }).is_some()) {
         return true;

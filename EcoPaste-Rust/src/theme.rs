@@ -79,3 +79,29 @@ impl Palette {
         }
     }
 }
+
+impl Palette {
+    pub fn danger(self) -> Color {
+        if self.dark {
+            color!(0xFCA5A5)
+        } else {
+            color!(0xDC2626)
+        }
+    }
+
+    pub fn warning(self) -> Color {
+        if self.dark {
+            color!(0xFCD34D)
+        } else {
+            color!(0xD97706)
+        }
+    }
+
+    pub fn success(self) -> Color {
+        if self.dark {
+            color!(0x86EFAC)
+        } else {
+            color!(0x15803D)
+        }
+    }
+}

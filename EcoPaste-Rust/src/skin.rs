@@ -44,3 +44,25 @@ pub fn tool<'a>(name: &str, label: &'a str, msg: Msg, active: bool) -> Element<'
         })
         .into()
 }
+
+pub fn status_color(theme: &iced::Theme, msg: &str) -> iced::Color {
+    let p = palette(theme);
+    match litepaste_core::view_model::feedback_level(msg) {
+        -2 => p.danger(),
+        -1 => p.warning(),
+        1 => p.success(),
+        _ => p.muted,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn feedback_colors_follow_the_current_theme() {
+    for theme in [iced::Theme::Light, iced::Theme::Dark] {
+        let p = palette(&theme);
+        assert_eq!(status_color(&theme, "已暂停采集"), p.warning());
+        assert_eq!(status_color(&theme, "✓ 已保存"), p.success());
+        assert_eq!(status_color(&theme, "✓ 写入失败"), p.danger());
+        assert_eq!(status_color(&theme, "正在识别图片"), p.muted);
+    }
+}

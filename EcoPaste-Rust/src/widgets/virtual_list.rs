@@ -1,8 +1,8 @@
 //! 视图只为可见条目和两侧各 240px 缓冲区创建组件。
-use crate::{skin, App, Msg};
+use crate::{assets, skin, App, Msg};
 use chrono::Local;
-use iced::widget::{column, container, scrollable, space, text};
-use iced::{highlighter, Center, Color, Element, Fill};
+use iced::widget::{button, column, container, scrollable, space, text};
+use iced::{color, highlighter, Center, Color, Element, Fill, Padding};
 use litepaste_core::{
     content::parse_css_color,
     storage::ClipItem,
@@ -46,6 +46,9 @@ pub struct CardRowVm {
     pub label: String,
     pub swatch: Option<Color>,
     pub source: String,
+    pub source_exe_key: String,
+    pub thumb_key: Option<String>,
+    pub file_missing: bool,
     pub body: Vec<Span>,
     pub note: String,
     pub group: String,
@@ -163,6 +166,7 @@ impl CardRowVm {
         query: &str,
         compact: bool,
         now: chrono::DateTime<Local>,
+        probe_files: bool,
     ) -> Self {
         let (tag, label, syntax) = classify(item);
         let max_lines = if compact { 2 } else { 3 };
@@ -198,6 +202,13 @@ impl CardRowVm {
         } else {
             vec![Span::plain(item.preview.clone())]
         };
+        let (file_missing, thumb_key) = if tag == Tag::Image {
+            (false, Some(item.hash.clone()))
+        } else if probe_files {
+            assets::file_info(item)
+        } else {
+            (false, None)
+        };
         let image_height = if tag == Tag::Image {
             let h = item.height.max(1) as f32;
             if compact {
@@ -207,6 +218,12 @@ impl CardRowVm {
                     .ceil()
             } else {
                 h.min(116.0)
+            }
+        } else if thumb_key.is_some() {
+            if compact {
+                44.0
+            } else {
+                58.0
             }
         } else {
             0.0
@@ -229,7 +246,9 @@ impl CardRowVm {
                 image_height + caption
             }
         } else {
-            (lines.min(max_lines) as f32 * line_height).ceil()
+            (lines.min(max_lines) as f32 * line_height)
+                .ceil()
+                .max(image_height)
         };
         let safe = |value: &str| {
             if item.is_sensitive {
@@ -257,6 +276,13 @@ impl CardRowVm {
             label,
             swatch,
             source: safe(&item.source_app),
+            source_exe_key: if item.is_sensitive {
+                String::new()
+            } else {
+                item.source_exe.to_ascii_lowercase()
+            },
+            thumb_key,
+            file_missing,
             body,
             note,
             group,
@@ -285,23 +311,36 @@ impl Default for Layout {
     }
 }
 
-pub fn gap(compact: bool) -> f32 {
-    if compact {
-        5.0
-    } else {
-        8.0
+// 首尾留白只属于完整列表的边界，不能随可见区的起止行移动。
+fn row_padding(index: usize, len: usize, compact: bool) -> Padding {
+    let half = if compact { 2.5 } else { 4. };
+    Padding {
+        top: half + if index == 0 { 4. } else { 0. },
+        bottom: half + if index + 1 == len { 4. } else { 0. },
+        left: 10.,
+        right: 10.,
     }
 }
 
 impl Layout {
     pub fn new(items: &[ClipItem], query: &str, compact: bool) -> Self {
+        Self::build(items, query, compact, false)
+    }
+
+    /// 仅供后台查询任务使用，渲染和滚动压测使用纯内存布局。
+    pub fn for_query(items: &[ClipItem], query: &str, compact: bool) -> Self {
+        Self::build(items, query, compact, true)
+    }
+
+    fn build(items: &[ClipItem], query: &str, compact: bool, probe_files: bool) -> Self {
         let mut prefix_y = Vec::with_capacity(items.len() + 1);
         let mut rows = Vec::with_capacity(items.len());
         let now = Local::now();
         prefix_y.push(0.0);
         for (i, item) in items.iter().enumerate() {
-            let row = CardRowVm::new(item, i, query, compact, now);
-            prefix_y.push(prefix_y[i] + row.estimated_height + gap(compact));
+            let row = CardRowVm::new(item, i, query, compact, now, probe_files);
+            let padding = row_padding(i, items.len(), compact);
+            prefix_y.push(prefix_y[i] + row.estimated_height + padding.top + padding.bottom);
             rows.push(row);
         }
         Self { prefix_y, rows }
@@ -321,6 +360,29 @@ impl Layout {
 }
 
 pub fn view(app: &App) -> Element<'_, Msg> {
+    if let Some(error) = &app.query_error {
+        return container(
+            column![
+                skin::glyph("info", 32.0, |p| if p.dark {
+                    color!(0xFCA5A5)
+                } else {
+                    color!(0xB91C1C)
+                }),
+                text("历史记录查询失败").size(15),
+                text(error).size(12).center().style(|t| text::Style {
+                    color: Some(skin::palette(t).muted),
+                }),
+                button(text("重新查询").size(13))
+                    .padding([7, 18])
+                    .on_press(Msg::RetryQuery),
+            ]
+            .spacing(12)
+            .align_x(Center)
+            .padding(24),
+        )
+        .center(Fill)
+        .into();
+    }
     if app.layout.rows.is_empty() {
         let filtered = !app.history.query.is_empty()
             || !app.history.source.is_empty()
@@ -363,11 +425,18 @@ pub fn view(app: &App) -> Element<'_, Msg> {
             app.history.selected == i,
             compact,
             palette,
-            app.thumbs.get(&row.id),
-            app.icons.get(&row.id),
+            super::clip_card::Media {
+                thumb: app.thumbs.get(&row.id),
+                icon: app.icons.get(&row.source_exe_key),
+                ocr_busy: app.ocr_busy_ids.contains(&row.id),
+                ocr_failed: app.ocr_failed_ids.contains_key(&row.id),
+            },
             &app.cfg,
         );
-        visible = visible.push(row.id, container(card).padding([gap(compact) / 2.0, 10.0]));
+        visible = visible.push(
+            row.id,
+            container(card).padding(row_padding(i, app.layout.rows.len(), compact)),
+        );
     }
     let list = column![
         space().height(y[start]),
@@ -425,6 +494,20 @@ mod tests {
     }
 
     #[test]
+    fn virtual_padding_is_counted_once_at_each_end() {
+        for (compact, gap) in [(true, 5.), (false, 8.)] {
+            for len in [1, 2, 120] {
+                let layout = Layout::new(&vec![item(); len], "", compact);
+                let total = (layout.rows[0].estimated_height + gap) * len as f32 + 8.;
+                assert_eq!(layout.prefix_y[0], 0.);
+                assert_eq!(layout.prefix_y[len], total);
+                assert_eq!(row_padding(0, len, compact).top, gap / 2. + 4.);
+                assert_eq!(row_padding(len - 1, len, compact).bottom, gap / 2. + 4.);
+            }
+        }
+    }
+
+    #[test]
     fn variable_height_range_covers_scrolling_without_building_ten_thousand_widgets() {
         assert_eq!(Layout::default().range(0.0, 492.0), 0..0);
         let mut items = vec![item(); 10_000];
@@ -461,11 +544,65 @@ mod tests {
     }
 
     #[test]
+    fn shows_missing_source_and_live_ocr_badges_without_detail_leaks() {
+        let mut app = crate::tests::sample("file-ocr-badges");
+        app.cfg.card_density = "compact".into();
+        let photo = app
+            .history
+            .items
+            .iter()
+            .find(|i| i.kind == "image")
+            .unwrap()
+            .clone();
+        let mut missing = item();
+        missing.id = 101;
+        missing.kind = "files".into();
+        missing.char_count = 1;
+        missing.source_app = "资源管理器".into();
+        missing.preview = "旅行计划.pdf".into();
+        missing.content = app
+            .storage
+            .data_dir()
+            .join("missing.pdf")
+            .to_string_lossy()
+            .into_owned();
+        let mut picture = missing.clone();
+        picture.id = 102;
+        picture.content = app
+            .storage
+            .resolve_image_source_path(&photo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        picture.preview = "海面日出.png".into();
+        let mut failed = photo.clone();
+        failed.id = 103;
+        let thumb = app.thumbs[&photo.id].clone();
+        app.thumbs.insert(picture.id, thumb.clone());
+        app.thumbs.insert(failed.id, thumb);
+        app.ocr_busy_ids.insert(photo.id);
+        app.ocr_failed_ids
+            .insert(failed.id, "private OCR detail".into());
+        app.history.items = vec![picture, missing, photo, failed];
+        app.history.total = app.history.items.len();
+        app.layout = Layout::for_query(&app.history.items, "", true);
+        assert!(app.layout.rows[0].image_height > 0.);
+        assert!(app.layout.rows[1].file_missing);
+        let mut ui = Simulator::with_size(iced::Settings::default(), app.size, view(&app));
+        for badge in ["源文件已移动或删除", "识别中…", "识别失败"] {
+            assert!(ui.find(badge).is_ok(), "{badge}");
+        }
+        assert!(ui.find("private OCR detail").is_err());
+        crate::tests::capture(&app, "popup-file-ocr-badges", app.size, app.popup());
+    }
+
+    #[test]
     fn masked_items_never_enter_highlight_thumbnail_or_note_paths() {
         let mut item = item();
         item.kind = "image".into();
         item.is_sensitive = true;
         item.note = "private note".into();
+        item.source_exe = "secret.exe".into();
         item.group_name = "private group".into();
         item.match_source = "private match".into();
         item.ocr_text = "private OCR".into();
@@ -474,6 +611,7 @@ mod tests {
         assert_eq!(vm.tag, Tag::Sensitive);
         assert_eq!(vm.image_height, 0.0);
         assert!(vm.note.is_empty() && vm.group.is_empty() && vm.source.is_empty());
+        assert!(vm.source_exe_key.is_empty() && vm.thumb_key.is_none() && !vm.file_missing);
         assert!(vm
             .body
             .iter()
@@ -508,8 +646,7 @@ mod tests {
             true,
             false,
             skin::palette(&Theme::Light),
-            None,
-            None,
+            Default::default(),
             &cfg,
         );
         let mut ui = Simulator::with_size(

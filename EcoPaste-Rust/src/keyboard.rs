@@ -1,4 +1,4 @@
-use crate::{shortcuts, App, Msg, Page, PreviewMsg, Role};
+use crate::{shortcuts, widgets::context_menu, App, Msg, Page, PreviewMsg, Role};
 use iced::{keyboard::Key, widget::operation, Task};
 
 pub fn virtual_key(key: &Key) -> u32 {
@@ -9,25 +9,32 @@ pub fn virtual_key(key: &Key) -> u32 {
     }
 }
 
-fn first_char(vk: u32, shift: bool) -> Option<char> {
-    let code = match vk {
-        0x41..=0x5A => {
-            if shift {
-                vk
-            } else {
-                vk + 32
-            }
-        }
-        0x30..=0x39 if !shift => vk,
-        0x30..=0x39 => b")!@#$%^&*("[(vk - 0x30) as usize] as u32,
-        0xBA..=0xC0 => (if shift { b":+<_>?~" } else { b";=,-./`" })[(vk - 0xBA) as usize] as u32,
-        0xDB..=0xDE => (if shift { b"{|}\"" } else { b"[\\]'" })[(vk - 0xDB) as usize] as u32,
-        _ => return None,
-    };
-    char::from_u32(code)
-}
-
 impl App {
+    fn menu_key(&mut self, vk: u32, shift: bool) -> Result<Task<Msg>, String> {
+        let entries = context_menu::active_entries(self);
+        if entries.is_empty() {
+            return Ok(Task::none());
+        }
+        let count = entries.len();
+        let index = self.menu_index;
+        let next = match (vk, shift) {
+            (0x26, false) | (0x09, true) => (index.min(count) + count - 1) % count,
+            (0x28 | 0x09, false) => (index + 1) % count,
+            (0x24, false) => 0,
+            (0x23, false) => count - 1,
+            (0x0D, false) => {
+                let Some(action) = entries.get(index) else {
+                    return Ok(Task::none());
+                };
+                return self.handle(action.msg.clone());
+            }
+            _ => return Ok(Task::none()),
+        };
+        let scroll = context_menu::reveal(self, &entries, next);
+        self.menu_index = next;
+        Ok(scroll)
+    }
+
     pub fn type_to_search(&mut self, value: &str) -> Result<Task<Msg>, String> {
         self.focus_popup();
         let mut query = self.history.query.clone();
@@ -58,6 +65,17 @@ impl App {
             });
         }
         if self.page != Page::List && !preview {
+            if vk == 0x5D && plain {
+                return self.handle(Msg::Back);
+            }
+            if matches!(
+                self.page,
+                Page::Menu(_) | Page::Move(_) | Page::Groups | Page::Filter
+            ) && !c
+                && !a
+            {
+                return self.menu_key(vk, s);
+            }
             if vk == 0x0D
                 && matches!(
                     self.page,
@@ -78,11 +96,6 @@ impl App {
             return self.open(Page::Settings);
         }
         let editing = self.search_focused && !preview && !self.history.query.is_empty();
-        if !preview && !self.search_focused && !c && !a {
-            if let Some(ch) = first_char(vk, s) {
-                return self.type_to_search(ch.encode_utf8(&mut [0; 4]));
-            }
-        }
         if vk == 9 && !c && !a {
             self.history.cycle_group(s);
             return Ok(self.filter());
@@ -104,6 +117,8 @@ impl App {
             &self.cfg.panel_shortcuts,
         );
         match action {
+            "" if !preview && c && !s && !a && vk == 0x4C => return self.open(Page::Filter),
+            "" if !preview && c && !s && !a && vk == 0x47 => return self.open(Page::Groups),
             "focus_search" => {
                 self.focus_popup();
                 return Ok(operation::focus("search").chain(operation::select_all("search")));
@@ -190,5 +205,39 @@ impl App {
             _ => return Ok(Task::none()),
         };
         self.handle(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn list_shortcuts_reach_both_menus_without_overriding_custom_keys() {
+        let mut app = crate::tests::sample("menu-shortcuts");
+        for (vk, page) in [(0x47, crate::Page::Groups), (0x4C, crate::Page::Filter)] {
+            assert!(crate::shortcuts::is_hook_panel_nav_key(
+                vk, true, false, false, false
+            ));
+            let _ = app.key_action(vk, true, false, false, false).unwrap();
+            assert_eq!(app.page, page);
+            let _ = app.update(crate::Msg::Back);
+        }
+        app.cfg.panel_shortcuts.set("pin_window", "Ctrl+G".into());
+        let _ = app.key_action(0x47, true, false, false, false).unwrap();
+        assert!(app.pinned);
+        assert_eq!(app.page, crate::Page::List);
+    }
+
+    #[test]
+    fn virtual_keys_do_not_fabricate_a_us_layout_search_prefix() {
+        let mut app = crate::tests::sample("native-search");
+        app.search_focused = false;
+        for (vk, shift) in [(0x41, false), (0x31, true), (0xBA, true)] {
+            let _ = app.key_action(vk, false, shift, false, false).unwrap();
+        }
+        assert!(app.history.query.is_empty());
+        assert!(!app.search_focused);
+        let _ = app.type_to_search("É中文").unwrap();
+        assert_eq!(app.history.query, "É中文");
+        assert!(app.search_focused);
     }
 }

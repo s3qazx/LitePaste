@@ -1,7 +1,7 @@
 //! 独立偏好设置窗。各分区只构造当前可见的组件。
 use crate::{
     preferences::{Field, Job, Pending, PrefsMsg as P, Setting as S, Tab, Transfer},
-    skin::{accent_icon, icon, palette},
+    skin::{accent_icon, icon, palette, status_color},
     widgets::keycap,
     App, Msg, Page,
 };
@@ -91,31 +91,33 @@ fn line() -> Element<'static, Msg> {
         .into()
 }
 
+fn switch_style(theme: &iced::Theme, status: toggler::Status) -> toggler::Style {
+    let p = palette(theme);
+    let on = matches!(
+        status,
+        toggler::Status::Active { is_toggled: true }
+            | toggler::Status::Hovered { is_toggled: true }
+    );
+    let hover = matches!(status, toggler::Status::Hovered { .. });
+    toggler::Style {
+        background: if on {
+            p.accent
+        } else if hover {
+            p.muted
+        } else {
+            p.line
+        }
+        .into(),
+        foreground: Color::WHITE.into(),
+        ..toggler::default(theme, status)
+    }
+}
+
 fn switch(value: bool, change: fn(bool) -> S) -> Element<'static, Msg> {
     toggler(value)
         .size(19)
         .on_toggle(move |next| Msg::Prefs(P::Set(change(next))))
-        .style(|theme, status| {
-            let p = palette(theme);
-            let on = matches!(
-                status,
-                toggler::Status::Active { is_toggled: true }
-                    | toggler::Status::Hovered { is_toggled: true }
-            );
-            let hover = matches!(status, toggler::Status::Hovered { .. });
-            toggler::Style {
-                background: if on {
-                    p.accent
-                } else if hover {
-                    p.muted
-                } else {
-                    p.line
-                }
-                .into(),
-                foreground: Color::WHITE.into(),
-                ..toggler::default(theme, status)
-            }
-        })
+        .style(switch_style)
         .into()
 }
 
@@ -209,11 +211,7 @@ fn action(label: &'static str, msg: Msg, tone: Tone) -> Element<'static, Msg> {
                             .color(if active { p.accent } else { p.line });
                 }
                 Tone::Danger => {
-                    let red = if p.dark {
-                        color!(0xFCA5A5)
-                    } else {
-                        color!(0xB91C1C)
-                    };
+                    let red = p.danger();
                     style.text_color = red;
                     style.background =
                         Some(red.scale_alpha(if active { 0.18 } else { 0.08 }).into());
@@ -316,7 +314,14 @@ impl App {
             background: Some(palette(theme).sidebar.into()),
             ..Default::default()
         });
-        let title = row![text(p.tab.label().1).size(21).width(Fill)]
+        let hint = if p.recording.is_some() {
+            "按下组合键录制 · Esc 取消"
+        } else if p.pending.is_some() {
+            "Esc 取消"
+        } else {
+            "Ctrl+Tab 切页 · Ctrl+S 保存 · Esc 关闭"
+        };
+        let title = row![text(p.tab.label().1).size(21).width(Fill), muted(hint)]
             .align_y(Center)
             .padding([18, 24]);
         let content = if let Some(pending) = &p.pending {
@@ -341,17 +346,39 @@ impl App {
         .width(Fill)
         .height(Fill);
         let mut right = column![title, scroll].width(Fill).height(Fill);
-        let status = p.busy.unwrap_or(self.status.as_str());
+        let error = p.busy.is_none() && p.save_error.is_some();
+        let status = p
+            .busy
+            .or(p.save_error.as_deref())
+            .unwrap_or(self.status.as_str());
         if !status.is_empty() {
+            let mut bar = row![text(status).size(13).width(Fill)]
+                .spacing(12)
+                .align_y(Center);
+            if error && p.dirty() && !self.saving {
+                bar = bar.push(btn("放弃修改", P::DiscardDraft));
+            }
             right = right.push(
-                container(text(status).size(13))
+                container(bar)
                     .width(Fill)
                     .padding([10, 24])
-                    .style(|theme| {
+                    .style(move |theme| {
                         let p = palette(theme);
+                        let foreground = if error {
+                            p.danger()
+                        } else {
+                            status_color(theme, status)
+                        };
                         container::Style {
-                            background: Some(p.soft.into()),
-                            text_color: Some(p.blue()),
+                            background: Some(
+                                if error {
+                                    foreground.scale_alpha(0.10)
+                                } else {
+                                    p.soft
+                                }
+                                .into(),
+                            ),
+                            text_color: Some(foreground),
                             ..Default::default()
                         }
                     }),
@@ -407,6 +434,16 @@ impl App {
                     S::Backdrop
                 )
             ),
+            line(),
+            field(
+                "渲染引擎",
+                "切换后下次启动生效",
+                choice(
+                    &cfg.renderer_backend,
+                    &[("tiny-skia", "轻量软件 (推荐)"), ("wgpu", "GPU 加速")],
+                    S::Renderer
+                )
+            ),
             field(
                 "在任务栏保留面板图标",
                 "",
@@ -427,6 +464,7 @@ impl App {
                 toggler(system.autostart)
                     .size(19)
                     .on_toggle(|_| Msg::Prefs(P::Run(Job::AutoStart)))
+                    .style(switch_style)
             ),
             field(
                 "启动时检查新版本",
@@ -752,10 +790,11 @@ impl App {
                 "加密备份",
                 "新备份使用 LPBACKUP0002 格式",
                 toggler(p.show_passwords)
-                    .size(18)
+                    .size(19)
                     .label("显示密码")
                     .text_size(13)
                     .on_toggle(|show| Msg::Prefs(P::ShowPasswords(show)))
+                    .style(switch_style)
             ),
             row![
                 input(Field::Password, &p.password, "备份密码").secure(!p.show_passwords),
@@ -815,6 +854,9 @@ impl App {
             }
             group(local)
         };
+        let hint = |label: &'static str, keys: &'static str| {
+            row![text(label).size(13).width(Fill), muted(keys)].align_y(Center)
+        };
         column![
             row![
                 container(muted("单击键帽录制，Esc 取消，退格键清空可选项。")).width(Fill),
@@ -823,6 +865,20 @@ impl App {
             .align_y(Center),
             heading("全局系统热键"),
             group(globals),
+            heading("键盘导航"),
+            group(column![
+                hint("选择记录 · 切换类型", "↑ / ↓  ·  ← / →"),
+                hint("切换分组", "Tab / Shift+Tab"),
+                hint("打开记录菜单", "Shift+F10 / 菜单键"),
+                hint("筛选来源 · 管理分组", "Ctrl+L  ·  Ctrl+G"),
+                muted("Ctrl+L 和 Ctrl+G 如已绑定面板动作，优先执行自定义动作。"),
+                line(),
+                hint("菜单移动 · 首尾", "↑ / ↓ 或 Tab / Shift+Tab  ·  Home / End"),
+                hint("执行 · 返回", "Enter  ·  Esc"),
+                hint("设置切页", "Ctrl+Tab / Ctrl+Shift+Tab"),
+                hint("保存设置草稿", "Ctrl+S"),
+                muted("API Key 需单独绑定。备份密码不会自动保存。")
+            ]),
             heading("面板快捷键"),
             bindings(&PANEL_SPECS),
             heading("快速粘贴与类型切换"),

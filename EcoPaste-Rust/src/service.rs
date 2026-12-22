@@ -49,7 +49,7 @@ fn request_tag(settings: &AppSettings, manual: bool) -> u64 {
 pub fn start_ocr(
     storage: Storage,
     settings: &AppSettings,
-    report: impl Fn(Result<(), String>) + Send + 'static,
+    report: impl Fn(u64, i64, Option<Result<(), String>>) + Send + 'static,
     self_test: impl Fn(String) + Send + 'static,
 ) -> OcrHandle {
     let current = storage.clone();
@@ -78,15 +78,15 @@ pub fn start_ocr(
             } if storage.generation() == generation => {
                 let settings = storage.load_settings();
                 if protected(&storage) || request_tag(&settings, manual) != request_id {
-                    if manual {
-                        report(Err("OCR 设置已变更，请重试".into()));
-                    }
+                    report(
+                        generation,
+                        clip_id,
+                        manual.then(|| Err("OCR 设置已变更，请重试".into())),
+                    );
                     return;
                 }
                 if text.is_empty() {
-                    if manual {
-                        report(Err("图片中未识别到文字".into()));
-                    }
+                    report(generation, clip_id, Some(Err("图片中未识别到文字".into())));
                     return;
                 }
                 let policy = settings.secret_policy.as_str();
@@ -97,25 +97,36 @@ pub fn start_ocr(
                 if sensitive {
                     text.zeroize();
                 }
-                match result {
-                    Ok(_) if sensitive && policy == "skip" => {
-                        report(Err("已按隐私策略跳过敏感识别结果".into()))
-                    }
-                    Ok(_) => report(Ok(())),
-                    Err(error) => report(Err(error)),
-                }
+                report(
+                    generation,
+                    clip_id,
+                    Some(match result {
+                        Ok(_) if sensitive && policy == "skip" => {
+                            Err("已按隐私策略跳过敏感识别结果".into())
+                        }
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(error),
+                    }),
+                );
             }
             OcrEvent::ClipFailed {
-                generation, error, ..
+                generation,
+                clip_id,
+                error,
+                ..
             } if storage.generation() == generation => {
-                report(Err(format!("OCR 失败：{error}")));
+                report(generation, clip_id, Some(Err(format!("OCR 失败：{error}"))));
             }
             OcrEvent::ClipSkipped {
                 generation,
                 request_id,
-                ..
-            } if request_id & MANUAL != 0 && storage.generation() == generation => {
-                report(Err("OCR 已取消".into()));
+                clip_id,
+            } if storage.generation() == generation => {
+                report(
+                    generation,
+                    clip_id,
+                    (request_id & MANUAL != 0).then(|| Err("OCR 已取消".into())),
+                );
             }
             _ => {}
         },
@@ -139,6 +150,7 @@ pub fn manual_ocr(
     let path = storage
         .resolve_image_source_path(&item)
         .ok_or("原图不存在或路径不受信任")?;
+    crate::bridge::emit(crate::Msg::OcrStarted(generation, id));
     ocr.submit_manual(id, generation, path, request_tag(settings, true));
     Ok(())
 }
@@ -155,6 +167,7 @@ pub fn capture(storage: &Storage, settings: &AppSettings, ocr: &OcrHandle) -> Re
         return Ok(false);
     };
     let changed = store_snapshot(storage, settings, generation, snapshot, |id, path| {
+        crate::bridge::emit(crate::Msg::OcrStarted(generation, id));
         ocr.submit_auto(id, generation, path, request_tag(settings, false))
     })?;
     if changed && storage.generation() == generation {

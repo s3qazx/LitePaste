@@ -30,6 +30,7 @@ fn main() {
     println!("cargo:rerun-if-changed=crates/litepaste-core/src/icon.rs");
     println!("cargo:rerun-if-env-changed=CI");
     println!("cargo:rerun-if-env-changed=RC");
+    println!("cargo:rerun-if-env-changed=RC_PATH");
     println!("cargo:rerun-if-env-changed=WINDRES");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

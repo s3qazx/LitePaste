@@ -13,6 +13,7 @@ struct LaunchOptions<'a> {
     settings: bool,
     query: &'a str,
     theme: Option<&'a str>,
+    renderer: Option<&'a str>,
     size: Option<(i32, i32)>,
 }
 
@@ -49,6 +50,12 @@ impl<'a> LaunchOptions<'a> {
                 "--demo" => options.demo = true,
                 "--hidden" => options.hidden = true,
                 "--settings" => options.settings = true,
+                "--renderer" => {
+                    options.renderer = match args.next() {
+                        Some(value @ ("tiny-skia" | "wgpu")) => Some(value),
+                        _ => return Err("--renderer 需要 tiny-skia 或 wgpu"),
+                    };
+                }
                 "--dark" => options.theme = Some("dark"),
                 "--light" => options.theme = Some("light"),
                 "--query" => options.query = args.next().ok_or("缺少搜索词")?,
@@ -66,6 +73,13 @@ impl<'a> LaunchOptions<'a> {
             }
         }
         Ok(options)
+    }
+}
+
+fn renderer_order(choice: &str) -> &'static str {
+    match choice {
+        "wgpu" => "wgpu,tiny-skia",
+        _ => "tiny-skia,wgpu",
     }
 }
 
@@ -167,6 +181,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         Storage::open()?
     };
     let mut cfg = storage.load_settings();
+    // 在 Iced 及 Win32 工作线程启动前一次性选择后端，命令行覆盖只在本次运行生效。
+    if std::env::var_os("ICED_BACKEND").is_none() && std::env::var_os("WGPU_BACKEND").is_none() {
+        let choice = options.renderer.unwrap_or(&cfg.renderer_backend);
+        std::env::set_var("ICED_BACKEND", renderer_order(choice));
+    }
     if !options.demo
         && !options.safe_mode
         && options.tag.is_none()
@@ -211,7 +230,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if settings {
                 tasks.push(app.open_prefs(Page::Settings));
-            } else if demo || !hidden || protected {
+            } else if demo
+                || !hidden
+                || storage.is_degraded_fallback()
+                || storage.is_policy_untrusted()
+            {
                 tasks.push(app.show(hooks::last_external_hwnd(), hooks::cursor_position()));
             }
             (app, Task::batch(tasks))
@@ -233,4 +256,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderer_override_validates_without_changing_preferences() {
+        let args = ["--renderer".into(), "wgpu".into()];
+        let parsed = LaunchOptions::parse(&args).unwrap();
+        assert_eq!(renderer_order(parsed.renderer.unwrap()), "wgpu,tiny-skia");
+        assert_eq!(renderer_order("tiny-skia"), "tiny-skia,wgpu");
+        assert!(LaunchOptions::parse(&args[..1]).is_err());
+        assert!(LaunchOptions::parse(&["--renderer".into(), "auto".into()]).is_err());
+    }
 }

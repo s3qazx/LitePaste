@@ -9,8 +9,8 @@ impl App {
         let ocr = service::start_ocr(
             self.storage.clone(),
             &self.cfg,
-            move |r| {
-                let _ = notify.unbounded_send(Msg::Refresh(r));
+            move |generation, id, result| {
+                let _ = notify.unbounded_send(Msg::OcrFinished(generation, id, result));
             },
             |s| emit(Msg::OcrReport(s)),
         );

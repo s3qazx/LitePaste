@@ -50,12 +50,19 @@ impl Tab {
             .find(|tab| tab.label().0 == value)
             .unwrap_or_default()
     }
+
+    fn adjacent(self, reverse: bool) -> Self {
+        let index = Self::ALL.iter().position(|&tab| tab == self).unwrap();
+        let count = Self::ALL.len();
+        Self::ALL[(index + if reverse { count - 1 } else { 1 }) % count]
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Setting {
     Theme(&'static str),
     Backdrop(&'static str),
+    Renderer(&'static str),
     Density(&'static str),
     Position(&'static str),
     Click(&'static str),
@@ -85,6 +92,7 @@ impl Setting {
         match self {
             Self::Theme(mode) => cfg.theme_mode = mode.into(),
             Self::Backdrop(mode) => cfg.window_backdrop = mode.into(),
+            Self::Renderer(mode) => cfg.renderer_backend = mode.into(),
             Self::Density(mode) => cfg.card_density = mode.into(),
             Self::Position(mode) => cfg.window_position = mode.into(),
             Self::Click(mode) => {
@@ -140,6 +148,7 @@ pub enum PrefsMsg {
     SaveHistory,
     SavePrivacy,
     SaveVision,
+    DiscardDraft,
     ShowPasswords(bool),
     Run(Job),
     Done(Result<Box<Reply>, String>),
@@ -179,6 +188,15 @@ struct Maintenance {
     merge: bool,
 }
 
+// 切页和关窗只在存盘成功后执行，期间失焦不能覆盖用户的目标。
+enum AfterSave {
+    Stay,
+    Select(Tab),
+    Close,
+    Exit,
+    Run(Job),
+}
+
 impl Maintenance {
     fn needs_reload_on_error(&self, generation: u64, untrusted: bool) -> bool {
         // 合并可能在事务提交后因 DETACH 失败而报错，且合并不会增加数据库代次。
@@ -210,20 +228,76 @@ pub struct Prefs {
     pub release: Option<ReleaseInfo>,
     pub pending: Option<Pending>,
     pub busy: Option<&'static str>,
+    pub save_error: Option<String>,
+    open: bool,
+    after_save: Option<AfterSave>,
+    history_dirty: bool,
+    vision_dirty: bool,
     excluded_dirty: bool,
     maintenance: Option<Maintenance>,
 }
 
 impl Prefs {
     pub fn sync(&mut self, cfg: &AppSettings) {
+        self.reset_drafts(cfg);
+        self.clear_secrets();
+    }
+    fn reset_drafts(&mut self, cfg: &AppSettings) {
         self.count = cfg.max_history.to_string();
         self.days = cfg.retention_days.to_string();
         self.excluded.clone_from(&cfg.excluded_apps);
         self.url.clone_from(&cfg.ocr_vision_url);
         self.model.clone_from(&cfg.ocr_vision_model);
         self.prompt.clone_from(&cfg.ocr_vision_prompt);
+        self.history_dirty = false;
+        self.vision_dirty = false;
         self.excluded_dirty = false;
-        self.clear_secrets();
+        self.save_error = None;
+    }
+    pub fn dirty(&self) -> bool {
+        self.history_dirty || self.vision_dirty || self.excluded_dirty
+    }
+    fn apply_drafts(&self, cfg: &mut AppSettings) -> Result<bool, String> {
+        let mut changed = false;
+        if self.history_dirty {
+            let limit = |value: &str, label: &str| {
+                value
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| format!("{label}须为 0 至 {} 的整数，0 表示不限", i32::MAX))
+            };
+            let count = limit(&self.count, "最多保留条数")?;
+            let days = limit(&self.days, "保留天数")?;
+            changed |= (count, days) != (cfg.max_history, cfg.retention_days);
+            cfg.max_history = count;
+            cfg.retention_days = days;
+        }
+        if self.vision_dirty {
+            let url = self.url.trim();
+            ocr::vision::endpoint_origin(url)?;
+            let model = self.model.trim();
+            if model.is_empty() {
+                return Err("请填写 Vision 模型名称".into());
+            }
+            let prompt = self.prompt.trim();
+            changed |= cfg.ocr_vision_url != url
+                || cfg.ocr_vision_model != model
+                || cfg.ocr_vision_prompt != prompt;
+            if cfg.ocr_vision_url != url {
+                cfg.ocr_vision_auto = false;
+            }
+            cfg.ocr_vision_url = url.into();
+            cfg.ocr_vision_model = model.into();
+            cfg.ocr_vision_prompt = prompt.into();
+        }
+        if self.excluded_dirty {
+            let excluded = process_list(&self.excluded)?;
+            changed |= cfg.excluded_apps != excluded;
+            cfg.excluded_apps = excluded;
+        }
+        Ok(changed)
     }
     fn clear_secrets(&mut self) {
         self.password.zeroize();
@@ -232,20 +306,32 @@ impl Prefs {
         self.show_passwords = false;
     }
     fn edit(&mut self, field: Field, value: String) {
-        match field {
-            Field::Count => self.count = value,
-            Field::Days => self.days = value,
-            Field::Url => self.url = value,
-            Field::Model => self.model = value,
-            Field::Prompt => self.prompt = value,
-            Field::Key => self.key = Zeroizing::new(value),
-            Field::Excluded => {
-                self.excluded = value;
-                self.excluded_dirty = true;
+        let (field, dirty) = match field {
+            Field::Count => (&mut self.count, &mut self.history_dirty),
+            Field::Days => (&mut self.days, &mut self.history_dirty),
+            Field::Url => (&mut self.url, &mut self.vision_dirty),
+            Field::Model => (&mut self.model, &mut self.vision_dirty),
+            Field::Prompt => (&mut self.prompt, &mut self.vision_dirty),
+            Field::Excluded => (&mut self.excluded, &mut self.excluded_dirty),
+            Field::Key => {
+                self.key = Zeroizing::new(value);
+                return;
             }
-            Field::Password => self.password = Zeroizing::new(value),
-            Field::Confirm => self.confirm = Zeroizing::new(value),
+            Field::Password => {
+                self.password = Zeroizing::new(value);
+                return;
+            }
+            Field::Confirm => {
+                self.confirm = Zeroizing::new(value);
+                return;
+            }
+        };
+        *field = value;
+        *dirty = true;
+        if matches!(self.after_save, Some(AfterSave::Stay)) {
+            self.after_save = None;
         }
+        self.save_error = None;
     }
     fn set_recording(&mut self, key: Option<&'static str>, demo: bool) {
         self.recording = key;
@@ -321,14 +407,29 @@ fn scroll_top() -> Task<Msg> {
 
 impl App {
     pub fn prefs_open(&mut self, page: Page) -> Task<Msg> {
+        let target = match page {
+            Page::About => Some(Tab::About),
+            Page::Shortcuts => Some(Tab::Keys),
+            Page::Privacy => Some(Tab::Privacy),
+            _ => None,
+        };
+        if self.prefs.open {
+            if matches!(
+                self.prefs.after_save,
+                Some(AfterSave::Close | AfterSave::Exit)
+            ) {
+                self.prefs.after_save = Some(AfterSave::Stay);
+            }
+            if let Some(tab) = target.filter(|t| *t != self.prefs.tab) {
+                return self.update(Msg::Prefs(PrefsMsg::Select(tab)));
+            }
+            return Task::none();
+        }
+        self.prefs.open = true;
         self.prefs.set_recording(None, self.demo);
         self.prefs.sync(&self.cfg);
         self.prefs.pending = None;
-        self.prefs.tab = match page {
-            Page::About => Tab::About,
-            Page::Shortcuts => Tab::Keys,
-            _ => Tab::from_key(&self.cfg.prefs_tab_last),
-        };
+        self.prefs.tab = target.unwrap_or_else(|| Tab::from_key(&self.cfg.prefs_tab_last));
         let mut tasks = vec![scroll_top(), self.prefs_system()];
         if self.prefs.tab == Tab::About && !self.demo {
             tasks.push(Task::done(Msg::Prefs(PrefsMsg::Run(Job::Diagnostics))));
@@ -339,12 +440,108 @@ impl App {
     pub fn prefs_closed(&mut self) {
         self.prefs.set_recording(None, self.demo);
         self.prefs.pending = None;
-        self.prefs.clear_secrets();
-        self.prefs.excluded_dirty = false;
+        self.prefs.open = false;
+        self.prefs.after_save = None;
+        self.prefs.sync(&self.cfg);
+    }
+
+    pub fn prefs_close_request(&mut self) -> Option<Task<Msg>> {
+        (self.prefs.open && (self.prefs.dirty() || self.saving))
+            .then(|| self.flush_dirty_prefs(AfterSave::Close))
+    }
+
+    pub fn prefs_exit_request(&mut self) -> Option<Task<Msg>> {
+        (self.prefs.open && self.prefs.dirty()).then(|| self.flush_dirty_prefs(AfterSave::Exit))
+    }
+
+    pub fn prefs_save_failed(&mut self, error: &str) {
+        self.prefs.after_save = None;
+        self.prefs.save_error = Some(error.to_owned());
+    }
+
+    pub fn prefs_saved(&mut self) -> Task<Msg> {
+        if !self.prefs.dirty() {
+            if self.prefs.save_error.as_deref() == Some(self.status.as_str()) {
+                self.status.clear();
+            }
+            self.prefs.save_error = None;
+        }
+        match self.prefs.after_save.take() {
+            Some(next) => self.flush_dirty_prefs(next),
+            None => Task::none(),
+        }
+    }
+
+    fn flush_dirty_prefs(&mut self, next: AfterSave) -> Task<Msg> {
+        if self.saving {
+            if self.prefs.after_save.is_none() || !matches!(next, AfterSave::Stay) {
+                self.prefs.after_save = Some(next);
+            }
+            return Task::none();
+        }
+        match self.try_flush_prefs(next) {
+            Ok(task) => task,
+            Err(error) => {
+                self.prefs_save_failed(&error);
+                self.status = error;
+                Task::none()
+            }
+        }
+    }
+
+    fn try_flush_prefs(&mut self, next: AfterSave) -> Result<Task<Msg>, String> {
+        let mut cfg = self.cfg.clone();
+        let mut changed = self.prefs.apply_drafts(&mut cfg)?;
+        if let AfterSave::Select(tab) = &next {
+            if !self.protected && cfg.prefs_tab_last != tab.label().0 {
+                cfg.prefs_tab_last = tab.label().0.into();
+                changed = true;
+            }
+        }
+        if changed {
+            if self.prefs.vision_dirty {
+                self.ocr_report.clear();
+            }
+            let task = self.save_config(cfg)?;
+            self.prefs.after_save = Some(next);
+            return Ok(task);
+        }
+        // 回执到达后用最新草稿复核，避免较早的写入覆盖用户刚输入的内容。
+        if self.prefs.dirty() {
+            self.prefs.reset_drafts(&self.cfg);
+            self.status = "✓ 已保存偏好设置".into();
+        }
+        match next {
+            AfterSave::Stay => Ok(Task::none()),
+            AfterSave::Close => Ok(self.close_role(crate::Role::Preferences)),
+            AfterSave::Exit => Ok(Task::done(Msg::Exit)),
+            AfterSave::Run(job) => self.start_job(job),
+            AfterSave::Select(tab) => {
+                self.prefs.set_recording(None, self.demo);
+                self.prefs.clear_secrets();
+                self.prefs.pending = None;
+                self.prefs.save_error = None;
+                self.prefs.tab = tab;
+                self.status.clear();
+                let mut tasks = vec![scroll_top()];
+                if tab == Tab::About && !self.demo {
+                    tasks.push(Task::done(Msg::Prefs(PrefsMsg::Run(Job::Diagnostics))));
+                }
+                if tab == Tab::Keys {
+                    tasks.push(self.prefs_system());
+                }
+                Ok(Task::batch(tasks))
+            }
+        }
     }
 
     pub fn prefs_tick(&mut self) -> Task<Msg> {
-        if self.prefs.excluded_dirty && self.prefs.tab == Tab::Privacy {
+        if self.prefs.excluded_dirty
+            && self.prefs.tab == Tab::Privacy
+            && !self.saving
+            && self.prefs.busy.is_none()
+            && self.prefs.save_error.is_none()
+        {
             return operation::is_focused("excluded-apps").then(|focused| {
                 if focused {
                     Task::none()
@@ -381,6 +578,28 @@ impl App {
                 Msg::ClosePrefs
             });
         }
+        if ctrl && !alt && !win && self.prefs.pending.is_none() && self.prefs.busy.is_none() {
+            if vk == 0x09 {
+                let current = match self.prefs.after_save {
+                    Some(AfterSave::Select(tab)) => tab,
+                    _ => self.prefs.tab,
+                };
+                return self.flush_dirty_prefs(AfterSave::Select(current.adjacent(shift)));
+            }
+            if vk == 0x53 && !shift {
+                if self.prefs.dirty() {
+                    return self.flush_dirty_prefs(AfterSave::Stay);
+                }
+                if !self.saving {
+                    self.status = if self.prefs.key.is_empty() {
+                        "没有待保存的设置"
+                    } else {
+                        "请单独点击「绑定密钥」保存 API Key"
+                    }
+                    .into();
+                }
+            }
+        }
         Task::none()
     }
 
@@ -413,6 +632,11 @@ impl App {
         }
         if self.prefs.busy.is_some() {
             return Err("请等待当前操作完成".into());
+        }
+        if self.prefs.dirty()
+            && (job.maintenance() || matches!(job, Job::Directory | Job::PickOverwrite))
+        {
+            return Ok(self.flush_dirty_prefs(AfterSave::Run(job)));
         }
         if (self.saving || self.importing) && !matches!(job, Job::Diagnostics) {
             return Err("正在保存设置或导入数据，请稍后重试".into());
@@ -560,7 +784,12 @@ impl App {
                 }
             }
             Done(result) => return self.finish_job(result),
-            Edit(field, value) => self.prefs.edit(field, value),
+            Edit(field, value) => {
+                if self.prefs.save_error.is_some() {
+                    self.status.clear();
+                }
+                self.prefs.edit(field, value);
+            }
             ShowPasswords(show) => self.prefs.show_passwords = show,
             Pulse => {
                 if self.prefs.recording.is_some() {
@@ -572,8 +801,8 @@ impl App {
             Blur => {
                 self.prefs.set_recording(None, self.demo);
                 self.prefs.show_passwords = false;
-                if self.prefs.excluded_dirty && self.prefs.busy.is_none() {
-                    return self.handle_prefs(SavePrivacy);
+                if self.prefs.dirty() && self.prefs.busy.is_none() {
+                    return Ok(self.flush_dirty_prefs(AfterSave::Stay));
                 }
             }
             Cancel => {
@@ -581,30 +810,12 @@ impl App {
                 self.prefs.set_recording(None, self.demo);
             }
             _ if self.prefs.busy.is_some() => return Err("请等待当前操作完成".into()),
-            Select(tab) => {
-                if self.prefs.excluded_dirty {
-                    cfg.excluded_apps = process_list(&self.prefs.excluded)?;
-                    self.prefs.excluded.clone_from(&cfg.excluded_apps);
-                    self.prefs.excluded_dirty = false;
-                }
-                self.prefs.set_recording(None, self.demo);
-                self.prefs.clear_secrets();
-                self.prefs.pending = None;
-                self.prefs.tab = tab;
+            DiscardDraft if !self.saving => {
+                self.prefs.reset_drafts(&cfg);
                 self.status.clear();
-                cfg.prefs_tab_last = tab.label().0.into();
-                let mut tasks = vec![scroll_top()];
-                if !self.protected {
-                    tasks.push(self.save_config(cfg)?);
-                }
-                if tab == Tab::About && !self.demo {
-                    tasks.push(Task::done(Msg::Prefs(Run(Job::Diagnostics))));
-                }
-                if tab == Tab::Keys {
-                    tasks.push(self.prefs_system());
-                }
-                return Ok(Task::batch(tasks));
             }
+            DiscardDraft => {}
+            Select(tab) => return Ok(self.flush_dirty_prefs(AfterSave::Select(tab))),
             Set(setting) => {
                 if matches!(setting, Setting::AutoVision(true)) {
                     if self.prefs.url.trim() != cfg.ocr_vision_url
@@ -617,10 +828,13 @@ impl App {
                     self.prefs.pending = Some(Pending::AutoVision);
                     return Ok(Task::none());
                 }
-                if matches!(setting, Setting::Secrets(_)) && self.prefs.excluded_dirty {
-                    cfg.excluded_apps = process_list(&self.prefs.excluded)?;
-                    self.prefs.excluded.clone_from(&cfg.excluded_apps);
-                    self.prefs.excluded_dirty = false;
+                let save_drafts = self.prefs.dirty()
+                    && matches!(setting, Setting::Secrets(_) | Setting::Engine(_));
+                if save_drafts {
+                    if let Err(err) = self.prefs.apply_drafts(&mut cfg) {
+                        self.prefs.save_error = Some(err.clone());
+                        return Err(err);
+                    }
                 }
                 if matches!(
                     setting,
@@ -629,43 +843,17 @@ impl App {
                     self.ocr_report.clear();
                 }
                 setting.apply(&mut cfg);
-                return self.save_config(cfg);
-            }
-            SaveHistory => {
-                let parse = |value: &str| {
-                    value
-                        .trim()
-                        .parse::<i32>()
-                        .ok()
-                        .filter(|n| *n >= 0)
-                        .ok_or("请输入非负整数，0 表示不限")
-                };
-                cfg.max_history = parse(&self.prefs.count)?;
-                cfg.retention_days = parse(&self.prefs.days)?;
-                return self.save_config(cfg);
-            }
-            SavePrivacy => {
-                self.prefs.excluded_dirty = false;
-                cfg.excluded_apps = process_list(&self.prefs.excluded)?;
-                self.prefs.excluded.clone_from(&cfg.excluded_apps);
-                if cfg.excluded_apps != self.cfg.excluded_apps {
-                    return self.save_config(cfg);
+                let task = self.save_config(cfg)?;
+                if save_drafts {
+                    self.prefs.after_save = Some(AfterSave::Stay);
                 }
+                return Ok(task);
             }
-            SaveVision => {
-                let endpoint = self.prefs.url.trim();
-                ocr::vision::endpoint_origin(endpoint)?;
-                if self.prefs.model.trim().is_empty() {
-                    return Err("请填写模型名称".into());
+            SaveHistory | SavePrivacy | SaveVision => {
+                if matches!(message, SaveVision) {
+                    self.prefs.vision_dirty = true;
                 }
-                if cfg.ocr_vision_url != endpoint {
-                    cfg.ocr_vision_auto = false;
-                }
-                cfg.ocr_vision_url = endpoint.into();
-                cfg.ocr_vision_model = self.prefs.model.trim().into();
-                cfg.ocr_vision_prompt = self.prefs.prompt.trim().into();
-                self.ocr_report.clear();
-                return self.save_config(cfg);
+                return Ok(self.flush_dirty_prefs(AfterSave::Stay));
             }
             SelfTest => {
                 if self.demo || self.protected {
@@ -739,6 +927,158 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{capture, drive, sample};
+
+    fn send(app: &mut App, message: PrefsMsg) {
+        let task = app.update(Msg::Prefs(message));
+        drive(app, task);
+    }
+
+    #[test]
+    fn keyboard_settings_navigation_saves_drafts_and_respects_validation() {
+        let mut app = sample("prefs-keyboard");
+        let _ = app.prefs_open(Page::Settings);
+        let press = |app: &mut App, key, shift| {
+            let task = app.prefs_key(key, true, shift, false, false);
+            drive(app, task);
+        };
+        press(&mut app, 0x09, true);
+        assert_eq!(app.prefs.tab, Tab::About);
+        press(&mut app, 0x09, false);
+        assert_eq!(app.prefs.tab, Tab::General);
+        send(&mut app, PrefsMsg::Select(Tab::History));
+        send(&mut app, PrefsMsg::Edit(Field::Count, "-8".into()));
+        press(&mut app, 0x09, false);
+        assert_eq!(app.prefs.tab, Tab::History);
+        assert!(app.prefs.save_error.is_some());
+        send(&mut app, PrefsMsg::Edit(Field::Count, "500".into()));
+        press(&mut app, 0x53, false);
+        assert_eq!(app.prefs.tab, Tab::History);
+        assert_eq!(app.storage.load_settings().max_history, 500);
+        assert!(app.status.starts_with('✓'));
+        press(&mut app, 0x09, false);
+        assert_eq!(app.prefs.tab, Tab::Ocr);
+    }
+
+    #[test]
+    fn settings_switches_in_dark_theme() {
+        let mut app = sample("prefs-switches");
+        app.cfg.theme_mode = "dark".into();
+        for tab in [Tab::General, Tab::Privacy] {
+            app.prefs.tab = tab;
+            capture(
+                &app,
+                &format!("prefs-{}-dark", tab.label().0),
+                iced::Size::new(780., 600.),
+                app.preferences_view(),
+            );
+        }
+    }
+
+    #[test]
+    fn history_flushes_on_blur_switch_and_escape_after_pending_save() {
+        use PrefsMsg::*;
+        let mut app = sample("prefs-history");
+        let _ = app.prefs_open(Page::Settings);
+        send(&mut app, Select(Tab::History));
+        send(&mut app, Edit(Field::Count, "500".into()));
+        let _ = app.prefs_open(Page::Settings);
+        assert_eq!(app.prefs.count, "500");
+        send(&mut app, Blur);
+        assert_eq!(app.storage.load_settings().max_history, 500);
+        send(&mut app, Edit(Field::Days, "45".into()));
+        send(&mut app, Select(Tab::General));
+        assert_eq!(app.prefs.tab, Tab::General);
+        assert_eq!(app.storage.load_settings().retention_days, 45);
+
+        send(&mut app, Select(Tab::History));
+        send(&mut app, Edit(Field::Count, "600".into()));
+        let pending = app.update(Msg::Prefs(SaveHistory));
+        assert!(app.saving);
+        send(&mut app, Edit(Field::Count, "700".into()));
+        let escape = app.prefs_key(0x1b, false, false, false, false);
+        drive(&mut app, escape);
+        send(&mut app, Blur);
+        assert!(app.prefs.open);
+        drive(&mut app, pending);
+        assert!(!app.prefs.open);
+        assert_eq!(app.storage.load_settings().max_history, 700);
+        let _ = app.prefs_open(Page::Settings);
+        assert_eq!(app.prefs.tab, Tab::History);
+        assert_eq!(app.prefs.count, "700");
+    }
+
+    #[test]
+    fn failed_drafts_keep_the_tab_and_input_until_corrected_or_discarded() {
+        use PrefsMsg::*;
+        let mut app = sample("prefs-invalid");
+        let _ = app.prefs_open(Page::Settings);
+        send(&mut app, Select(Tab::History));
+        for invalid in ["-1", "1.2", "", "2147483648"] {
+            send(&mut app, Edit(Field::Days, invalid.into()));
+            send(&mut app, Select(Tab::General));
+            assert_eq!(app.prefs.tab, Tab::History);
+            assert!(app.status.contains("天数"));
+            assert_eq!(app.prefs.days, invalid);
+            assert!(!app.saving);
+        }
+        send(&mut app, Edit(Field::Days, "7".into()));
+        // 丢弃未轮询的写入任务，模拟相同回执通道返回磁盘故障。
+        let _ = app.update(Msg::Prefs(Select(Tab::Privacy)));
+        let _ = app.update(Msg::Saved(Err("测试写入失败".into())));
+        assert!(app.prefs.dirty());
+        assert_eq!(app.prefs.days, "7");
+        assert_eq!(app.prefs.tab, Tab::History);
+        send(&mut app, DiscardDraft);
+        assert!(!app.prefs.dirty());
+        assert_eq!(app.prefs.days, "0");
+        let opened = app.prefs_open(Page::Privacy);
+        drive(&mut app, opened);
+        assert_eq!(app.prefs.tab, Tab::Privacy);
+        send(&mut app, Edit(Field::Excluded, "C:\\app.exe".into()));
+        send(&mut app, Blur);
+        assert!(app.prefs.dirty());
+        send(&mut app, Edit(Field::Excluded, "a.exe, A.exe".into()));
+        send(&mut app, Blur);
+        assert_eq!(app.storage.load_settings().excluded_apps, "a.exe");
+    }
+
+    #[test]
+    fn invalid_vision_endpoint_prevents_close_and_reopen_preserves_draft() {
+        use PrefsMsg::*;
+        let mut app = sample("prefs-vision");
+        app.cfg.ocr_backend = "openai_vision".into();
+        app.cfg.ocr_vision_auto = true;
+        app.cfg.theme_mode = "dark".into();
+        let _ = app.prefs_open(Page::Settings);
+        send(&mut app, Select(Tab::Ocr));
+        send(&mut app, Edit(Field::Url, "http://example.org".into()));
+        send(&mut app, Edit(Field::Model, "vision".into()));
+        send(&mut app, Edit(Field::Prompt, "保留换行".into()));
+        let close = app.update(Msg::ClosePrefs);
+        drive(&mut app, close);
+        assert!(app.prefs.open && app.status.contains("https://"));
+        let _ = app.prefs_open(Page::Settings);
+        assert_eq!(app.prefs.url, "http://example.org");
+        assert_eq!(app.prefs.tab, Tab::Ocr);
+        capture(
+            &app,
+            "prefs-invalid",
+            iced::Size::new(740., 500.),
+            app.preferences_view(),
+        );
+        send(
+            &mut app,
+            Edit(Field::Url, " https://example.org/v1 ".into()),
+        );
+        send(&mut app, Blur);
+        let saved = app.storage.load_settings();
+        assert_eq!(saved.ocr_vision_url, "https://example.org/v1");
+        assert_eq!(saved.ocr_vision_model, "vision");
+        assert_eq!(saved.ocr_vision_prompt, "保留换行");
+        assert!(!saved.ocr_vision_auto);
+        assert!(!app.prefs.dirty());
+    }
 
     #[test]
     fn reloads_after_late_errors_and_partial_merge() {
@@ -791,6 +1131,17 @@ mod tests {
         bind_key(&mut cfg, "category_files", 0x2e, 0).unwrap();
         assert_eq!(cfg.panel_shortcuts.get("category_files"), Some(""));
     }
+    #[test]
+    fn renderer_choice_preserves_ocr_backend() {
+        let mut cfg = AppSettings::default();
+        let ocr = cfg.ocr_backend.clone();
+        for backend in ["wgpu", "tiny-skia"] {
+            Setting::Renderer(backend).apply(&mut cfg);
+            assert_eq!(cfg.renderer_backend, backend);
+            assert_eq!(cfg.ocr_backend, ocr);
+        }
+    }
+
     #[test]
     fn switching_to_vision_does_not_turn_on_uploads() {
         let mut cfg = AppSettings {

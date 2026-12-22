@@ -259,3 +259,71 @@ fn popup_view_with_ten_thousand_rows() {
     );
     assert!(app.layout.range(app.offset, app.viewport).len() <= 16);
 }
+
+#[test]
+fn protection_banner_and_query_retry_do_not_disclose_details() {
+    let mut app = sample("protection");
+    app.safe_mode = true;
+    let _ = app.configured(app.cfg.clone(), false);
+    assert_eq!(app.viewport, app.size.height - 140.);
+    let mut view = simulator(app.popup(), app.size);
+    view.find("安全模式：已暂停采集与自动清理").unwrap();
+    view.click("备份与恢复").unwrap();
+    let open = view
+        .into_messages()
+        .find(|m| matches!(m, Msg::Open(Page::Privacy)))
+        .unwrap();
+    let _ = app.update(open);
+    assert!(app.prefs.tab == preferences::Tab::Privacy);
+    let ticket = app.revision.load(Ordering::Acquire);
+    let _ = app.update(Msg::Loaded(ticket, Err("private.db 详情".into())));
+    assert!(app.selected().is_none());
+    assert!(app.check_list().is_err());
+    assert!(!app.query_error.as_ref().unwrap().contains("private.db"));
+    capture(&app, "popup-protection", app.size, app.popup());
+    let mut view = simulator(app.popup(), app.size);
+    view.find("历史记录查询失败").unwrap();
+    assert!(view.find("剪贴板是空的").is_err());
+    view.click("重新查询").unwrap();
+    let retry = view
+        .into_messages()
+        .find(|m| matches!(m, Msg::RetryQuery))
+        .unwrap();
+    let task = app.update(retry);
+    drive(&mut app, task);
+    assert!(app.query_error.is_none() && app.selected().is_some());
+}
+
+#[test]
+fn search_coalesces_five_keys_and_tracks_the_preview() {
+    let mut app = sample("coalesce");
+    let old = app
+        .history
+        .items
+        .iter()
+        .find(|i| i.source_app != "Figma" && !i.is_sensitive)
+        .unwrap()
+        .id;
+    let preview = app.open_preview(old);
+    drive(&mut app, preview);
+    let window = app.registry.preview.unwrap();
+    let pending = ["F", "Fi", "Fig", "Figm", "Figma"].map(|q| app.update(Msg::Search(q.into())));
+    let before = app.revision.load(Ordering::Acquire);
+    for task in pending {
+        drive(&mut app, task);
+        assert_eq!(app.registry.preview, Some(window));
+    }
+    assert_eq!(app.revision.load(Ordering::Acquire), before + 1);
+    assert_eq!(app.history.current().unwrap().source_app, "Figma");
+    assert_eq!(app.preview.id, app.selected());
+    assert_ne!(app.preview.id, Some(old));
+    let pending = app.update(Msg::Search("no result".into()));
+    let clear = app.update(Msg::Search(String::new()));
+    drive(&mut app, clear);
+    let restored = app.history.total;
+    drive(&mut app, pending);
+    assert!(restored > 1 && app.history.total == restored);
+    let empty = app.update(Msg::Search("no matching result 038293".into()));
+    drive(&mut app, empty);
+    assert!(app.registry.preview.is_none());
+}

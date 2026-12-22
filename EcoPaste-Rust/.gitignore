@@ -2,3 +2,5 @@ target/
 dist/
 *.log
 preview*.png
+/.local-backups/
+/LitePaste-demo/

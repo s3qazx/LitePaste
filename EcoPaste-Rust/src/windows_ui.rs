@@ -1,13 +1,93 @@
 use crate::{bridge, App, Msg, Page, PrefsMsg, PreviewMsg};
-use ::windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+use ::windows::Win32::{
+    Foundation::{HWND, RECT},
+    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+};
 use iced::window::raw_window_handle::RawWindowHandle;
 use iced::{
     event, keyboard, mouse, widget::operation, window, Element, Event, Size, Subscription, Task,
     Theme,
 };
-use litepaste_core::{icon, view_model, win_hooks as hooks};
+use litepaste_core::{icon, storage::AppSettings, view_model, win_hooks as hooks};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+const POPUP_MIN: Size = Size::new(360., 440.);
+const POPUP_MAX: Size = Size::new(640., 4000.);
+
+fn resize_mask(dir: window::Direction) -> i32 {
+    use window::Direction::*;
+    match dir {
+        West => 1,
+        East => 2,
+        North => 4,
+        South => 8,
+        NorthWest => 5,
+        NorthEast => 6,
+        SouthWest => 9,
+        SouthEast => 10,
+    }
+}
+
+fn physical_size(size: Size, scale: f32) -> (i32, i32) {
+    (
+        (size.width * scale).round() as i32,
+        (size.height * scale).round() as i32,
+    )
+}
+
+fn geometry(cfg: &AppSettings) -> (i32, i32, i32, i32) {
+    (cfg.last_x, cfg.last_y, cfg.win_width, cfg.win_height)
+}
+
+fn remember_geometry(cfg: &mut AppSettings, rect: RECT, scale: f32) -> bool {
+    let old = geometry(cfg);
+    if cfg.window_position == "remember" {
+        (cfg.last_x, cfg.last_y) = (rect.left, rect.top);
+    }
+    // 屏幕坐标始终为物理像素，尺寸按最终所在显示器的 DPI 换算。
+    cfg.win_width = ((rect.right - rect.left) as f32 / scale).round() as i32;
+    cfg.win_height = ((rect.bottom - rect.top) as f32 / scale).round() as i32;
+    geometry(cfg) != old
+}
+
+#[derive(Clone, Copy)]
+struct WindowMotion {
+    raw: isize,
+    resizing: bool,
+}
+
+impl WindowMotion {
+    fn update(self) {
+        if hooks::popup_hwnd() != self.raw {
+            return;
+        }
+        if !self.resizing {
+            hooks::update_window_drag();
+            return;
+        }
+        let scale = unsafe { GetDpiForWindow(HWND(self.raw as *mut _)) }.max(96) as f32 / 96.;
+        hooks::update_window_resize(
+            physical_size(POPUP_MIN, scale),
+            physical_size(POPUP_MAX, scale),
+        );
+    }
+
+    fn end(self) {
+        if self.resizing {
+            hooks::end_window_resize();
+        } else {
+            hooks::end_window_drag();
+        }
+    }
+}
+
+fn motion_timer(ticket: u64) -> Task<Msg> {
+    Task::perform(
+        async { std::thread::sleep(Duration::from_millis(16)) },
+        move |_| Msg::WindowMotion(ticket),
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -25,8 +105,8 @@ pub struct WindowRegistry {
     handles: HashMap<window::Id, isize>,
     anchor: (i32, i32),
     ctrl: bool,
-    cold_open: Option<(window::Id, Instant)>,
-    slow_start: bool,
+    motion: Option<WindowMotion>,
+    motion_ticket: u64,
 }
 
 impl WindowRegistry {
@@ -42,15 +122,6 @@ impl WindowRegistry {
         if let Some(id) = *self.slot(role) {
             return window::gain_focus(id);
         }
-        let cold = self.roles.is_empty();
-        if cold
-            && self.slow_start
-            && std::env::var_os("ICED_BACKEND").is_none()
-            && std::env::var_os("WGPU_BACKEND").is_none()
-        {
-            // Iced 在最后一扇窗口销毁时释放合成器。慢驱动只在本进程下次冷建窗时切换。
-            std::env::set_var("ICED_BACKEND", "tiny-skia,wgpu");
-        }
         let icon = window::icon::from_rgba(icon::generate_app_icon_rgba_sized(64), 64, 64).ok();
         let (id, open) = window::open(window::Settings {
             icon,
@@ -58,9 +129,6 @@ impl WindowRegistry {
             ..settings
         });
         *self.slot(role) = Some(id);
-        if cold {
-            self.cold_open = Some((id, Instant::now()));
-        }
         self.roles.insert(id, role);
         open.then(|id| {
             window::run(id, move |win| {
@@ -86,6 +154,95 @@ impl WindowRegistry {
 }
 
 impl App {
+    pub fn begin_window_motion(&mut self, edge: Option<window::Direction>) -> Task<Msg> {
+        let Some(&raw) = self
+            .registry
+            .popup
+            .and_then(|id| self.registry.handles.get(&id))
+        else {
+            return Task::none();
+        };
+        if !self.visible || raw == 0 || hooks::popup_hwnd() != raw || !hooks::left_button_down() {
+            return Task::none();
+        }
+        self.finish_window_motion();
+        let started = match edge {
+            Some(dir) => hooks::start_window_resize(resize_mask(dir)),
+            None => hooks::start_window_drag(),
+        };
+        if !started {
+            return Task::none();
+        }
+        self.press = None;
+        self.registry.motion = Some(WindowMotion {
+            raw,
+            resizing: edge.is_some(),
+        });
+        self.registry.motion_ticket += 1;
+        motion_timer(self.registry.motion_ticket)
+    }
+
+    // 仅手势期间轮询物理左键。旧手势迟到的定时消息不能驱动下次拖拽。
+    pub fn window_motion_tick(&mut self, ticket: u64) -> Task<Msg> {
+        let Some(motion) = self
+            .registry
+            .motion
+            .filter(|_| ticket == self.registry.motion_ticket)
+        else {
+            return Task::none();
+        };
+        if !self.visible || hooks::popup_hwnd() != motion.raw {
+            self.finish_window_motion();
+            return Task::none();
+        }
+        motion.update();
+        if hooks::left_button_down() {
+            motion_timer(ticket)
+        } else {
+            self.finish_window_motion();
+            Task::none()
+        }
+    }
+
+    fn finish_window_motion(&mut self) {
+        let Some(motion) = self.registry.motion.take() else {
+            return;
+        };
+        motion.end();
+        if hooks::popup_hwnd() != motion.raw {
+            return;
+        }
+        let hwnd = HWND(motion.raw as *mut _);
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return;
+        }
+        let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.;
+        if remember_geometry(&mut self.cfg, rect, scale) {
+            self.persist_window_geometry();
+        }
+    }
+
+    fn persist_window_geometry(&mut self) {
+        let (x, y, w, h) = geometry(&self.cfg);
+        if let Err(err) = self.storage.save_window_geometry(x, y, w, h, true) {
+            self.status = format!("未能保存窗口位置和大小：{err}");
+        }
+    }
+
+    // 偏好设置异步保存的是旧快照，不能覆盖期间已完成的缩放。
+    pub fn reconcile_window_geometry(&mut self, saved: &mut AppSettings) {
+        if geometry(saved) != geometry(&self.cfg) {
+            (
+                saved.last_x,
+                saved.last_y,
+                saved.win_width,
+                saved.win_height,
+            ) = geometry(&self.cfg);
+            self.persist_window_geometry();
+        }
+    }
+
     pub fn title(&self, id: window::Id) -> String {
         match self.registry.roles.get(&id) {
             Some(Role::Preview) => "LitePaste 预览",
@@ -155,7 +312,7 @@ impl App {
             }
             Event::Window(window::Event::Resized(size)) if role == Role::Popup => {
                 self.size = size;
-                self.viewport = (size.height - 108.).max(100.);
+                self.viewport = Self::list_height(size.height, self.protected);
                 self.load_assets();
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
@@ -247,7 +404,11 @@ impl App {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
                 if role == Role::Popup =>
             {
-                self.press = None
+                self.press = None;
+                if let Some(motion) = self.registry.motion {
+                    motion.update();
+                    self.finish_window_motion();
+                }
             }
             Event::Mouse(mouse::Event::ButtonReleased(_)) if role == Role::Preferences => {
                 return Ok(self.prefs_tick())
@@ -310,6 +471,9 @@ impl App {
                     self.status = "请等待当前操作完成".into();
                     return Task::none();
                 }
+                if let Some(task) = self.prefs_close_request() {
+                    return task;
+                }
                 self.prefs_closed();
             }
         }
@@ -321,6 +485,7 @@ impl App {
     }
 
     pub fn show(&mut self, target: isize, cursor: (i32, i32)) -> Task<Msg> {
+        self.finish_window_motion();
         self.target = target;
         self.visible = true;
         self.search_focused =
@@ -328,7 +493,14 @@ impl App {
         let caret = (self.cfg.window_position == "caret")
             .then(|| hooks::caret_screen_position(target))
             .flatten();
-        let point = caret.unwrap_or(cursor);
+        let point = if self.cfg.window_position == "remember"
+            && self.cfg.last_x != i32::MIN
+            && self.cfg.last_y != i32::MIN
+        {
+            (self.cfg.last_x, self.cfg.last_y)
+        } else {
+            caret.unwrap_or(cursor)
+        };
         let (area, scale) = hooks::monitor_work_area(point.0, point.1);
         let (x, y, w, h) = view_model::popup_geometry(
             &self.cfg,
@@ -339,9 +511,16 @@ impl App {
         );
         self.registry.anchor = (x, y);
         self.size = Size::new(w as f32 / scale, h as f32 / scale);
-        self.viewport = (self.size.height - 108.).max(100.);
+        self.viewport = Self::list_height(self.size.height, self.protected);
         let mut tasks = vec![];
-        if self.dirty || self.cfg.back_top_on_show {
+        if self.dirty
+            || self.cfg.back_top_on_show
+            || self
+                .history
+                .items
+                .iter()
+                .any(|i| i.kind == "files" || i.sub_kind == "path")
+        {
             tasks.push(self.query(self.cfg.back_top_on_show, false));
         } else {
             self.load_assets();
@@ -355,15 +534,19 @@ impl App {
                 Role::Popup,
                 window::Settings {
                     size: self.size,
-                    min_size: Some(Size::new(360., 440.)),
-                    max_size: Some(Size::new(640., 4000.)),
+                    min_size: Some(POPUP_MIN),
+                    max_size: Some(POPUP_MAX),
+                    // 边框由面板自行命中，禁用 Win32 原生模态缩放。
+                    resizable: false,
                     visible: false,
                     decorations: false,
                     transparent: true,
                     level: window::Level::AlwaysOnTop,
                     platform_specific: window::settings::PlatformSpecific {
                         skip_taskbar: !self.demo && !self.cfg.show_taskbar_icon,
-                        undecorated_shadow: true,
+                        // 保留 DWM 圆角，避免 winit 无边框阴影额外绘制顶部亮线。
+                        undecorated_shadow: false,
+                        corner_preference: window::settings::platform::CornerPreference::Round,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -377,12 +560,6 @@ impl App {
         let Some(role) = self.registry.roles.get(&id).copied() else {
             return Task::none();
         };
-        if let Some((opening, start)) = self.registry.cold_open {
-            if opening == id {
-                self.registry.slow_start = start.elapsed() >= Duration::from_millis(45);
-                self.registry.cold_open = None;
-            }
-        }
         self.registry.handles.insert(id, raw);
         hooks::track_window(raw, true);
         if raw == 0 {
@@ -396,13 +573,12 @@ impl App {
         if !self.visible {
             return self.reclaim();
         }
+        // 演示模式没有托盘宿主，也必须显式登记当前主浮窗。
+        hooks::register_popup_hwnd(raw);
         self.apply_styles();
         let (x, y) = self.registry.anchor;
         let scale = hooks::monitor_work_area(x, y).1;
-        let (w, h) = (
-            (self.size.width * scale).round() as i32,
-            (self.size.height * scale).round() as i32,
-        );
+        let (w, h) = physical_size(self.size, scale);
         unsafe {
             let hwnd = HWND(raw as *mut _);
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
@@ -459,6 +635,7 @@ impl App {
     }
 
     pub fn hide(&mut self) -> Task<Msg> {
+        self.finish_window_motion();
         if self.demo {
             return iced::exit();
         }
@@ -466,6 +643,7 @@ impl App {
             return Task::none();
         }
         self.visible = false;
+        self.search_waiting = false;
         self.press = None;
         self.pending_key = None;
         self.revision
@@ -478,41 +656,28 @@ impl App {
         self.icons.clear();
         self.status.clear();
         hooks::set_panel_visible(false);
-        let mut tasks = vec![self.close_role(Role::Preview)];
-        let cfg = &mut self.cfg;
+        let close = self.close_role(Role::Preview);
         if let Some(raw) = self
             .registry
             .popup
             .and_then(|id| self.registry.handles.get(&id))
         {
-            if let Some((x, y, _, _)) = hooks::get_ui_window_rect() {
-                let w = self.size.width.round() as i32;
-                let h = self.size.height.round() as i32;
-                if (x, y, w, h) != (cfg.last_x, cfg.last_y, cfg.win_width, cfg.win_height) {
-                    (cfg.last_x, cfg.last_y, cfg.win_width, cfg.win_height) = (x, y, w, h);
-                    let storage = self.storage.clone();
-                    tasks.push(Task::perform(
-                        async move { storage.save_window_geometry(x, y, w, h, true) },
-                        Msg::Notice,
-                    ));
-                }
-            }
             unsafe {
                 let _ = ShowWindow(HWND(*raw as *mut _), SW_HIDE);
             }
         }
-        if cfg.show_all_on_show {
+        if self.cfg.show_all_on_show {
             self.history.category = 0;
             self.history.group = 0;
             self.history.favorites = false;
             self.history.source.clear();
             self.dirty = true;
         }
-        if cfg.auto_clear_search {
+        if self.cfg.auto_clear_search {
             self.history.query.clear();
             self.dirty = true;
         }
-        Task::batch(tasks)
+        close
     }
 
     pub fn reclaim(&mut self) -> Task<Msg> {
@@ -536,6 +701,9 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        if let Some(motion) = self.registry.motion.take() {
+            motion.end();
+        }
         for &hwnd in self.registry.handles.values() {
             hooks::track_window(hwnd, false);
         }
@@ -546,5 +714,59 @@ impl Drop for App {
         if let Some(ocr) = &self.ocr {
             ocr.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_edges_match_win32_masks() {
+        use window::Direction::*;
+        let directions = [
+            West, East, North, South, NorthWest, NorthEast, SouthWest, SouthEast,
+        ];
+        assert_eq!(directions.map(resize_mask), [1, 2, 4, 8, 5, 6, 9, 10]);
+    }
+
+    #[test]
+    fn remembered_coordinates_are_physical_and_size_is_dip() {
+        let mut cfg = AppSettings {
+            window_position: "remember".into(),
+            ..AppSettings::default()
+        };
+        for scale in [1., 1.25, 1.5, 2.] {
+            let (w, h) = physical_size(Size::new(429., 615.), scale);
+            let bounds = RECT {
+                left: -1640,
+                top: -220,
+                right: -1640 + w,
+                bottom: -220 + h,
+            };
+            remember_geometry(&mut cfg, bounds, scale);
+            assert_eq!(geometry(&cfg), (-1640, -220, 429, 615));
+            assert!(!remember_geometry(&mut cfg, bounds, scale));
+        }
+        assert_eq!(physical_size(POPUP_MIN, 1.5), (540, 660));
+        assert_eq!(physical_size(POPUP_MAX, 1.5), (960, 6000));
+    }
+
+    #[test]
+    fn following_cursor_preserves_the_previous_remembered_anchor() {
+        let mut cfg = AppSettings {
+            window_position: "follow".into(),
+            last_x: 53,
+            last_y: 112,
+            ..AppSettings::default()
+        };
+        let changed = RECT {
+            left: 12,
+            top: 65,
+            right: 612,
+            bottom: 965,
+        };
+        assert!(remember_geometry(&mut cfg, changed, 1.5));
+        assert_eq!(geometry(&cfg), (53, 112, 400, 600));
     }
 }

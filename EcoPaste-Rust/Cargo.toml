@@ -9,11 +9,11 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/s3qazx/LitePaste"
-description = "极简轻量、零 WebView2 的 Rust + iced GPU 多窗口剪贴板管理工具"
+description = "Rust + iced 多窗口剪贴板管理工具"
 
 [dependencies]
 litepaste-core = { path = "crates/litepaste-core" }
-# iced 0.14 GPU 渲染（wgpu）+ tiny-skia 软件回退；零 WebView2。
+# 默认 tiny-skia，允许在启动时切换到 wgpu。
 iced = { version = "0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "thread-pool", "advanced", "advanced-shaping", "image-without-codecs", "svg", "canvas", "highlighter"] }
 serde_json = "1"
 zeroize = "1"

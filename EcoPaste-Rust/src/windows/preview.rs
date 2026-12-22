@@ -3,15 +3,15 @@
 mod data;
 
 use crate::{
-    skin::{accent_icon, icon, palette, tool},
+    skin::{accent_icon, icon, palette, status_color, tool},
     App, Msg,
 };
 use data::{Document, Picture, TextData, Viewer};
 use iced::{
-    border, color,
+    border, color, highlighter,
     widget::{
-        button, column, container, image, operation, responsive, rich_text, row, scrollable, space,
-        text, text_editor, text_input,
+        button, column, container, image, operation, responsive, row, scrollable, space, text,
+        text_editor, text_input,
     },
     Center, Color, ContentFit, Element, Fill, Font, Task, Theme,
 };
@@ -100,10 +100,9 @@ impl Preview {
         };
         self.mode = mode;
         self.editor = match mode {
-            Mode::Read => text_editor::Content::with_text(&doc.item.content),
+            Mode::Read | Mode::Code => text_editor::Content::with_text(&doc.item.content),
             Mode::Html => text_editor::Content::with_text(&data.html),
             Mode::Rtf => text_editor::Content::with_text(&data.rtf),
-            Mode::Code => text_editor::Content::new(),
         };
     }
 
@@ -142,9 +141,8 @@ impl App {
         p.generation = generation;
         let revision = p.revision;
         let storage = self.storage.clone();
-        let dark = self.theme() == Theme::Dark;
         Task::perform(
-            async move { data::load(storage, generation, id, reveal, dark) },
+            async move { data::load(storage, generation, id, reveal) },
             move |result| Msg::Preview(PreviewMsg::Loaded(revision, result)),
         )
     }
@@ -235,7 +233,7 @@ impl App {
             Mode(mode) => p.show_mode(mode),
             CloseDrawer => p.drawer = !p.drawer,
             Zoom(value) => p.zoom = value,
-            Editor(action) if !action.is_edit() => p.editor.perform(action),
+            Editor(action) if p.ready() && !action.is_edit() => p.editor.perform(action),
             CopySelection if p.ready() && !self.pasting => {
                 if self.demo {
                     return Err("演示模式不会更改剪贴板".into());
@@ -341,9 +339,10 @@ impl App {
                 Viewer::Text(data) if data.language.is_some() => (
                     "code",
                     format!(
-                        "{}   ·   {} 行",
+                        "{}   ·   第 {} / {} 行",
                         data.language.unwrap_or_default(),
-                        data.lines
+                        p.editor.cursor().position.line + 1,
+                        p.editor.line_count()
                     ),
                 ),
                 Viewer::Text(_) => (
@@ -377,13 +376,11 @@ impl App {
             if matches!(doc.item.sub_kind.as_str(), "url" | "email" | "path") {
                 heading = heading.push(tool("external", "打开或定位", Msg::External(id), false));
             }
-            heading = heading
-                .push(tool("copy", "仅复制", Msg::Write(id, false, false), false))
-                .push(tool("close", "关闭预览  Esc", Msg::ClosePreview, false));
+            heading = heading.push(tool("copy", "仅复制", Msg::Write(id, false, false), false));
             let body: Element<'_, Msg> = match &doc.view {
                 Viewer::Image(pic) => p.picture(id, pic, self.cfg.ocr_backend == "openai_vision"),
                 Viewer::Files(files) => p.files(id, files),
-                Viewer::Text(data) => p.text(id, data),
+                Viewer::Text(data) => p.text(id, data, self.theme() == Theme::Dark),
             };
             base = base.push(heading).push(body).push(p.notes());
         } else if p.locked {
@@ -411,7 +408,7 @@ impl App {
                     .size(12)
                     .height(18)
                     .wrapping(text::Wrapping::None)
-                    .style(muted),
+                    .color(status_color(&self.theme(), &self.status)),
             );
         }
         container(base)
@@ -523,9 +520,11 @@ impl Preview {
         .into()
     }
 
-    fn selectable(&self, mono: bool) -> Element<'_, Msg> {
+    fn selectable(&self, syntax: Option<(&str, highlighter::Theme)>) -> Element<'_, Msg> {
         use text_editor::Binding;
+        let mono = self.mode != Mode::Read;
         let editor = text_editor(&self.editor)
+            .id("preview-editor")
             .height(Fill)
             .padding(12)
             .size(if mono { 13 } else { 14 })
@@ -549,14 +548,16 @@ impl Preview {
                 | Binding::Move(_)) => Some(binding),
                 _ => None,
             });
-        if mono {
+        if let Some((token, theme)) = syntax {
+            editor.font(MONO).highlight(token, theme).into()
+        } else if mono {
             editor.font(MONO).into()
         } else {
             editor.into()
         }
     }
 
-    fn text<'a>(&'a self, id: i64, data: &'a TextData) -> Element<'a, Msg> {
+    fn text<'a>(&'a self, id: i64, data: &'a TextData, dark: bool) -> Element<'a, Msg> {
         let tab = |name, mode| {
             action(
                 name,
@@ -590,25 +591,20 @@ impl Preview {
             Msg::Write(id, false, true),
             true,
         ));
-        let body = if self.mode == Mode::Code {
-            let block = rich_text(data.spans.as_slice())
-                .font(MONO)
-                .size(14)
-                .line_height(1.5)
-                .wrapping(text::Wrapping::None);
-            container(
-                scrollable(container(block).padding(14))
-                    .direction(scroll_axes())
-                    .width(Fill)
-                    .height(Fill),
-            )
-            .style(paper)
-            .padding(2)
-            .into()
+        let syntax = if self.mode == Mode::Code {
+            let theme = if dark {
+                highlighter::Theme::Base16Ocean
+            } else {
+                highlighter::Theme::InspiredGitHub
+            };
+            data.language.map(|lang| (data::syntax_token(lang), theme))
         } else {
-            self.selectable(matches!(self.mode, Mode::Html | Mode::Rtf))
+            None
         };
-        column![controls, body].height(Fill).spacing(10).into()
+        column![controls, self.selectable(syntax)]
+            .height(Fill)
+            .spacing(10)
+            .into()
     }
 
     fn picture<'a>(&'a self, id: i64, pic: &'a Picture, online: bool) -> Element<'a, Msg> {
@@ -708,7 +704,7 @@ impl Preview {
                     .style(paper)
                     .into()
             } else {
-                self.selectable(false)
+                self.selectable(None)
             };
             body = body.push(container(content).height(105));
         }
@@ -806,15 +802,19 @@ mod tests {
         capture(app, name, SIZE, app.preview_view());
     }
 
-    fn click(app: &mut App, label: &'static str) {
-        let mut ui = iced_test::Simulator::with_size(
+    fn preview_ui(app: &App) -> iced_test::Simulator<'_, Msg> {
+        iced_test::Simulator::with_size(
             iced::Settings {
                 default_font: crate::launch::FONT,
                 ..Default::default()
             },
             SIZE,
             app.preview_view(),
-        );
+        )
+    }
+
+    fn click(app: &mut App, label: &'static str) {
+        let mut ui = preview_ui(app);
         ui.click(label).unwrap();
         let events: Vec<_> = ui.into_messages().collect();
         assert!(!events.is_empty(), "{label}");
@@ -896,6 +896,98 @@ mod tests {
         let old = Arc::downgrade(app.preview.doc.as_ref().unwrap());
         app.preview_closed();
         assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn code_selection_copies_only_source_and_remains_read_only() {
+        use iced::{keyboard, mouse, Event, Point};
+        use text_editor::{Action, Edit};
+
+        let mut app = sample("preview-code-selection");
+        assert!(app.demo);
+        for (name, code, theme, status) in [
+            (
+                "rust",
+                "fn main() {\n    println!(\"你好\");\n}",
+                "light",
+                "复制失败",
+            ),
+            ("json", "{\n    \"name\": \"海边\"\n}", "dark", "已暂停采集"),
+        ] {
+            app.cfg.theme_mode = theme.into();
+            let id = app.storage.upsert_text(code, "编辑器").unwrap();
+            let task = app.preview_clip(id);
+            drive(&mut app, task);
+            assert_eq!(app.preview.mode, Mode::Code);
+            let mut ui = preview_ui(&app);
+            let bounds = ui
+                .find(iced_test::selector::id("preview-editor"))
+                .unwrap()
+                .bounds();
+            // 从第二行行首拖到右侧空白区域，确保复制内容只有原始代码。
+            let y = bounds.y + 42.;
+            ui.point_at(Point::new(bounds.x + 12., y));
+            ui.simulate([Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left,
+            ))]);
+            let position = Point::new(bounds.x + bounds.width - 20., y);
+            ui.point_at(position);
+            ui.simulate([
+                Event::Mouse(mouse::Event::CursorMoved { position }),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ]);
+            ui.typewrite("x");
+            for key in ["x", "v", "c"] {
+                let mut event =
+                    iced_test::simulator::press_key(keyboard::Key::Character(key.into()), None);
+                if let Event::Keyboard(keyboard::Event::KeyPressed { modifiers, .. }) = &mut event {
+                    *modifiers = keyboard::Modifiers::COMMAND;
+                }
+                ui.simulate([event]);
+            }
+            let events: Vec<_> = ui.into_messages().collect();
+            let mut copies = 0;
+            for event in events {
+                match event {
+                    Msg::Preview(PreviewMsg::Editor(action)) => {
+                        assert!(!action.is_edit());
+                        let _ = app.handle_preview(PreviewMsg::Editor(action)).unwrap();
+                    }
+                    Msg::Preview(PreviewMsg::CopySelection) => {
+                        copies += 1;
+                        assert_eq!(
+                            app.preview.editor.selection().as_deref(),
+                            code.lines().nth(1)
+                        );
+                        assert!(app.handle_preview(PreviewMsg::CopySelection).is_err());
+                    }
+                    _ => panic!("非预期的代码视图操作"),
+                }
+            }
+            assert_eq!(copies, 1);
+            assert!(!app.pasting);
+            let _ = app
+                .handle_preview(PreviewMsg::Editor(Action::Edit(Edit::Insert('x'))))
+                .unwrap();
+            assert_eq!(app.preview.editor.text().replace("\r\n", "\n"), code);
+            assert_eq!(
+                app.preview.editor.selection().as_deref(),
+                code.lines().nth(1)
+            );
+            app.status = status.into();
+            // 新建的模拟器需重新聚焦才会绘制选区，不应用这次单击产生的光标移动消息。
+            let mut ui = preview_ui(&app);
+            ui.click(iced_test::selector::id("preview-editor")).unwrap();
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target/screenshots")
+                .join(std::process::id().to_string())
+                .join(format!("preview-code-selected-{name}.png"));
+            assert!(ui
+                .snapshot(&app.theme())
+                .unwrap()
+                .matches_image(path)
+                .unwrap());
+        }
     }
 
     #[test]

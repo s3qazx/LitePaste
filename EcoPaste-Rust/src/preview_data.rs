@@ -1,17 +1,11 @@
-//! 预览所需的原图、文件属性及代码颜色全部在后台生成。
-use iced::{
-    advanced::text::{Highlighter as _, Span},
-    highlighter,
-    widget::image,
-    Color,
-};
+//! 预览所需的原图、文件属性与语言识别均在后台处理。
+use iced::widget::image;
 use litepaste_core::{
     clipboard, content, fs_guard,
     storage::{ClipItem, Storage},
     win_hooks,
 };
 use std::{
-    borrow::Cow,
     path::{Path, PathBuf},
     sync::{Arc, MutexGuard},
 };
@@ -51,11 +45,6 @@ impl Drop for Document {
         if let Viewer::Text(text) = &mut self.view {
             text.html.zeroize();
             text.rtf.zeroize();
-            for span in &mut text.spans {
-                if let Cow::Owned(value) = &mut span.text {
-                    value.zeroize();
-                }
-            }
         }
     }
 }
@@ -87,8 +76,6 @@ pub struct TextData {
     pub html: String,
     pub rtf: String,
     pub language: Option<&'static str>,
-    pub lines: usize,
-    pub spans: Vec<Span<'static>>,
 }
 
 pub struct FileRow {
@@ -135,7 +122,6 @@ pub fn load(
     generation: u64,
     id: i64,
     reveal: bool,
-    dark: bool,
 ) -> Result<Option<Arc<Document>>, String> {
     let lock = guard(&storage, generation)?;
     let mut item = storage.get_by_id(id)?.ok_or("记录已不存在")?;
@@ -202,15 +188,10 @@ pub fn load(
                     item.content = readable;
                 }
             }
-            let lines = item.content.lines().count();
             Viewer::Text(TextData {
                 html: String::from_utf8_lossy(&html).into_owned(),
                 rtf: String::from_utf8_lossy(&rtf).into_owned(),
                 language,
-                lines,
-                spans: language
-                    .map(|token| highlight(&item.content, lines, token, dark))
-                    .unwrap_or_default(),
             })
         }
     };
@@ -321,8 +302,8 @@ fn detect_language(value: &str) -> Option<&'static str> {
     }
 }
 
-fn highlight(code: &str, lines: usize, lang: &str, dark: bool) -> Vec<Span<'static>> {
-    let token = match lang {
+pub fn syntax_token(lang: &str) -> &'static str {
+    match lang {
         "Rust" => "rs",
         "Python" => "py",
         "JavaScript" => "js",
@@ -332,37 +313,7 @@ fn highlight(code: &str, lines: usize, lang: &str, dark: bool) -> Vec<Span<'stat
         "CSS" => "css",
         "SQL" => "sql",
         _ => "json",
-    };
-    let theme = if dark {
-        highlighter::Theme::Base16Ocean
-    } else {
-        highlighter::Theme::InspiredGitHub
-    };
-    let mut syntax = highlighter::Highlighter::new(&highlighter::Settings {
-        token: token.into(),
-        theme,
-    });
-    let mut spans = Vec::new();
-    let width = lines.to_string().len().max(2);
-    for (index, line) in code.lines().enumerate() {
-        let n = index + 1;
-        let prefix = if index == 0 { "" } else { "\n" };
-        spans.push(
-            Span::new(format!("{prefix}{n:>width$}   ")).color(Color::from_rgb8(128, 143, 161)),
-        );
-        let mut last = 0;
-        for (range, highlight) in syntax.highlight_line(line) {
-            if range.start > last {
-                spans.push(Span::new(line[last..range.start].to_owned()));
-            }
-            last = range.end;
-            spans.push(Span::new(line[range].to_owned()).color_maybe(highlight.color()));
-        }
-        if last < line.len() {
-            spans.push(Span::new(line[last..].to_owned()));
-        }
     }
-    spans
 }
 
 #[cfg(test)]
@@ -370,7 +321,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn languages_and_numbered_code() {
+    fn languages_and_syntax_tokens() {
         for (sample, lang) in [
             ("fn main() {}", "Rust"),
             ("const x = 42;", "JavaScript"),
@@ -388,10 +339,8 @@ mod tests {
             assert_eq!(detect_language(sample), Some(lang));
         }
         assert_eq!(detect_language("普通文本"), None);
-        let spans = highlight("fn main() {\n    println!(\"你好\");\n}", 3, "Rust", false);
-        assert!(spans.len() > 6);
-        assert!(spans.iter().any(|s| s.text.contains("你好")));
-        assert!(spans.iter().any(|s| s.text.contains(" 3   ")));
+        assert_eq!(syntax_token("Rust"), "rs");
+        assert_eq!(syntax_token("JSON"), "json");
     }
 
     #[test]

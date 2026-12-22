@@ -29,8 +29,8 @@ pub struct AppSettings {
     pub window_position: String,    // "remember" | "follow" | "center"
     pub last_x: i32,
     pub last_y: i32,
-    pub win_width: i32,             // 记住用户拖拽调整后的物理宽度（0 表示默认）
-    pub win_height: i32,            // 记住用户拖拽调整后的物理高度（0 表示默认）
+    pub win_width: i32,             // 用户调整后的宽度，单位 DIP
+    pub win_height: i32,            // 用户调整后的高度，单位 DIP
     pub confirm_delete: bool,
     pub blur_auto_hide: bool,
     pub show_taskbar_icon: bool,
@@ -67,6 +67,7 @@ pub struct AppSettings {
     pub card_density: String,
     /// 窗口背景材质："mica" | "acrylic" | "solid"
     pub window_backdrop: String,
+    pub renderer_backend: String,
 }
 
 impl Default for AppSettings {
@@ -112,6 +113,7 @@ impl Default for AppSettings {
             single_click_paste: false,
             card_density: "comfortable".into(),
             window_backdrop: "mica".into(),
+            renderer_backend: "tiny-skia".into(),
         }
     }
 }
@@ -947,6 +949,12 @@ impl Storage {
                     _ => "comfortable".to_string(),
                 }
             }
+            "renderer_backend" => {
+                s.renderer_backend = match v.as_str() {
+                    "wgpu" | "tiny-skia" => v,
+                    _ => "tiny-skia".into(),
+                }
+            }
             "window_backdrop" => {
                 s.window_backdrop = match v.as_str() {
                     "mica" | "acrylic" | "solid" => v,
@@ -1000,6 +1008,7 @@ impl Storage {
             ("single_click_paste", if s.single_click_paste { "1" } else { "0" }.to_string()),
             ("card_density", s.card_density.clone()),
             ("window_backdrop", s.window_backdrop.clone()),
+            ("renderer_backend", s.renderer_backend.clone()),
         ];
         base.into_iter().chain(s.panel_shortcuts.setting_pairs()).collect()
     }
@@ -4047,17 +4056,22 @@ mod ecopaste_settings_tests {
         assert!(!d.single_click_paste);
         assert_eq!(d.card_density, "comfortable");
         assert_eq!(d.window_backdrop, "mica");
+        assert_eq!(d.renderer_backend, "tiny-skia");
         let mut s = AppSettings::default();
         Storage::apply_setting_kv(&mut s, "single_click_paste", "1".into());
         Storage::apply_setting_kv(&mut s, "card_density", "compact".into());
         Storage::apply_setting_kv(&mut s, "window_backdrop", "acrylic".into());
+        Storage::apply_setting_kv(&mut s, "renderer_backend", "wgpu".into());
+        assert_eq!(s.renderer_backend, "wgpu");
         assert!(s.single_click_paste);
         assert_eq!((s.card_density.as_str(), s.window_backdrop.as_str()), ("compact", "acrylic"));
         Storage::apply_setting_kv(&mut s, "card_density", "huge".into());
         Storage::apply_setting_kv(&mut s, "window_backdrop", "glass".into());
+        Storage::apply_setting_kv(&mut s, "renderer_backend", "invalid".into());
+        assert_eq!(s.renderer_backend, "tiny-skia");
         assert_eq!((s.card_density.as_str(), s.window_backdrop.as_str()), ("comfortable", "mica"));
         let pairs = Storage::all_setting_pairs(&s);
-        for key in ["single_click_paste", "card_density", "window_backdrop"] {
+        for key in ["single_click_paste", "card_density", "window_backdrop", "renderer_backend"] {
             assert!(pairs.iter().any(|(k, _)| *k == key), "{key}");
         }
     }

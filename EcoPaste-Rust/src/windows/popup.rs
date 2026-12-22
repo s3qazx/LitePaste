@@ -117,23 +117,32 @@ fn header(app: &App) -> Element<'_, Msg> {
 }
 
 fn footer(app: &App) -> Element<'_, Msg> {
-    let p = skin::palette(&app.theme());
+    let theme = app.theme();
+    let p = skin::palette(&theme);
     let status = if !app.status.is_empty() {
         app.status.as_str()
     } else if app.paused {
         "已暂停采集"
     } else if app.demo {
         "演示模式"
-    } else if !app.history.source.is_empty() {
-        app.history.source.as_str()
     } else {
         ""
     };
+    let undo_width = if app.can_undo {
+        42. + app.cfg.panel_shortcuts.undo_delete.len() as f32 * 6.5
+    } else {
+        0.
+    };
+    let total = app.history.total.to_string();
+    let label_width = app.size.width - 96. - total.len() as f32 * 7. - undo_width;
     let label = container(
-        text(status)
-            .size(11)
-            .color(p.muted)
-            .wrapping(text::Wrapping::None),
+        text(filter_strip::short_label(
+            status,
+            (label_width / 6.).max(6.) as usize,
+        ))
+        .size(11)
+        .color(skin::status_color(&theme, status))
+        .wrapping(text::Wrapping::None),
     )
     .width(Fill)
     .clip(true);
@@ -162,11 +171,7 @@ fn footer(app: &App) -> Element<'_, Msg> {
         );
     }
     bar = bar
-        .push(
-            text(format!("共 {} 条", app.history.total))
-                .size(11)
-                .color(p.muted),
-        )
+        .push(text(format!("共 {total} 条")).size(11).color(p.muted))
         .push(tool(
             "keyboard",
             "快捷键速查",
@@ -218,23 +223,72 @@ fn borders<'a>() -> Element<'a, Msg> {
     .into()
 }
 
+fn protection(app: &App) -> Element<'_, Msg> {
+    let warning = if app.storage.is_degraded_fallback() {
+        "数据库异常，已临时切入只读恢复模式"
+    } else if app.storage.is_policy_untrusted() {
+        "安全策略校验异常，历史写入已锁定"
+    } else {
+        "安全模式：已暂停采集与自动清理"
+    };
+    container(
+        row![
+            text(warning).size(12).width(Fill),
+            button(text("备份与恢复").size(12))
+                .padding([3, 6])
+                .on_press(Msg::Open(Page::Privacy))
+                .style(button::text)
+        ]
+        .align_y(Center),
+    )
+    .padding([0, 10])
+    .height(32)
+    .center_y(32)
+    .width(Fill)
+    .style(|theme| {
+        let (bg, fg) = if skin::palette(theme).dark {
+            (iced::color!(0x463313), iced::color!(0xffda85))
+        } else {
+            (iced::color!(0xfff1ca), iced::color!(0x784000))
+        };
+        container::Style {
+            background: Some(bg.into()),
+            text_color: Some(fg),
+            ..Default::default()
+        }
+    })
+    .into()
+}
+
 impl App {
     pub fn popup(&self) -> Element<'_, Msg> {
         let solid = self.effective_backdrop == "solid";
-        let panel = column![
-            header(self),
-            filter_strip::view(self),
-            virtual_list::view(self),
-            footer(self)
-        ]
-        .width(Fill)
-        .height(Fill);
+        // 筛选条的 36 DIP 中始终保留 1 DIP，滚动时只改变分隔线颜色。
+        let scrolled = self.offset > 2.;
+        let divider = container(space())
+            .width(Fill)
+            .height(1)
+            .style(move |theme| {
+                if scrolled {
+                    skin::palette(theme).subtle.into()
+                } else {
+                    container::Style::default()
+                }
+            });
+        let panel = column![header(self)]
+            .extend((self.safe_mode || self.protected).then(|| protection(self)))
+            .push(filter_strip::view(self))
+            .push(divider)
+            .push(virtual_list::view(self))
+            .push(footer(self))
+            .width(Fill)
+            .height(Fill);
         let base = container(panel).style(move |theme| {
             let p = skin::palette(theme);
             container::Style {
                 text_color: Some(p.text),
                 background: Some(if solid { p.bg } else { p.mica }.into()),
-                border: border::rounded(10).width(1).color(p.subtle),
+                border: border::rounded(8).width(1).color(p.subtle),
                 ..Default::default()
             }
         });
@@ -243,5 +297,49 @@ impl App {
             layers = layers.push(menu);
         }
         layers.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{capture, sample};
+    use iced::Size;
+    use iced_test::{selector, Simulator};
+
+    #[test]
+    fn popup_scroll_indicator_does_not_shift_the_viewport() {
+        let mut app = sample("filter-height");
+        app.size = Size::new(360., 440.);
+        app.history.source = "微信".into();
+        app.paused = true;
+        app.can_undo = true;
+        for protected in [false, true] {
+            app.protected = protected;
+            app.viewport = App::list_height(app.size.height, protected);
+            for offset in [0., 2., 32.] {
+                app.offset = offset;
+                let mut ui = Simulator::with_size(
+                    iced::Settings {
+                        default_font: crate::launch::FONT,
+                        ..Default::default()
+                    },
+                    app.size,
+                    app.popup(),
+                );
+                let bounds = ui.find(selector::id("history")).unwrap().bounds();
+                assert_eq!(bounds.height, app.viewport);
+                assert_eq!(bounds.y, if protected { 112. } else { 80. });
+                assert!(ui.find("已暂停采集").is_ok());
+                assert!(ui.find("撤销").is_ok());
+            }
+        }
+        app.protected = false;
+        app.viewport = App::list_height(app.size.height, false);
+        capture(&app, "popup-source-paused", app.size, app.popup());
+        app.cfg.theme_mode = "dark".into();
+        app.history.source = "Visual Studio Code".into();
+        app.status = "图片识别失败，无法读取对应文件，请检查后再重试。".into();
+        capture(&app, "popup-source-error-dark", app.size, app.popup());
     }
 }

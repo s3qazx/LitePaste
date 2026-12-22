@@ -31,7 +31,7 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, C
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_MODIFY, NIM_DELETE, NOTIFYICONDATAW,
@@ -465,6 +465,33 @@ pub fn set_popup_navigation(enabled: bool) {
         unsafe { GetForegroundWindow().0 as isize }
     } else { 0 };
     PANEL_NAV_TARGET.store(target, Ordering::Release);
+}
+
+fn popup_printable_key(vk: u32) -> bool {
+    matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDE | 0xE2)
+}
+
+pub fn popup_typed_text(vk: u32, shift: bool) -> Option<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, GetKeyboardState, GetKeyState, MapVirtualKeyExW, ToUnicodeEx,
+        MAPVK_VK_TO_VSC, VK_CAPITAL, VK_SHIFT,
+    };
+    if !popup_printable_key(vk) {
+        return None;
+    }
+    let mut keys = [0; 256];
+    let mut text = [0; 16];
+    let count = unsafe {
+        let layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), None));
+        GetKeyboardState(&mut keys).ok()?;
+        keys[VK_CAPITAL.0 as usize] = (GetKeyState(VK_CAPITAL.0.into()) & 1) as u8;
+        keys[VK_SHIFT.0 as usize] = if shift { 0x80 } else { 0 };
+        let scan = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, layout);
+        // 不改变前台输入队列的死键状态。
+        ToUnicodeEx(vk, scan, &keys, &mut text, 4, layout)
+    };
+    if count <= 0 { return None; }
+    String::from_utf16(&text[..count as usize]).ok().filter(|s| !s.contains(char::is_control))
 }
 
 pub fn popup_navigation_active() -> bool {
@@ -1068,9 +1095,9 @@ static DRAG_CUR_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::
 static DRAG_CUR_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// 开始无模态拖拽：记录按下瞬间窗口坐标与鼠标物理坐标（绝不吞掉 WM_LBUTTONUP）
-pub fn start_window_drag() {
-    let Some(hwnd) = find_ui_hwnd() else {
-        return;
+pub fn start_window_drag() -> bool {
+    let Some(hwnd) = hwnd_from_raw(popup_hwnd()) else {
+        return false;
     };
     unsafe {
         let mut rect = RECT::default();
@@ -1081,8 +1108,15 @@ pub fn start_window_drag() {
             DRAG_CUR_X.store(pt.x, Ordering::Relaxed);
             DRAG_CUR_Y.store(pt.y, Ordering::Relaxed);
             DRAG_ACTIVE.store(true, Ordering::Relaxed);
+            return true;
         }
     }
+    false
+}
+
+/// 指针离开窗口或消息丢失时仍能结束拖动，不需要安装全局鼠标钩子。
+pub fn left_button_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
 }
 
 /// 拖动过程中按鼠标绝对物理位移平滑更新窗口位置
@@ -1090,7 +1124,7 @@ pub fn update_window_drag() {
     if !DRAG_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let Some(hwnd) = find_ui_hwnd() else {
+    let Some(hwnd) = hwnd_from_raw(popup_hwnd()) else {
         return;
     };
     unsafe {
@@ -1126,12 +1160,12 @@ static RESIZE_CX0: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::
 static RESIZE_CY0: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// 开始无模态边缘/角点缩放（绝不触发系统模态循环吞掉 WM_LBUTTONUP）
-pub fn start_window_resize(dir: i32) {
-    if dir == 0 {
-        return;
+pub fn start_window_resize(dir: i32) -> bool {
+    if !matches!(dir, 1 | 2 | 4 | 5 | 6 | 8 | 9 | 10) {
+        return false;
     }
-    let Some(hwnd) = find_ui_hwnd() else {
-        return;
+    let Some(hwnd) = hwnd_from_raw(popup_hwnd()) else {
+        return false;
     };
     unsafe {
         let mut rect = RECT::default();
@@ -1144,17 +1178,40 @@ pub fn start_window_resize(dir: i32) {
             RESIZE_CX0.store(pt.x, Ordering::Relaxed);
             RESIZE_CY0.store(pt.y, Ordering::Relaxed);
             RESIZE_DIR.store(dir, Ordering::Relaxed);
+            return true;
         }
     }
+    false
+}
+
+fn resized_rect(
+    mut rect: RECT,
+    dir: i32,
+    (dx, dy): (i32, i32),
+    (min_w, min_h): (i32, i32),
+    (max_w, max_h): (i32, i32),
+) -> RECT {
+    // 左边和上边达到尺寸限制时，对面的边仍固定在原屏幕坐标。
+    if dir & 1 != 0 {
+        rect.left = (rect.left + dx).clamp(rect.right - max_w, rect.right - min_w);
+    } else if dir & 2 != 0 {
+        rect.right = (rect.right + dx).clamp(rect.left + min_w, rect.left + max_w);
+    }
+    if dir & 4 != 0 {
+        rect.top = (rect.top + dy).clamp(rect.bottom - max_h, rect.bottom - min_h);
+    } else if dir & 8 != 0 {
+        rect.bottom = (rect.bottom + dy).clamp(rect.top + min_h, rect.top + max_h);
+    }
+    rect
 }
 
 /// 拖动边缘或角点过程中原子更新窗口坐标与宽高
-pub fn update_window_resize(min_w: i32, min_h: i32) {
+pub fn update_window_resize(min: (i32, i32), max: (i32, i32)) {
     let dir = RESIZE_DIR.load(Ordering::Relaxed);
     if dir == 0 {
         return;
     }
-    let Some(hwnd) = find_ui_hwnd() else {
+    let Some(hwnd) = hwnd_from_raw(popup_hwnd()) else {
         return;
     };
     unsafe {
@@ -1163,36 +1220,20 @@ pub fn update_window_resize(min_w: i32, min_h: i32) {
             let dx = pt.x - RESIZE_CX0.load(Ordering::Relaxed);
             let dy = pt.y - RESIZE_CY0.load(Ordering::Relaxed);
 
-            let l0 = RESIZE_L0.load(Ordering::Relaxed);
-            let t0 = RESIZE_T0.load(Ordering::Relaxed);
-            let r0 = RESIZE_R0.load(Ordering::Relaxed);
-            let b0 = RESIZE_B0.load(Ordering::Relaxed);
-
-            let mut nl = l0;
-            let mut nt = t0;
-            let mut nr = r0;
-            let mut nb = b0;
-
-            if (dir & 2) != 0 {
-                nr = (r0 + dx).max(l0 + min_w);
-            }
-            if (dir & 1) != 0 {
-                nl = (l0 + dx).min(r0 - min_w);
-            }
-            if (dir & 8) != 0 {
-                nb = (b0 + dy).max(t0 + min_h);
-            }
-            if (dir & 4) != 0 {
-                nt = (t0 + dy).min(b0 - min_h);
-            }
-
+            let original = RECT {
+                left: RESIZE_L0.load(Ordering::Relaxed),
+                top: RESIZE_T0.load(Ordering::Relaxed),
+                right: RESIZE_R0.load(Ordering::Relaxed),
+                bottom: RESIZE_B0.load(Ordering::Relaxed),
+            };
+            let rect = resized_rect(original, dir, (dx, dy), min, max);
             let _ = SetWindowPos(
                 hwnd,
                 HWND(ptr::null_mut()),
-                nl,
-                nt,
-                nr - nl,
-                nb - nt,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
@@ -1548,7 +1589,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
             let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
             let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
             let win = GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
-            let typing = !ctrl && !win && !alt && matches!(kb.vkCode, 0x30..=0x39 | 0x41..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDE);
+            let typing = !ctrl && !win && !alt && popup_printable_key(kb.vkCode);
             if typing || crate::shortcuts::is_hook_panel_nav_key(kb.vkCode, ctrl, shift, alt, win) {
                 if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
                     let host = HWND(HIDDEN_HWND.load(Ordering::Relaxed) as *mut _);
@@ -1854,6 +1895,39 @@ pub fn restart_as_admin()->Result<(),String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_resize_moves_only_requested_edges() {
+        let start = RECT { left: -800, top: -90, right: -300, bottom: 610 };
+        for (dir, expected) in [
+            (1, (-765, -90, -300, 610)),
+            (2, (-800, -90, -265, 610)),
+            (4, (-800, -110, -300, 610)),
+            (8, (-800, -90, -300, 590)),
+            (5, (-765, -110, -300, 610)),
+            (6, (-800, -110, -265, 610)),
+            (9, (-765, -90, -300, 590)),
+            (10, (-800, -90, -265, 590)),
+        ] {
+            let r = resized_rect(start, dir, (35, -20), (360, 440), (640, 4000));
+            assert_eq!((r.left, r.top, r.right, r.bottom), expected, "dir = {dir}");
+        }
+    }
+
+    #[test]
+    fn popup_resize_limits_keep_the_opposite_corner_anchored() {
+        let start = RECT { left: 50, top: 30, right: 650, bottom: 930 };
+        let resize = |dir, delta| resized_rect(start, dir, delta, (540, 660), (960, 6000));
+        for (dir, delta, expected) in [
+            (5, (10000, 10000), (110, 270, 650, 930)),
+            (5, (-10000, -10000), (-310, -5070, 650, 930)),
+            (10, (10000, 10000), (50, 30, 1010, 6030)),
+            (10, (-10000, -10000), (50, 30, 590, 690)),
+        ] {
+            let r = resize(dir, delta);
+            assert_eq!((r.left, r.top, r.right, r.bottom), expected);
+        }
+    }
 
     #[test]
     fn failed_hotkey_rollback_reports_only_live_bindings() {

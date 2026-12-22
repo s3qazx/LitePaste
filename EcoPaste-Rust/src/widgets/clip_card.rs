@@ -13,6 +13,58 @@ use iced::{
     Center, Color, ContentFit, Element, Fill, Font, Pixels,
 };
 
+#[derive(Default)]
+pub struct Media<'a> {
+    pub thumb: Option<&'a image::Handle>,
+    pub icon: Option<&'a image::Handle>,
+    pub ocr_busy: bool,
+    pub ocr_failed: bool,
+}
+
+fn status(vm: &CardRowVm, media: &Media<'_>, p: Palette) -> Option<Element<'static, Msg>> {
+    let (label, ink, base) = if vm.file_missing {
+        (
+            "源文件已移动或删除",
+            if p.dark {
+                color!(0xFCD34D)
+            } else {
+                color!(0x92400E)
+            },
+            color!(0xF59E0B),
+        )
+    } else if vm.tag == Tag::Image && media.ocr_busy {
+        ("识别中…", p.blue(), p.accent)
+    } else if vm.tag == Tag::Image && media.ocr_failed {
+        (
+            "识别失败",
+            if p.dark {
+                color!(0xFCA5A5)
+            } else {
+                color!(0xB91C1C)
+            },
+            color!(0xEF4444),
+        )
+    } else {
+        return None;
+    };
+    Some(
+        container(
+            text(label)
+                .color(ink)
+                .size(11)
+                .wrapping(text::Wrapping::None),
+        )
+        .padding([0, 6])
+        .center_y(20)
+        .style(move |_| container::Style {
+            background: Some(base.scale_alpha(0.14).into()),
+            border: border::rounded(6),
+            ..Default::default()
+        })
+        .into(),
+    )
+}
+
 fn badge(row: &CardRowVm, p: Palette) -> Element<'_, Msg> {
     let (base, dark, light) = match row.tag {
         Tag::Code => (0x10B981, 0x6EE7B7, 0x047857),
@@ -67,13 +119,14 @@ fn badge(row: &CardRowVm, p: Palette) -> Element<'_, Msg> {
 
 fn header<'a>(
     vm: &'a CardRowVm,
-    app_icon: Option<&image::Handle>,
+    media: &Media<'_>,
     p: Palette,
     shortcut: Option<&'a str>,
 ) -> Element<'a, Msg> {
     let mut left = row![].spacing(5).align_y(Center);
+    let state = status(vm, media, p);
     if vm.tag != Tag::Sensitive {
-        if let Some(handle) = app_icon {
+        if let Some(handle) = media.icon {
             left = left.push(image(handle.clone()).width(16).height(16));
         } else {
             let name = match vm.tag {
@@ -85,7 +138,7 @@ fn header<'a>(
             };
             left = left.push(glyph(name, 15.0, move |_| p.muted));
         }
-        if !vm.source.is_empty() {
+        if !vm.source.is_empty() && state.is_none() {
             left = left.push(
                 container(
                     text(&vm.source)
@@ -99,6 +152,9 @@ fn header<'a>(
         }
     }
     left = left.push(badge(vm, p));
+    if let Some(status) = state {
+        left = left.push(status);
+    }
     if vm.top_pinned {
         left = left.push(glyph("pin", 13.0, move |_| p.blue()));
     }
@@ -179,14 +235,16 @@ fn body<'a>(
     p: Palette,
     thumb: Option<&image::Handle>,
 ) -> Element<'a, Msg> {
-    if vm.tag != Tag::Image {
+    if vm.image_height == 0.0 {
         return container(lines(vm, compact, p))
             .clip(true)
             .width(Fill)
             .height(vm.body_height)
             .into();
     }
-    let width = if compact {
+    let width = if vm.tag == Tag::Files {
+        iced::Length::Fixed(vm.image_height)
+    } else if compact {
         iced::Length::Fixed(106.0)
     } else {
         Fill
@@ -195,7 +253,11 @@ fn body<'a>(
         image(handle.clone())
             .width(width)
             .height(vm.image_height)
-            .content_fit(ContentFit::Contain)
+            .content_fit(if vm.tag == Tag::Files {
+                ContentFit::ScaleDown
+            } else {
+                ContentFit::Contain
+            })
             .border_radius(7)
             .into()
     } else {
@@ -209,11 +271,11 @@ fn body<'a>(
             })
             .into()
     };
-    if compact {
+    if compact || vm.tag == Tag::Files {
         let caption = if vm.body.is_empty() {
             text("空格查看原图").size(12).color(p.muted).into()
         } else {
-            lines(vm, true, p)
+            lines(vm, compact, p)
         };
         row![
             photo,
@@ -266,8 +328,7 @@ pub fn card<'a>(
     selected: bool,
     compact: bool,
     p: Palette,
-    thumb: Option<&image::Handle>,
-    app_icon: Option<&image::Handle>,
+    media: Media<'_>,
     cfg: &'a litepaste_core::storage::AppSettings,
 ) -> Element<'a, Msg> {
     let id = vm.id;
@@ -275,9 +336,9 @@ pub fn card<'a>(
         .shortcut_slot
         .and_then(|index| cfg.panel_shortcuts.quick_label(index));
     let mut content = column![
-        header(vm, app_icon, p, shortcut),
+        header(vm, &media, p, shortcut),
         space().height(if compact { 5 } else { 8 }),
-        body(vm, compact, p, thumb),
+        body(vm, compact, p, media.thumb),
     ]
     .width(Fill);
     if !vm.group.is_empty() || !vm.note.is_empty() {
