@@ -52,8 +52,6 @@ pub fn glyph<'a>(name: &str, size: f32, tint: impl Fn(Palette) -> Color + 'a) ->
         "filter" => path!("M3 4h18v2l-7 8v5l-4 2v-7L3 6z"),
         "layers" => path!("M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"),
         "detail" => path!("M4 4h16v16H4zM4 9h16M12 9v11M7 13h2m-2 3h2"),
-        "eye" => path!("M2 12Q12-3 22 12 12 27 2 12zM15 12a3 3 0 1 0-6 0 3 3 0 1 0 6 0"),
-        "eye-off" => path!("M3 3l18 18M6.2 6.2A16 16 0 0 0 2 12q7 11 15.2 5.2M10 4.8Q16.5 3.4 22 12a19 19 0 0 1-2.2 3M10 10a3 3 0 0 0 4 4"),
         "lock" => path!("M6 10h12q2 0 2 2v7q0 2-2 2H6q-2 0-2-2v-7q0-2 2-2zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"),
         "image" => path!("M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2zM3 17l5-5 4 4 4-5 5 5M10 9a1 1 0 1 0-2 0 1 1 0 1 0 2 0"),
         "files" | "folder" => path!("M3 7q0-2 2-2h5l2 2h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2zM3 10h18"),

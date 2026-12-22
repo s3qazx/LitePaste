@@ -11,7 +11,7 @@ use iced::{
     border, color, mouse,
     widget::{
         button, column, container, hover, image, mouse_area, rich_text, row, space, span, stack,
-        text,
+        text, tooltip,
     },
     Center, Color, ContentFit, Element, Fill, Font, Pixels,
 };
@@ -21,6 +21,9 @@ pub struct Media<'a> {
     pub thumb: Option<&'a image::Handle>,
     pub icon: Option<&'a image::Handle>,
     pub revealed_text: Option<&'a str>,
+    pub card_width: f32,
+    pub tooltip_above: bool,
+    pub hover_paused: bool,
     pub ctrl: bool,
     pub ocr_busy: bool,
     pub ocr_failed: bool,
@@ -206,12 +209,20 @@ fn header<'a>(
         .into()
 }
 
-fn lines(vm: &CardRowVm, compact: bool, p: Palette) -> Element<'_, Msg> {
-    let (size, height) = if compact {
-        (13.0, 17.55)
+fn text_metrics(compact: bool) -> (f32, f32) {
+    if compact {
+        (13., 17.55)
     } else {
         (13.5, 19.17)
-    };
+    }
+}
+
+fn card_padding(compact: bool) -> iced::Padding {
+    if compact { [8, 11] } else { [12, 14] }.into()
+}
+
+fn lines(vm: &CardRowVm, compact: bool, p: Palette) -> Element<'_, Msg> {
+    let (size, height) = text_metrics(compact);
     let code = vm.tag == Tag::Code && !vm.masked;
     if vm.body.len() == 1 && !code {
         return text(&vm.body[0].text)
@@ -250,20 +261,16 @@ fn lines(vm: &CardRowVm, compact: bool, p: Palette) -> Element<'_, Msg> {
 }
 
 fn body<'a>(vm: &'a CardRowVm, compact: bool, p: Palette, media: &Media<'a>) -> Element<'a, Msg> {
-    if let Some(value) = media.revealed_text.filter(|_| vm.masked) {
-        if let Some(handle) = media.thumb {
-            return image(handle.clone())
-                .width(Fill)
-                .height(vm.body_height)
-                .content_fit(ContentFit::Contain)
-                .border_radius(7)
-                .into();
-        }
+    if let Some(value) = media
+        .revealed_text
+        .filter(|_| vm.masked && media.thumb.is_none())
+    {
+        let (size, height) = text_metrics(compact);
         // 只借用会话缓冲区，收起后继续渲染原有备注。
         return container(
             text(value)
-                .size(if compact { 13. } else { 13.5 })
-                .line_height(Pixels(if compact { 17.55 } else { 19.17 }))
+                .size(size)
+                .line_height(Pixels(height))
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Fill)
                 .color(p.text),
@@ -331,22 +338,84 @@ fn body<'a>(vm: &'a CardRowVm, compact: bool, p: Palette, media: &Media<'a>) -> 
     }
 }
 
-fn actions<'a>(vm: &CardRowVm, copy: bool, revealed: bool, p: Palette) -> Element<'a, Msg> {
-    let id = vm.id;
-    let mut controls = row![].spacing(1);
-    if vm.masked {
-        controls = controls.push(tool(
-            if revealed { "eye-off" } else { "eye" },
-            if revealed {
-                "恢复显示备注"
-            } else {
-                "临时查看原内容"
-            },
-            Msg::ToggleReveal(id),
-            revealed,
-        ));
+fn with_preview<'a>(
+    content: Element<'a, Msg>,
+    vm: &CardRowVm,
+    media: &Media<'a>,
+    compact: bool,
+    p: Palette,
+) -> Element<'a, Msg> {
+    if !vm.masked {
+        return content;
     }
-    let controls = controls.extend([
+    let preview: Element<'a, Msg> = if let Some(handle) = media.thumb {
+        image(handle.clone())
+            .width(250)
+            .height(160)
+            .content_fit(ContentFit::Contain)
+            .border_radius(7)
+            .into()
+    } else if let Some(value) = media.revealed_text {
+        // 只测量当前悬停的原文。按实际字体和可用宽度换行，不能只数换行符。
+        use iced::advanced::{
+            graphics::text::Paragraph,
+            text::{Paragraph as _, Text},
+        };
+        let (size, height) = text_metrics(compact);
+        let width = (media.card_width - card_padding(compact).x()).max(1.);
+        let paragraph = Paragraph::with_text(Text {
+            content: value,
+            bounds: iced::Size::new(width, f32::INFINITY),
+            size: Pixels(size),
+            line_height: Pixels(height).into(),
+            font: crate::launch::FONT,
+            align_x: Default::default(),
+            align_y: iced::alignment::Vertical::Top,
+            shaping: Default::default(),
+            wrapping: text::Wrapping::WordOrGlyph,
+        });
+        if paragraph.min_bounds().height <= vm.body_height {
+            return content;
+        }
+        let end = value
+            .match_indices('\n')
+            .nth(7)
+            .map_or(value.len(), |(i, _)| i);
+        container(
+            text(&value[..end])
+                .size(13)
+                .line_height(Pixels(19.))
+                .color(p.text)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .max_width(312)
+        .max_height(8 * 19)
+        .clip(true)
+        .into()
+    } else {
+        return content;
+    };
+    let position = if media.tooltip_above {
+        tooltip::Position::Top
+    } else {
+        tooltip::Position::Bottom
+    };
+    tooltip(content, preview, position)
+        .gap(6)
+        .padding(if media.thumb.is_some() { 5 } else { 9 })
+        .snap_within_viewport(true)
+        .style(move |_| container::Style {
+            background: Some(p.surface.into()),
+            border: border::rounded(11).width(1).color(p.line),
+            shadow: p.shadow(2),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn actions<'a>(vm: &CardRowVm, copy: bool, p: Palette) -> Element<'a, Msg> {
+    let id = vm.id;
+    let controls = row![].spacing(1).extend([
         tool(
             if copy { "copy" } else { "paste" },
             if copy { "仅复制" } else { "粘贴" },
@@ -426,17 +495,17 @@ pub fn card<'a>(
             .push(space().height(5))
             .push(container(labels).width(Fill).clip(true));
     }
-    let area = mouse_area(
-        container(content)
-            .padding(if compact { [8, 11] } else { [12, 14] })
-            .width(Fill)
-            .height(vm.estimated_height),
-    )
-    .on_press(Msg::Press(id))
-    .on_release(Msg::Release(id))
-    .on_double_click(Msg::Double(id))
-    .on_right_press(Msg::Menu(id))
-    .interaction(mouse::Interaction::Pointer);
+    let content = container(content)
+        .padding(card_padding(compact))
+        .width(Fill)
+        .height(vm.estimated_height);
+    // 浮层只替换手势区内部的内容，保留两次点击之间的手势状态。
+    let area = mouse_area(with_preview(content.into(), vm, &media, compact, p))
+        .on_press(Msg::Press(id))
+        .on_release(Msg::Release(id))
+        .on_double_click(Msg::Double(id))
+        .on_right_press(Msg::Menu(id))
+        .interaction(mouse::Interaction::Pointer);
     // 内层 MouseArea 消费手势；外层只根据悬停状态绘制底色与阴影。
     let surface = button(area)
         .padding(0)
@@ -478,13 +547,13 @@ pub fn card<'a>(
             });
         base = base.push(container(mark).height(Fill).padding([10, 0]));
     }
-    hover(
-        base,
-        actions(
-            vm,
-            cfg.auto_paste == "off",
-            media.revealed_text.is_some(),
-            p,
-        ),
-    )
+    let card = mouse_area(hover(base, actions(vm, cfg.auto_paste == "off", p)))
+        .on_enter(Msg::HoverEnter(id))
+        .on_exit(Msg::HoverExit(id));
+    // 小幅滚动后光标可能始终留在原卡片内，不会再次触发 Enter。
+    if vm.masked && media.hover_paused {
+        card.on_move(move |_| Msg::HoverEnter(id)).into()
+    } else {
+        card.into()
+    }
 }

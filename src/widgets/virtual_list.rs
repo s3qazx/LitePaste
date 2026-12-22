@@ -1,5 +1,5 @@
 //! 视图只为可见条目和两侧各 240px 缓冲区创建组件。
-use crate::{assets, privacy::RevealedClip, skin, App, Msg};
+use crate::{assets, skin, App, Msg};
 use chrono::Local;
 use iced::widget::{button, column, container, scrollable, space, text};
 use iced::{color, highlighter, Center, Color, Element, Fill, Padding};
@@ -334,8 +334,6 @@ impl CardRowVm {
 pub struct Layout {
     pub prefix_y: Vec<f32>,
     pub rows: Vec<CardRowVm>,
-    // 仅记录临时展开行的索引和备注原高，不缓存原文或图片。
-    expanded: Option<(usize, f32)>,
 }
 
 impl Default for Layout {
@@ -343,7 +341,6 @@ impl Default for Layout {
         Self {
             prefix_y: vec![0.0],
             rows: Vec::new(),
-            expanded: None,
         }
     }
 }
@@ -385,41 +382,6 @@ impl Layout {
         )
     }
 
-    pub fn set_reveal(&mut self, reveal: Option<&RevealedClip>, compact: bool) {
-        if let Some((index, height)) = self.expanded.take() {
-            self.resize_body(index, height);
-        }
-        let Some(clip) = reveal else { return };
-        let Some(index) = self
-            .rows
-            .iter()
-            .position(|row| row.masked && row.id == clip.id)
-        else {
-            return;
-        };
-        self.expanded = Some((index, self.rows[index].body_height));
-        let height = if clip.thumb.is_some() {
-            if compact {
-                72.
-            } else {
-                116.
-            }
-        } else {
-            text_height(clip.text_preview.chars(), compact)
-        };
-        self.resize_body(index, height);
-    }
-
-    fn resize_body(&mut self, index: usize, height: f32) {
-        let row = &mut self.rows[index];
-        let delta = height - row.body_height;
-        row.body_height = height;
-        row.estimated_height += delta;
-        for y in &mut self.prefix_y[index + 1..] {
-            *y += delta;
-        }
-    }
-
     fn build(items: &[ClipItem], query: &str, compact: bool, mode: LayoutMode) -> Self {
         let mut prefix_y = Vec::with_capacity(items.len() + 1);
         let mut rows = Vec::with_capacity(items.len());
@@ -431,11 +393,7 @@ impl Layout {
             prefix_y.push(prefix_y[i] + row.estimated_height + padding.top + padding.bottom);
             rows.push(row);
         }
-        Self {
-            prefix_y,
-            rows,
-            expanded: None,
-        }
+        Self { prefix_y, rows }
     }
 
     pub fn range(&self, offset: f32, viewport: f32) -> Range<usize> {
@@ -544,7 +502,12 @@ pub fn view(app: &App) -> Element<'_, Msg> {
                 icon: app.icons.get(&row.source_exe_key),
                 ocr_busy: app.ocr_busy_ids.contains(&row.id),
                 ocr_failed: app.ocr_failed_ids.contains_key(&row.id),
-                revealed_text: reveal.map(|clip| clip.text_preview.as_str()),
+                revealed_text: reveal
+                    .filter(|clip| clip.thumb.is_none())
+                    .map(|clip| clip.text_preview.as_str()),
+                card_width: app.size.width - padding.x(),
+                hover_paused: app.hover_paused,
+                tooltip_above: y[i] - app.offset > app.viewport - (y[i + 1] - app.offset),
                 ctrl: app.registry.ctrl,
             },
             &app.cfg,
@@ -803,38 +766,6 @@ mod tests {
     }
 
     #[test]
-    fn reveal_reflows_only_the_active_row_and_restores_the_note_height() {
-        for compact in [true, false] {
-            let mut items = vec![item(); 3];
-            items[1].kind = "image".into();
-            items[1].note = "图片备注".into();
-            items[2].id = 43;
-            items[2].note = "文本备注".into();
-            let mut layout = Layout::new(&items, "", compact);
-            let folded = layout.prefix_y.clone();
-            let mut clip = RevealedClip {
-                id: 42,
-                generation: 0,
-                text_preview: Default::default(),
-                thumb: Some(iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4])),
-            };
-            layout.set_reveal(Some(&clip), compact);
-            assert_eq!(layout.prefix_y[1], folded[1]);
-            assert!(layout.prefix_y[2] > folded[2]);
-            assert!(layout.rows[1].thumb_key.is_none());
-            clip.id = 43;
-            clip.thumb = None;
-            *clip.text_preview = "temporary\nsecond line".into();
-            layout.set_reveal(Some(&clip), compact);
-            assert_eq!(layout.prefix_y[2], folded[2]);
-            assert!(layout.prefix_y[3] > folded[3]);
-            assert_eq!(layout.rows[2].body[0].text, "文本备注");
-            layout.set_reveal(None, compact);
-            assert_eq!(layout.prefix_y, folded);
-        }
-    }
-
-    #[test]
     fn note_hover_reveals_without_triggering_paste_or_duplicating_the_note() {
         use super::super::clip_card::{card, Media};
         let cfg = litepaste_core::storage::AppSettings::default();
@@ -845,6 +776,7 @@ mod tests {
             let vm = &layout.rows[0];
             for revealed in [false, true] {
                 let media = Media {
+                    card_width: 332.,
                     revealed_text: revealed.then_some("temporary"),
                     ..Default::default()
                 };
@@ -857,14 +789,72 @@ mod tests {
                 assert!(ui.find("private").is_err());
                 assert_eq!(ui.find("temporary").is_ok(), revealed);
                 assert_eq!(ui.find("备注内容").is_ok(), !revealed);
-                ui.point_at(Point::new(200., 20.));
+                let mut move_to = |position| {
+                    ui.point_at(position);
+                    ui.simulate([Event::Mouse(mouse::Event::CursorMoved { position })]);
+                };
+                move_to(Point::new(30., vm.estimated_height - 15.));
+                move_to(Point::new(225., 20.));
+                move_to(Point::new(282., 20.));
                 ui.simulate(iced_test::simulator::click());
-                assert!(matches!(
-                    ui.into_messages().collect::<Vec<_>>().as_slice(),
-                    [Msg::ToggleReveal(42)]
-                ));
+                ui.point_at(Point::new(350., 10.));
+                ui.simulate([Event::Mouse(mouse::Event::CursorLeft)]);
+                let events = ui.into_messages().collect::<Vec<_>>();
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [Msg::HoverEnter(42), Msg::Favorite(42), Msg::HoverExit(42)]
+                    ),
+                    "{events:?}"
+                );
             }
             assert_eq!(vm.body[0].text, "备注内容");
+        }
+    }
+
+    #[test]
+    fn hover_overlay_preserves_double_click_and_context_menu() {
+        use super::super::clip_card::{card, Media};
+        let mut item = item();
+        item.note = "仅备注".into();
+        let layout = Layout::new(&[item], "", false);
+        let row = &layout.rows[0];
+        let cfg = litepaste_core::storage::AppSettings::default();
+        let image = iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]);
+        for thumb in [None, Some(&image)] {
+            let media = Media {
+                thumb,
+                card_width: 360.,
+                revealed_text: Some("first\nsecond"),
+                ..Default::default()
+            };
+            let view = card(row, true, false, skin::palette(&Theme::Light), media, &cfg);
+            let mut ui =
+                Simulator::with_size(iced::Settings::default(), Size::new(360., 310.), view);
+            let position = Point::new(55., 50.);
+            ui.point_at(position);
+            ui.simulate([Event::Mouse(mouse::Event::CursorMoved { position })]);
+            ui.simulate(iced_test::simulator::click());
+            ui.simulate(iced_test::simulator::click());
+            ui.simulate([Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Right,
+            ))]);
+            let events = ui.into_messages().collect::<Vec<_>>();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [
+                        Msg::HoverEnter(42),
+                        Msg::Press(42),
+                        Msg::Release(42),
+                        Msg::Press(42),
+                        Msg::Double(42),
+                        Msg::Release(42),
+                        Msg::Menu(42)
+                    ]
+                ),
+                "{events:?}"
+            );
         }
     }
 
@@ -907,7 +897,15 @@ mod tests {
         );
         assert!(ui.find("Alt+F3").is_ok());
         assert!(ui.find("Ctrl+1").is_err());
-        ui.click("private").unwrap();
+        let position = ui
+            .find("private")
+            .unwrap()
+            .visible_bounds()
+            .unwrap()
+            .center();
+        ui.point_at(position);
+        ui.simulate([Event::Mouse(mouse::Event::CursorMoved { position })]);
+        ui.simulate(iced_test::simulator::click());
         ui.simulate([Event::Mouse(mouse::Event::ButtonPressed(
             mouse::Button::Right,
         ))]);
@@ -918,6 +916,7 @@ mod tests {
         assert!(matches!(
             ui.into_messages().collect::<Vec<_>>().as_slice(),
             [
+                Msg::HoverEnter(42),
                 Msg::Press(42),
                 Msg::Release(42),
                 Msg::Menu(42),

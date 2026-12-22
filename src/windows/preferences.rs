@@ -776,7 +776,7 @@ impl App {
         let privacy = group(column![
             field(
                 "有备注时默认隐藏原内容（显示备注）",
-                "卡片显示备注，粘贴仍使用原内容。悬停时点击眼睛可临时查看原内容。",
+                "卡片显示备注，粘贴仍使用原内容。鼠标悬停卡片可临时查看原内容。",
                 container(switch(self.cfg.mask_with_note, S::MaskWithNote)).id("mask-with-note")
             ),
             line(),

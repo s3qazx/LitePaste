@@ -69,6 +69,10 @@ fn simulator(view: Element<'_, Msg>, size: Size) -> Simulator<'_, Msg> {
 
 pub fn capture(app: &App, name: &str, size: Size, view: Element<'_, Msg>) {
     let mut ui = simulator(view, size);
+    capture_frames(app, name, &mut ui);
+}
+
+fn capture_frames(app: &App, name: &str, ui: &mut Simulator<'_, Msg>) {
     let frame = ui.snapshot(&app.theme()).unwrap();
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target/screenshots")
@@ -358,6 +362,33 @@ fn gear_click_hides_demo_panel_and_preview_without_quitting() {
     }
 }
 
+fn hover_and_capture(app: &mut App, id: i64, note: &str, name: &str) {
+    let mut ui = simulator(app.popup(), app.size);
+    let position = ui.find(note).unwrap().visible_bounds().unwrap().center();
+    ui.point_at(position);
+    ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+        position,
+    })]);
+    let events = ui.into_messages().collect::<Vec<_>>();
+    assert!(events
+        .iter()
+        .any(|m| matches!(m, Msg::HoverEnter(row) if *row == id)));
+    let selected = app.selected();
+    let before = app.layout.prefix_y.clone();
+    for event in events {
+        dispatch(app, event);
+    }
+    assert!(app.is_revealed(id));
+    assert_eq!(app.selected(), selected);
+    let mut hovered = simulator(app.popup(), app.size);
+    hovered.point_at(position);
+    capture_frames(app, name, &mut hovered);
+    assert!(!hovered
+        .into_messages()
+        .any(|m| matches!(m, Msg::HoverExit(_))));
+    assert_eq!(before, app.layout.prefix_y);
+}
+
 #[test]
 fn masked_text_and_image_use_only_one_ephemeral_preview() {
     let mut app = sample("single-reveal");
@@ -394,17 +425,15 @@ fn masked_text_and_image_use_only_one_ephemeral_preview() {
         assert_eq!(row.body[0].text, item.note);
     }
     capture(&app, "popup-masked", app.size, app.popup());
-    dispatch(&mut app, Msg::ToggleReveal(text));
+    hover_and_capture(&mut app, text, "生产数据库密码", "popup-revealed");
     assert!(app.is_revealed(text));
     assert_eq!(*app.revealed_clip.as_ref().unwrap().text_preview, first);
-    capture(&app, "popup-revealed", app.size, app.popup());
-    dispatch(&mut app, Msg::ToggleReveal(img));
+    hover_and_capture(&mut app, img, "私人照片", "popup-revealed-image");
     let clip = app.revealed_clip.as_ref().unwrap();
     assert_eq!(clip.id, img);
     assert!(clip.thumb.is_some() && clip.text_preview.is_empty());
     assert!(app.thumbs.is_empty() && std::path::Path::new(&path).exists());
-    capture(&app, "popup-revealed-image", app.size, app.popup());
-    dispatch(&mut app, Msg::ToggleReveal(img));
+    dispatch(&mut app, Msg::HoverExit(img));
     assert!(app.revealed_clip.is_none());
     for id in [text, img] {
         dispatch(&mut app, Msg::EditNote(id));
@@ -432,6 +461,132 @@ fn masked_text_and_image_use_only_one_ephemeral_preview() {
     );
 }
 
+fn concealed(app: &App) -> bool {
+    app.hovered_id.is_none() && app.pending_reveal.is_none() && app.revealed_clip.is_none()
+}
+
+#[test]
+fn hover_debounce_drops_crossings_and_late_results_even_on_reentry() {
+    let mut app = sample("hover-dwell");
+    let plain = app.selected().unwrap();
+    let id = app.history.items[1].id;
+    app.storage.update_note(id, "悬停测试").unwrap();
+    dispatch(&mut app, Msg::Refresh(Ok(())));
+    let _ = app.update(Msg::HoverEnter(id));
+    let old = app.hover_seq;
+    assert!(app.pending_reveal.is_none() && app.revealed_clip.is_none());
+    assert!(task::into_stream(app.update(Msg::HoverEnter(id))).is_none());
+    dispatch(&mut app, Msg::HoverExit(id));
+    assert!(concealed(&app));
+    let start = std::time::Instant::now();
+    let timer = app.update(Msg::HoverEnter(id));
+    assert!(task::into_stream(app.update(Msg::HoverDwell(old, id))).is_none());
+    assert!(app.pending_reveal.is_none());
+    drive(&mut app, timer);
+    assert!(start.elapsed() >= std::time::Duration::from_millis(120));
+    assert!(app.is_revealed(id));
+    assert_eq!(app.selected(), Some(plain));
+    assert!(task::into_stream(app.update(Msg::HoverEnter(plain))).is_none());
+    assert!(app.revealed_clip.is_none());
+
+    let _ = app.update(Msg::HoverEnter(id));
+    let request = app.update(Msg::HoverDwell(app.hover_seq, id));
+    let mut stream = task::into_stream(request).unwrap();
+    let Some(Action::Output(ready)) = block_on(stream.next()) else {
+        panic!("缺少读取结果")
+    };
+    assert!(matches!(ready, Msg::Revealed(_, Ok(_))));
+    dispatch(&mut app, Msg::HoverExit(id));
+    let _ = app.update(Msg::HoverEnter(id));
+    dispatch(&mut app, ready);
+    assert!(app.pending_reveal.is_none() && app.revealed_clip.is_none());
+    assert_eq!(app.selected(), Some(plain));
+    dispatch(&mut app, Msg::Menu(id));
+    assert!(concealed(&app));
+    assert!(task::into_stream(app.update(Msg::HoverEnter(id))).is_none());
+}
+
+#[test]
+fn hover_fixes_row_positions_for_short_text_large_image_and_single_file() {
+    let mut app = sample("hover-heights");
+    let short = app.storage.upsert_text("test-123", "测试").unwrap();
+    let (photo, path, _) = app
+        .storage
+        .upsert_image(&vec![224; 1920 * 1080 * 4], None, 1920, 1080, "测试")
+        .unwrap();
+    let file = app
+        .storage
+        .upsert_files(&[path.to_string_lossy().into_owned()], "测试")
+        .unwrap();
+    app.storage
+        .update_note(short, "第一行\n第二行\n第三行")
+        .unwrap();
+    app.storage.update_note(photo, "图片").unwrap();
+    app.storage.update_note(file, "文件").unwrap();
+    for density in ["normal", "compact"] {
+        app.cfg.card_density = density.into();
+        dispatch(&mut app, Msg::Refresh(Ok(())));
+        let positions = app.layout.prefix_y.clone();
+        let heights: Vec<_> = app.layout.rows.iter().map(|r| r.body_height).collect();
+        for id in [short, photo, file] {
+            let _ = app.update(Msg::HoverEnter(id));
+            let seq = app.hover_seq;
+            dispatch(&mut app, Msg::HoverDwell(seq, id));
+            let revealed = app.revealed_clip.as_ref().unwrap();
+            if id == short {
+                assert_eq!(revealed.text_preview.as_str(), "test-123");
+            } else {
+                assert!(revealed.thumb.is_some() && !app.thumbs.contains_key(&id));
+            }
+            assert_eq!(positions, app.layout.prefix_y);
+            assert!(heights
+                .iter()
+                .zip(&app.layout.rows)
+                .all(|(h, row)| *h == row.body_height));
+            dispatch(&mut app, Msg::HoverExit(id));
+            assert!(concealed(&app));
+            assert_eq!(positions, app.layout.prefix_y);
+        }
+    }
+}
+
+#[test]
+fn hover_long_text_overlay_and_scroll_menu_clear() {
+    let mut app = sample("hover-long");
+    let id = app.storage.upsert_text(
+        "海边日出拍摄计划\n05:30  地铁站集合\n05:55  抵达灯塔\n06:10  架好三脚架\n06:20  等待日出\n06:35  拍摄海鸥\n07:15  收拾器材\n07:30  码头早餐\n08:30  返程", "备忘录"
+    ).unwrap();
+    app.storage.update_note(id, "周末行程").unwrap();
+    dispatch(&mut app, Msg::Refresh(Ok(())));
+    hover_and_capture(&mut app, id, "周末行程", "popup-hover-long");
+    app.cfg.card_density = "compact".into();
+    app.cfg.theme_mode = "dark".into();
+    app.size = Size::new(360., 440.);
+    app.viewport = App::list_height(app.size.height, false);
+    app.offset = 0.;
+    dispatch(&mut app, Msg::Refresh(Ok(())));
+    // 在小窗口的最下方悬停，浮层应向上打开。
+    let image = app
+        .history
+        .items
+        .iter()
+        .find(|item| item.kind == "image")
+        .unwrap()
+        .id;
+    app.storage.update_note(image, "日出").unwrap();
+    dispatch(&mut app, Msg::Refresh(Ok(())));
+    hover_and_capture(&mut app, image, "日出", "popup-hover-above");
+    dispatch(&mut app, Msg::Scroll(25., 400.));
+    assert!(concealed(&app));
+    // 偏移变化导致新卡片移至指针下，静止时仍显示备注。
+    assert!(task::into_stream(app.update(Msg::HoverEnter(id))).is_none());
+    dispatch(&mut app, Msg::HoverExit(id));
+    let _ = app.resume_hover();
+    hover_and_capture(&mut app, id, "周末行程", "popup-hover-dark");
+    dispatch(&mut app, Msg::Menu(id));
+    assert!(concealed(&app));
+}
+
 #[test]
 fn reveal_cannot_resurface_after_navigation_hide_or_lock() {
     let mut app = sample("reveal-races");
@@ -446,31 +601,36 @@ fn reveal_cannot_resurface_after_navigation_hide_or_lock() {
     app.storage.update_note(a, "备注 A").unwrap();
     app.storage.update_note(b, "备注 B").unwrap();
     dispatch(&mut app, Msg::Refresh(Ok(())));
-    let first = app.update(Msg::ToggleReveal(a));
-    dispatch(&mut app, Msg::ToggleReveal(b));
+    let _ = app.update(Msg::HoverEnter(a));
+    let first = app.update(Msg::HoverDwell(app.hover_seq, a));
+    assert_eq!(app.pending_reveal, Some(a));
+    let next = app.update(Msg::HoverEnter(b));
+    dispatch(&mut app, Msg::HoverExit(a));
+    drive(&mut app, next);
     drive(&mut app, first);
     assert!(app.is_revealed(b) && !app.is_revealed(a));
     dispatch(&mut app, Msg::Press(a));
     assert!(app.revealed_clip.is_none());
-    let stale = app.update(Msg::ToggleReveal(a));
+    let stale = app.update(Msg::HoverEnter(a));
     dispatch(&mut app, Msg::Category(1));
     drive(&mut app, stale);
-    assert!(app.reveal_id().is_none());
-    dispatch(&mut app, Msg::ToggleReveal(a));
+    assert!(concealed(&app));
+    dispatch(&mut app, Msg::HoverEnter(a));
     let query = app.update(Msg::Search("private-a".into()));
-    assert!(app.reveal_id().is_none());
+    assert!(concealed(&app));
     drive(&mut app, query);
     assert!(app.history.current().unwrap().match_source.is_empty());
     assert_eq!(app.layout.rows[0].body[0].text, "备注 A");
-    dispatch(&mut app, Msg::ToggleReveal(a));
+    dispatch(&mut app, Msg::HoverEnter(a));
     let hide = app.conceal_popup();
     drive(&mut app, hide);
-    assert!(!app.visible && app.reveal_id().is_none());
+    assert!(!app.visible && concealed(&app));
     app.visible = true;
-    let late = app.update(Msg::ToggleReveal(a));
+    let _ = app.update(Msg::HoverEnter(a));
+    let late = app.update(Msg::HoverDwell(app.hover_seq, a));
     dispatch(&mut app, Msg::Locked);
     drive(&mut app, late);
-    assert!(app.reveal_id().is_none() && app.history.items.is_empty());
+    assert!(concealed(&app) && app.history.items.is_empty());
 }
 
 #[test]
@@ -485,7 +645,7 @@ fn note_preference_preserves_legacy_unnoted_content_and_space_previews_original(
     app.storage.update_note(id, "生产数据库密码").unwrap();
     dispatch(&mut app, Msg::Refresh(Ok(())));
     assert!(app.layout.rows[0].masked);
-    dispatch(&mut app, Msg::ToggleReveal(id));
+    dispatch(&mut app, Msg::HoverEnter(id));
     let preview = app.key_action(0x20, false, false, false, false).unwrap();
     drive(&mut app, preview);
     assert!(app.preview.ready() && !app.is_revealed(id));
@@ -498,6 +658,9 @@ fn note_preference_preserves_legacy_unnoted_content_and_space_previews_original(
         assert_eq!(app.storage.load_settings().mask_with_note, mask);
         assert_eq!(app.layout.rows[0].masked, mask);
         assert_eq!(app.history.current().unwrap().preview.is_empty(), mask);
+        let hover = app.update(Msg::HoverEnter(id));
+        assert_eq!(task::into_stream(hover).is_some(), mask);
+        dispatch(&mut app, Msg::HoverExit(id));
     }
     app.cfg.theme_mode = "dark".into();
     app.cfg.card_density = "compact".into();

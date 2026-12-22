@@ -305,6 +305,7 @@ impl App {
             )
             | Event::Mouse(
                 mouse::Event::WheelScrolled { .. }
+                | mouse::Event::CursorLeft
                 | mouse::Event::CursorMoved { .. }
                 | mouse::Event::ButtonReleased(_)
                 | mouse::Event::ButtonPressed(_),
@@ -329,7 +330,14 @@ impl App {
                 self.registry.ctrl = hooks::control_down();
                 self.sync_window_layers(Some(role));
             }
+            Event::Mouse(mouse::Event::CursorLeft) if role == Role::Popup => self.clear_reveal(),
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) if role == Role::Popup => {
+                self.pause_hover_for_scroll()
+            }
             Event::Window(window::Event::Unfocused) => {
+                if role == Role::Popup {
+                    self.clear_reveal();
+                }
                 self.registry.ctrl = self.visible && hooks::control_down();
                 if role == Role::Preferences {
                     return self.handle_prefs(PrefsMsg::Blur);
@@ -401,6 +409,7 @@ impl App {
                 self.sync_window_layers(Some(role));
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) if role == Role::Popup => {
+                let moved = self.cursor != position;
                 self.cursor = position;
                 if let Some((clip, origin)) = self.press {
                     if position.distance(origin) >= 6.0 {
@@ -440,6 +449,9 @@ impl App {
                             ));
                         }
                     }
+                }
+                if moved && self.hover_paused {
+                    return Ok(self.resume_hover());
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
@@ -827,6 +839,7 @@ impl App {
     pub(crate) fn conceal_popup(&mut self) -> Task<Msg> {
         self.finish_window_motion();
         self.clear_reveal();
+        self.hover_paused = false;
         self.registry.ctrl = false;
         self.visible = false;
         self.search_waiting = false;
@@ -920,6 +933,40 @@ mod tests {
         task::into_stream(task).is_some_and(|stream| {
             block_on(stream.any(|action| async move { matches!(action, Action::Exit) }))
         })
+    }
+
+    #[test]
+    fn popup_leave_wheel_and_blur_clear_hover_even_when_pinned() {
+        let mut app = crate::tests::sample("hover-window");
+        let _ = app.registry.open(Role::Popup, window::Settings::default());
+        let popup = app.registry.popup.unwrap();
+        app.pinned = true;
+        let id = app.selected().unwrap();
+        app.storage.update_note(id, "仅显示备注").unwrap();
+        let task = app.query(true, false);
+        crate::tests::drive(&mut app, task);
+        for event in [
+            Event::Mouse(mouse::Event::CursorLeft),
+            Event::Window(window::Event::Unfocused),
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0., y: 1. },
+            }),
+        ] {
+            let _ = app.update(Msg::HoverEnter(id));
+            let read = app.update(Msg::HoverDwell(app.hover_seq, id));
+            crate::tests::drive(&mut app, read);
+            assert!(app.is_revealed(id));
+            let _ = app.update(Msg::Ui(popup, event));
+            assert!(app.hovered_id.is_none() && app.revealed_clip.is_none());
+        }
+        let stationary = app.update(Msg::HoverEnter(id));
+        assert!(iced_test::runtime::task::into_stream(stationary).is_none());
+        let motion = Event::Mouse(mouse::Event::CursorMoved {
+            position: iced::Point::new(45., 136.),
+        });
+        let resume = app.update(Msg::Ui(popup, motion));
+        crate::tests::drive(&mut app, resume);
+        assert!(app.is_revealed(id));
     }
 
     #[test]

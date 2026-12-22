@@ -56,7 +56,9 @@ enum Msg {
     Idle,
     Locked,
     ControlChanged(bool),
-    ToggleReveal(i64),
+    HoverEnter(i64),
+    HoverDwell(u64, i64),
+    HoverExit(i64),
     Revealed(u64, Result<Arc<RevealedClip>, String>),
     Drag,
     ResizeEdge(window::Direction),
@@ -166,6 +168,9 @@ struct App {
     ocr_busy_ids: HashSet<i64>,
     ocr_failed_ids: HashMap<i64, String>,
     assets: assets::Cache,
+    hovered_id: Option<i64>,
+    hover_seq: u64,
+    hover_paused: bool,
     revealed_clip: Option<RevealedClip>,
     reveal_seq: Arc<AtomicU64>,
     pending_reveal: Option<i64>,
@@ -233,6 +238,9 @@ impl App {
             ocr_busy_ids: HashSet::new(),
             ocr_failed_ids: HashMap::new(),
             assets: assets::Cache::default(),
+            hovered_id: None,
+            hover_seq: 0,
+            hover_paused: false,
             revealed_clip: None,
             reveal_seq: Arc::default(),
             pending_reveal: None,
@@ -370,23 +378,31 @@ impl App {
         }
         let prev = self.selected();
         let index = self.history.selected;
+        if let Some(id) = self.hovered_id {
+            // 加载下一页可保留悬停，重排或切换数据库后不能沿用旧位置的请求。
+            let unchanged = self.list_generation == data.generation
+                && self
+                    .layout
+                    .rows
+                    .iter()
+                    .position(|row| row.id == id)
+                    .is_some_and(|i| {
+                        data.layout
+                            .rows
+                            .get(i)
+                            .is_some_and(|row| row.id == id && row.masked)
+                            && self.layout.prefix_y[i..=i + 1] == data.layout.prefix_y[i..=i + 1]
+                    });
+            if !unchanged {
+                self.clear_reveal();
+            }
+        }
         self.list_generation = data.generation;
         if self.cfg.mask_with_note {
             self.assets.forget_noted(&data.history.items);
         }
         self.history = data.history;
-        if let Some(id) = self.reveal_id() {
-            if !self
-                .history
-                .items
-                .iter()
-                .any(|item| item.id == id && self.is_masked(item))
-            {
-                self.clear_reveal();
-            }
-        }
         self.layout = data.layout;
-        self.sync_reveal_layout();
         self.can_undo = data.can_undo;
         self.dirty = false;
         self.history.selected = prev
@@ -452,6 +468,9 @@ impl App {
     }
 
     fn open(&mut self, page: Page) -> Result<Task<Msg>, String> {
+        if page != Page::List {
+            self.clear_reveal();
+        }
         if matches!(
             page,
             Page::Settings | Page::Shortcuts | Page::About | Page::Privacy
@@ -494,7 +513,6 @@ impl App {
                     return Err("记录已不存在".into());
                 };
                 self.history.selected = i;
-                self.hide_other_reveal(Some(id));
                 let item = &self.history.items[i];
                 if page == Page::Note(id) {
                     self.edit.clone_from(&item.note);
@@ -706,7 +724,9 @@ impl App {
             Msg::Ui(id, event) => return self.ui_event(id, event),
             Msg::Idle => return Ok(self.reclaim()),
             Msg::ControlChanged(down) => self.registry.ctrl = self.visible && down,
-            Msg::ToggleReveal(id) => return self.toggle_reveal(id),
+            Msg::HoverEnter(id) => return Ok(self.on_hover_enter(id)),
+            Msg::HoverDwell(seq, id) => return self.on_hover_dwell(seq, id),
+            Msg::HoverExit(id) => self.on_hover_exit(id),
             Msg::Revealed(ticket, result) => self.accept_reveal(ticket, result)?,
             Msg::Locked => {
                 self.prefs_closed();
@@ -805,6 +825,10 @@ impl App {
                 }
             }
             Msg::Scroll(y, h) => {
+                // 首帧也会上报视口大小，同一位置的通知不能取消静止悬停。
+                if y != self.offset {
+                    self.pause_hover_for_scroll();
+                }
                 self.offset = y;
                 self.viewport = h;
                 self.load_assets();
