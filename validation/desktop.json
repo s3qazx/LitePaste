@@ -1,0 +1,207 @@
+{
+  "path": "LPProbe-38452-181300",
+  "backend": "default",
+  "safe_mode": true,
+  "demo": {
+    "private_mib": 15.51,
+    "working_set_mib": 34.41
+  },
+  "popup": [
+    570,
+    900,
+    1,
+    [
+      [
+        3,
+        255
+      ],
+      [
+        22,
+        255
+      ],
+      [
+        17,
+        255
+      ]
+    ]
+  ],
+  "hidden": {
+    "private_mib": 3.92,
+    "working_set_mib": 15.68
+  },
+  "first_ms": 66.99,
+  "dpi": 144,
+  "panel": {
+    "private_mib": 15.95,
+    "working_set_mib": 34.52
+  },
+  "dark": [
+    570,
+    900,
+    1,
+    [
+      [
+        10,
+        255
+      ],
+      [
+        21,
+        249
+      ],
+      [
+        17,
+        253
+      ]
+    ]
+  ],
+  "noactivate": true,
+  "toolwindow": true,
+  "topmost": true,
+  "preview": [
+    1020,
+    810,
+    1,
+    [
+      [
+        19,
+        255
+      ],
+      [
+        21,
+        255
+      ],
+      [
+        27,
+        255
+      ]
+    ]
+  ],
+  "settings": [
+    1170,
+    840,
+    1,
+    [
+      [
+        10,
+        255
+      ],
+      [
+        21,
+        255
+      ],
+      [
+        26,
+        255
+      ]
+    ]
+  ],
+  "hot_ms": [
+    1.661,
+    1.369,
+    1.605,
+    1.152,
+    1.319,
+    1.052,
+    1.363,
+    1.131,
+    1.139,
+    1.588,
+    1.344,
+    1.038,
+    1.203,
+    1.097,
+    1.347,
+    1.535,
+    1.311,
+    1.201,
+    1.172,
+    1.46
+  ],
+  "hot_median_ms": 1.315,
+  "retained_mib": 50.5,
+  "idle_seconds": 60.0,
+  "idle_mib": [
+    2.71,
+    2.73,
+    2.73
+  ],
+  "cold_ms": 35.507,
+  "rebuilt": [
+    570,
+    900,
+    1,
+    [
+      [
+        10,
+        255
+      ],
+      [
+        21,
+        249
+      ],
+      [
+        17,
+        253
+      ]
+    ]
+  ],
+  "session_lock_cleared": true,
+  "exit_ms": 71.24,
+  "worker_count": 0,
+  "worker_exit_codes": [],
+  "clean_exit": true,
+  "scroll": [
+    570,
+    900,
+    1,
+    [
+      [
+        10,
+        248
+      ],
+      [
+        21,
+        249
+      ],
+      [
+        17,
+        253
+      ]
+    ]
+  ],
+  "scroll_test": {
+    "redraws": 337,
+    "redraws_per_second": 67.33261890161278,
+    "rows": 10000,
+    "seconds": 5.0050036
+  },
+  "ocr_active": {
+    "exit_ms": 72.6,
+    "clean_exit": true,
+    "worker_count": 1,
+    "worker_exit_codes": [
+      0
+    ]
+  },
+  "early_exit_ms": [
+    59.69,
+    65.58,
+    58.62
+  ],
+  "focus": {
+    "window": "Win32 EDIT",
+    "focus_preserved": true,
+    "release_stopped_motion": true,
+    "typed": "ABC",
+    "dpi": 144,
+    "drag_px": [
+      48,
+      36
+    ],
+    "resize_px": [
+      60,
+      42
+    ]
+  },
+  "installer_cancel_exit": 2
+}

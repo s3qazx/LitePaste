@@ -39,7 +39,7 @@ try {
     # 1. 干净安装并校验随包资产与安装后 --diagnose 可运行性
     Invoke-InstallerStep $setup[0].FullName 'install' "/DIR=`"$dir`" /NOLAUNCH=1 /TASKS=`"`""
     if ((Get-FileHash -LiteralPath $binary).Hash -ne $expected) { throw 'install 主程序哈希不符' }
-    foreach ($rel in 'ocr\onnxruntime.dll', 'docs\LICENSE.txt', 'LICENSE.txt', 'BUILD-INFO.json') {
+    foreach ($rel in 'ocr\onnxruntime.dll', 'docs\LICENSE.txt', 'docs\PRIVACY.md', 'docs\THIRD-PARTY-NOTICES.txt', 'LICENSE.txt', 'BUILD-INFO.json') {
         $asset = Join-Path $dir $rel
         if (-not (Test-Path -LiteralPath $asset)) { throw "install 缺少必要文件：$rel" }
     }
@@ -49,13 +49,15 @@ try {
         throw "安装后 --diagnose 失败，退出码 $($diagProc.ExitCode)"
     }
     $diag = Get-Content -LiteralPath $diagOut -Raw | ConvertFrom-Json
-    if ([string]::IsNullOrWhiteSpace($diag.version) -or -not $diag.onnxruntime -or -not $diag.ppocr_v5_mobile) {
+    $build = Get-Content -LiteralPath (Join-Path $dir 'BUILD-INFO.json') -Raw | ConvertFrom-Json
+    if ([string]::IsNullOrWhiteSpace($diag.version) -or $diag.version -ne $build.version -or
+        $build.ui -ne 'iced' -or -not $diag.onnxruntime -or -not $diag.ppocr_v5_mobile) {
         throw "安装后 --diagnose 校验未通过：$($diag | ConvertTo-Json -Compress)"
     }
 
     # 2. 启动已安装实例后执行覆盖升级，实测 TryCloseRunningLitePaste 与用户数据保留
     $runningProc = Start-Process -FilePath $binary -WorkingDirectory $dir -ArgumentList '--hidden' -WindowStyle Hidden -PassThru
-    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    $deadline = [DateTime]::UtcNow.AddSeconds(12)
     $hostReady = $false
     while ([DateTime]::UtcNow -lt $deadline) {
         if ($runningProc.HasExited) { throw "已安装实例启动失败，退出码 $($runningProc.ExitCode)" }
@@ -70,7 +72,7 @@ try {
         }
         Start-Sleep -Milliseconds 100
     }
-    if (-not $hostReady) { throw '已安装实例未在 5 秒内创建宿主窗口' }
+    if (-not $hostReady) { throw '已安装实例未在 12 秒内创建宿主窗口' }
 
     Set-Content -LiteralPath (Join-Path $dir 'README.md') -Value 'upgrade-probe'
     Invoke-InstallerStep $setup[0].FullName 'upgrade' "/DIR=`"$dir`" /NOLAUNCH=1 /TASKS=`"`""

@@ -1,101 +1,90 @@
-# LitePaste
+# LitePaste 1.2 · Rust 多窗口版
 
-[![Windows CI](https://github.com/s3qazx/LitePaste/actions/workflows/windows.yml/badge.svg)](https://github.com/s3qazx/LitePaste/actions/workflows/windows.yml)
-[![Release](https://img.shields.io/github/v/release/s3qazx/LitePaste)](https://github.com/s3qazx/LitePaste/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Made with Slint](https://img.shields.io/badge/Made%20with-Slint-2379F4?logo=slint)](https://slint.dev)
+LitePaste 是 Windows 10 / 11 x64 的本地剪贴板管理器。按 `Win+V` 搜索、预览和粘贴文字、图片或文件，还可以用收藏、置顶、备注和分组整理记录。界面使用 Rust 与 iced 0.14，默认通过 tiny-skia 软件渲染。
 
-基于 Rust + [Slint](https://slint.dev) 纯软件渲染构建的轻量级、本地优先 Windows 剪贴板工作台——**零 WebView2 依赖，静息内存 `< 35 MiB`**。
+## 安装前先备份
 
-<a href="https://slint.dev">
-  <img src="https://raw.githubusercontent.com/slint-ui/slint/v1.19.1/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" height="44">
-</a>
+**从旧版升级时，请先在旧版导出加密备份，保存好密码，再从托盘退出旧程序。** 普通启动会沿用既有 LitePaste 历史与配置，并可能升级数据库结构。请勿让两个版本同时操作同一数据库。
 
-## 下载与使用
+| 使用方式 | 操作 | 数据位置 |
+| --- | --- | --- |
+| 安装版 | 运行 `LitePaste-v1.2.0-windows-x64-setup.exe`，按 Inno Setup 6 向导安装 | 默认使用当前 Windows 用户的 LitePaste 数据目录 |
+| 免安装 ZIP | 将 `LitePaste-v1.2.0-windows-x64.zip` 完整解压到固定、可写目录，运行 `litepaste.exe` | 默认与安装版共用同一套数据 |
+| 独立便携目录 | 将 ZIP 解压到新目录，在首次启动前于程序旁创建空文件 `portable.txt` | 默认使用程序旁的 `data\` 和 `config\` |
+| 演示模式 | 在可写目录中运行 `litepaste.exe --demo` | 程序旁的 `LitePaste-demo\` 样本库 |
 
-1. 打开 [GitHub Releases](https://github.com/s3qazx/LitePaste/releases/latest)，按需二选一：
-   - **安装版（推荐日常使用）**：下载 `LitePaste-v1.1.0-windows-x64-setup.exe`（简体中文 / 英文双语安装向导），默认安装至 `%LOCALAPPDATA%\Programs\LitePaste`（无需管理员权限），后续支持在「偏好设置 → 通用 / 关于」中点击「立即更新」静默覆盖升级；卸载时可自主选择保留或清理本机个人剪贴板数据。
-   - **便携版**：下载 `LitePaste-v1.1.0-windows-x64.zip`，解压到固定目录双击 `litepaste.exe` 即可运行；如需将数据与加密配置也保存在程序目录旁（真便携模式），在 `litepaste.exe` 同级新建空白 `portable.txt` 文件即可。
-2. 按 **Win+V**（或你录制的自定义唤醒热键）呼出面板；已有版本可在「偏好设置 → 通用」中检查并一键原地覆盖更新（自动校验 `SHA256SUMS.txt`、PE 文件头与 Authenticode 数字签名状态，升级过程完整保留历史记录与自定义 OCR 模型，异常自动回滚）。
-3. 退出时使用系统托盘菜单中的“退出 LitePaste”；窗口关闭按钮会隐藏面板并主动释放像素缓存。
+本地构建的 ZIP 和安装器均未做代码签名。请确认文件来源，核对同批次校验清单中的 SHA-256。安装器和 ZIP 均含离线 OCR 资源，请保留完整目录结构。更换 Windows 用户或电脑后，原用户保护的密钥可能需要重新绑定。
 
-面向 Windows 11 / Windows 10 x64。默认随包附带离线高精 `PP-OCRv5 Mobile + ONNX Runtime 1.22.0` 识别引擎（外置 `--ocr-worker` 子进程空闲 30 秒自动退出归零推理内存），同时兼容 Windows 原生离线 OCR 与自定义 OpenAI 兼容 Vision 接口。
-
-**下载校验说明：** 每个发布包均包含 `BUILD-INFO.json`（记录源码提交、编译器、构建任务链接与 EXE SHA-256）及合规文档（`LICENSE`、`docs/PRIVACY.md`、`docs/THIRD-PARTY-NOTICES.txt`）；Release 同时提供 `SHA256SUMS.txt`。可在 PowerShell 中核对：
+只想先看界面时，在解压后的程序目录里用 PowerShell 任选一条命令。演示模式使用合成样本，不启动剪贴板监听、不注册全局热键，也不会向外部应用粘贴记录。
 
 ```powershell
-Get-FileHash .\LitePaste-v1.1.0-windows-x64-setup.exe -Algorithm SHA256
+.\litepaste.exe --demo --light
+.\litepaste.exe --demo --dark --settings
 ```
 
-## 核心特性（v1.1）
+## 快速操作
 
-- **全量快捷键自定义与纯图标悬浮提示**：3 项系统全局热键与 28 项面板内快捷键均支持可视化录制、冲突检测、清空与恢复默认；顶栏、分组栏、卡片与详情页纯图标按钮配备防裁切极速悬浮提示（动态同步最新键位）。
-
-- **全类型历史与富文本冷表**：文本、HTML / RTF 富文本（独立冷表上限 4 MiB，普通粘贴保留排版、`Ctrl+Enter` 纯文本粘贴，详情支持阅读与源码切换）、截图原图与文件列表；支持收藏、独立列表置顶、自定义分组、来源应用筛选及排序切换。
-- **混合三引擎图片 OCR**：随包离线 `PP-OCRv5 Mobile`（ONNX Runtime 1.22.0）、Windows 原生离线 OCR（智能消除中日文行内多余空格并保留韩文词距与代码缩进）及可选本地/在线 Vision 接口；图片详情支持状态反馈与一键重识。
-- **精细交互与多屏跟随**：支持记住位置、**跟随文本输入光标（Caret）**、跟随鼠标与屏幕居中四种定位模式；支持卡片原生 **OLE 拖出**、**右键上下文菜单**（含 `Shift+F10`）、无焦点面板连续钉住粘贴与 60ms 零竞态即时搜索粘贴。
-- **隐私保护与数据韧性**：自动跳过带 Windows 隐私排除标记的内容及主流密码管理器；敏感凭据支持**点击显式揭示**（防投屏悬停泄密）与**跳过不录**（覆盖文本、富文本与自动 OCR）；在线 Vision API Key 采用 Windows DPAPI 加密并与服务 Origin 强绑定。
-- **流式加密备份、三态目录切换与损坏自愈**：支持普通 ZIP 与 `Argon2id + XChaCha20-Poly1305` 流式加密备份（`.lpbackup`）、按时间戳保护的合并导入、隔离机器级安全配置的覆盖恢复、原生现代文件夹选择器与三态存储目录切换（迁移当前数据 / 加载已有数据 / 初始化空白库，外置盘离线自动进入临时保护模式防脑裂）以及数据库损坏自动保全自愈。
-- **关于与零 PII 脱敏诊断**：内置「关于与诊断」中心（托盘一级菜单直达），实时检查钩子、剪贴板监听、SQLite/FTS5 索引与离线 OCR 资产状态，支持一键复制脱敏诊断报告以及 `--diagnose` / `--safe-mode` 命令行故障排查。
-- **无缝生态迁移**：只读幂等导入新版 / 旧版 EcoPaste 历史、分组、置顶、收藏、富文本与备注。
-
-![列表与分组示例（测试数据）](docs/images/list-hover.png)
-
-## 快捷键（默认键位，均可在「偏好设置 → 快捷键」中自定义）
-
-| 快捷键 | 行为 |
+| 操作 | 默认按键 |
 | --- | --- |
-| Win+V（可自定义） | 显示 / 隐藏面板 |
-| Enter | 粘贴当前记录（遵循“仅复制”设置，自动同步未决搜索词） |
-| Ctrl+Enter | 纯文本粘贴；文件为路径，图片为 OCR 文字或原图路径 |
-| Ctrl+1～9 / Ctrl+0 | 快速粘贴第 1～9 条 / 第 10 条记录 |
-| Shift+F10 / 菜单键 | 打开当前记录的右键上下文菜单 |
-| Space / Alt+P / Ctrl+Space | 打开详情检视镜，详情内按空格返回（关闭即释放大图内存） |
-| Ctrl+C / Ctrl+O | 仅复制 / 执行外延动作（打开链接、发邮件、定位文件、另存图片） |
-| Ctrl+D / Ctrl+T | 收藏 / 列表置顶 |
-| Ctrl+M | 打开详情并编辑备注 |
-| Delete / Ctrl+Backspace | 删除记录（5 分钟多步可撤销；收藏/备注/敏感项删除前确认） |
-| Ctrl+Z | 撤销最近一批删除 |
-| Ctrl+Q | 切换 全部 / 收藏 范围 |
-| ← / → | 循环切换内容类型（搜索框有词时保留光标移动） |
-| Tab / Shift+Tab | 正向 / 反向切换自定义分组 |
-| Ctrl+N | 新建分组 |
-| Ctrl+F | 聚焦搜索框并全选 |
-| Ctrl+P | 钉住 / 取消钉住面板窗口 |
-| Ctrl+K | 打开快捷键速查 |
-| Ctrl+, / Alt+X | 打开或关闭偏好设置 |
-| ↑ / ↓ | 上下选择记录 |
-| Esc | 依次关闭菜单、确认条、分组条、子页面或隐藏面板 |
+| 呼出或收起主面板 | `Win+V`。收起后保留托盘，完全退出请用托盘菜单 |
+| 查找记录 | 直接输入或按 `Ctrl+F`。上下键选记录，左右键切换类型，`Tab` 和 `Shift+Tab` 切换分组 |
+| 筛选与分组 | `Ctrl+L` 筛选来源或调整排序，`Ctrl+G` 管理分组。点击来源标签可清除筛选 |
+| 粘贴与复制 | 双击或 `Enter` 粘贴，`Ctrl+Enter` 粘贴纯文本或路径，`Ctrl+C` 仅复制 |
+| 快速粘贴 | `Ctrl+1` 至 `Ctrl+9` 对应当前列表前九条，`Ctrl+0` 对应第十条。卡片右上角显示实际键位 |
+| 记录菜单 | `Shift+F10` 或菜单键打开。方向键、`Tab`、`Shift+Tab` 移动，`Home` 和 `End` 跳至首尾，`Enter` 执行，`Esc` 返回 |
+| 预览 | `Space` 开关，方向键切换记录。图片可用 `Ctrl+滚轮` 缩放，代码和文本可选中一部分复制 |
+| 整理 | `Ctrl+D` 收藏，`Ctrl+T` 置顶，`Ctrl+M` 编辑备注，`Ctrl+N` 新建分组，`Ctrl+P` 固定面板 |
+| 删除与撤销 | `Delete` 删除，`Ctrl+Z` 在五分钟内撤销最近删除 |
+| 设置 | 全局 `Alt+X` 或面板内 `Ctrl+,` 打开偏好设置，`Ctrl+K` 打开快捷键页。用 `Ctrl+Tab` 或 `Ctrl+Shift+Tab` 切页，`Ctrl+S` 保存当前页草稿 |
 
-### 命令行参数
+搜索框有文字时，剪切、复制、删除、撤销及部分导航键优先编辑搜索词。已有自定义绑定优先于 `Ctrl+L` 和 `Ctrl+G` 的默认操作。快捷键页有 3 个全局键、14 个常用面板操作、10 个快速粘贴槽和 4 个分类键。点击键帽录制，`Esc` 取消，退格键清除可选项。数字组合保留给对应快速粘贴槽。若全局快捷键被占用，可从托盘进入设置。
 
-- 常规启动参数：`--hidden`、`--settings`、`--query <关键词>`、`--light`、`--dark`、`--size <宽x高>`。
-- 诊断与安全恢复：
-  - `litepaste.exe --diagnose [--diagnose-out report.json]`：无需启动界面或获取单实例锁，只读输出脱敏健康诊断 JSON（不含任何剪贴板正文或隐私路径）。
-  - `litepaste.exe --safe-mode`：暂停剪贴板自动采集、后台自动 OCR 与自动更新检查并以可见面板启动，便于故障排查与安全导出备份。
-  - `litepaste.exe --instance-id <tag>`：使用隔离互斥量与宿主类名启动独立测试实例（配合 `portable.txt` 用于自动化验收）。
+**读屏支持有限。** 当前自绘控件没有完整的 Windows UI Automation（UIA）控件树，讲述人或 NVDA 可能无法逐项朗读。部分操作仍需指针。详见[键盘操作与读屏支持](docs/accessibility.md)。
 
-## 隐私、开源合规与许可说明
+## 数据和隐私
 
-- **项目许可**：LitePaste 源码基于 [MIT License](LICENSE) 开源，允许个人与商业使用。
-- **隐私说明**：详细的数据本地存储边界、离线/在线 OCR 流向、DPAPI 凭据绑定及卸载清理机制见 [docs/PRIVACY.md](docs/PRIVACY.md)。
-- **第三方开源声明**：用户界面基于 [Slint](https://slint.dev)（遵循 `Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0`，在应用「关于」页与本页提供官方署名）；离线 OCR 运行库与模型等完整第三方许可证声明见 [docs/THIRD-PARTY-NOTICES.txt](docs/THIRD-PARTY-NOTICES.txt)。
+- 常规数据位于 `%LOCALAPPDATA%\LitePaste\LitePaste\`。数据库和图片默认没有整体加密。敏感记录默认遮罩，原文仍可能保存在本地。可选择「跳过不录」并添加排除进程。
+- 在「隐私与备份」导出加密备份、合并导入、覆盖恢复或导入 EcoPaste 历史。覆盖恢复会替换当前历史和图片。部分导入资源仍依赖原目录，确认可用前请保留原文件。
+- 在「历史与存储」更改目录时，「迁移」会转移现有数据，「加载」使用目标已有的库，「初始化」建立空库。
+- 新安装默认在本机使用 PP-OCRv5。可选 Windows OCR 或自行配置的 Vision 服务。使用 Vision 时，图片会先发往所选接口，再进行识别和敏感内容检测。API Key 需单独绑定。
 
-## 构建与验证
+更多信息见[隐私说明](docs/PRIVACY.md)、[第三方声明](docs/THIRD-PARTY-NOTICES.txt)和[更新记录](CHANGELOG.md)。
 
-安装 Rust stable 工具链（MSVC 或 MinGW GNU）：
+LitePaste 自有源码采用 MIT 许可证，允许个人和商业使用。再分发时请保留版权和许可声明。完整条款见源码根目录的 `LICENSE` 或发行包内的 `docs/LICENSE.txt`。界面依赖、OCR 模型和运行库各自适用的许可见第三方声明。
+
+## 启动和排查
+
+在「偏好设置 → 通用设置 → 渲染引擎」选择轻量软件或 GPU 加速，退出托盘程序后重新启动生效。下列 `--renderer` 参数仅为本次启动指定首选后端。若首选后端无法初始化，程序可尝试另一后端。若已设置 `ICED_BACKEND` 或 `WGPU_BACKEND`，启动器保留外部配置。
 
 ```powershell
-# MSVC 目标（GitHub Actions 官方构建使用）
-rustup target add x86_64-pc-windows-msvc
-cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
-cargo test --locked --target x86_64-pc-windows-msvc
-cargo build --locked --release --target x86_64-pc-windows-msvc
-
-# 桌面双缩放 UI 渲染与交互回归测试
-$env:SLINT_SCALE_FACTOR = '1.5'
-cargo test --locked --target x86_64-pc-windows-msvc -- --ignored --test-threads=1 --nocapture
-Remove-Item Env:SLINT_SCALE_FACTOR
+.\litepaste.exe --demo --renderer tiny-skia
+.\litepaste.exe --demo --renderer wgpu
 ```
 
-发布流程与可选 Authenticode 代码签名配置见 [docs/RELEASING.md](docs/RELEASING.md)，历史版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+| 参数 | 用途 |
+| --- | --- |
+| `--hidden` | 常规情况下从托盘启动 |
+| `--settings` | 启动时打开偏好设置 |
+| `--safe-mode` | 暂停采集和自动清理以便排查，仍会打开当前数据目录 |
+| `--diagnose --diagnose-out .\diagnose.json` | 生成脱敏诊断报告后退出。分享前请自行检查内容 |
+
+## 从源码构建
+
+在仓库根目录使用 PowerShell 7、Rust 的 Windows x64 MSVC 工具链、Visual Studio C++ 构建工具和 Windows SDK。以下命令生成主程序，最后一行启动样本库。
+
+```powershell
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --workspace --locked --release --target x86_64-pc-windows-msvc
+.\target\x86_64-pc-windows-msvc\release\litepaste.exe --demo
+```
+
+单独编译主程序不会下载模型。生成完整本地包还需将 Inno Setup 6 的 `ISCC.exe` 加入当前终端的 `PATH`。首次准备 OCR 资源需要联网，已有校验通过的 `target\ocr-assets\` 时可跳过第一条命令。
+
+```powershell
+.\.github\scripts\fetch-ocr-assets.ps1 -OutputDir .\target\ocr-assets
+.\tools\package-local.ps1 -Exe .\target\x86_64-pc-windows-msvc\release\litepaste.exe -Assets .\target\ocr-assets
+```
+
+打包脚本在 `dist\` 生成展开目录、ZIP、安装器和两行 SHA-256 校验清单，遇到同名输出时停止。正式发布由维护者执行。
+
+源码中的 `crates/litepaste-core` 管理存储、Win32 集成、剪贴板、OCR、备份和更新。三个窗口位于 `src/windows`，共享组件位于 `src/widgets`。旧版 Slint 源码保存在本地备份分支 `backup/slint-v1.1-polished`。该分支只保留源码，个人数据仍需单独备份。源码仓库另有[构建与发布说明](docs/RELEASING.md)和[验收记录](validation/README.md)。

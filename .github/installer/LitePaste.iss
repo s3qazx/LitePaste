@@ -3,7 +3,7 @@
 ; 支持简体中文/英文双语向导、可选代码签名钩子、旧实例退出强确认、覆盖升级保留数据，以及手动卸载时可选清理个人剪贴板历史与加密密钥。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.2.0"
 #endif
 #ifndef MyAppReleaseTag
   #define MyAppReleaseTag "v" + MyAppVersion
@@ -34,7 +34,7 @@ VersionInfoVersion={#_VerClean}.0
 VersionInfoCompany=LitePaste
 VersionInfoCopyright=Copyright (c) 2026 LitePaste Contributors (s3qazx)
 VersionInfoProductName=LitePaste
-VersionInfoDescription=LitePaste Windows Clipboard Workbench Setup
+VersionInfoDescription=LitePaste Clipboard Workbench for Windows (Iced)
 DefaultDirName={autopf}\LitePaste
 DefaultGroupName=LitePaste
 DisableProgramGroupPage=yes
@@ -71,7 +71,59 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl"
 #endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[LangOptions]
+chinesesimplified.LanguageName=简体中文
+chinesesimplified.LanguageID=$0804
+chinesesimplified.LanguageCodePage=936
+
 [Messages]
+#if !FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
+chinesesimplified.SelectLanguageTitle=选择安装语言
+chinesesimplified.SelectLanguageLabel=请选择安装向导使用的语言。
+chinesesimplified.WizardLicense=许可协议
+chinesesimplified.LicenseLabel=请先阅读软件许可协议。
+chinesesimplified.LicenseLabel3=阅读下方的 MIT 许可协议。接受协议后，点击“下一步”继续安装。
+chinesesimplified.LicenseAccepted=我接受协议(&A)
+chinesesimplified.LicenseNotAccepted=我不接受协议(&D)
+chinesesimplified.WizardSelectDir=选择安装位置
+chinesesimplified.SelectDirLabel3=安装程序将把 [name] 安装到以下文件夹。
+chinesesimplified.SelectDirBrowseLabel=点击“浏览”更换位置，或点击“下一步”继续。
+chinesesimplified.DiskSpaceGBLabel=至少需要 [gb] GB 的可用磁盘空间。
+chinesesimplified.DiskSpaceMBLabel=至少需要 [mb] MB 的可用磁盘空间。
+chinesesimplified.ButtonBrowse=浏览(&B)…
+chinesesimplified.ButtonWizardBrowse=浏览(&R)…
+chinesesimplified.ButtonNewFolder=新建文件夹(&M)
+chinesesimplified.ButtonOK=确定
+chinesesimplified.BrowseDialogTitle=选择文件夹
+chinesesimplified.BrowseDialogLabel=选择要使用的文件夹，然后点击“确定”。
+chinesesimplified.DirExistsTitle=文件夹已存在
+chinesesimplified.DirExists=文件夹 %1 已存在，是否继续安装到此处？
+chinesesimplified.WizardSelectTasks=选择附加任务
+chinesesimplified.SelectTasksLabel2=选择安装 [name] 时需要执行的附加任务，然后点击“下一步”。
+chinesesimplified.WizardReady=准备安装
+chinesesimplified.ReadyLabel2a=点击“安装”继续，或点击“上一步”检查和修改设置。
+chinesesimplified.ReadyLabel2b=点击“安装”继续。
+chinesesimplified.ReadyMemoDir=安装位置
+chinesesimplified.ReadyMemoTasks=附加任务
+chinesesimplified.WizardPreparing=正在准备安装
+chinesesimplified.PreparingDesc=正在准备安装 [name]。
+chinesesimplified.WizardInstalling=正在安装
+chinesesimplified.InstallingLabel=正在安装 [name]，请稍候。
+chinesesimplified.StatusCreateDirs=正在创建目录…
+chinesesimplified.StatusExtractFiles=正在解压文件…
+chinesesimplified.StatusCreateIcons=正在创建快捷方式…
+chinesesimplified.StatusCreateRegistryEntries=正在写入注册表…
+chinesesimplified.StatusSavingUninstall=正在保存卸载信息…
+chinesesimplified.FinishedLabelNoIcons=[name] 已安装完成。
+chinesesimplified.ClickFinish=点击“完成”退出安装向导。
+chinesesimplified.ExitSetupTitle=退出安装
+chinesesimplified.ExitSetupMessage=安装尚未完成，退出后不会安装 LitePaste。确定退出安装吗？
+chinesesimplified.ConfirmUninstall=确定移除 %1 及其所有组件吗？
+chinesesimplified.WizardUninstalling=正在卸载
+chinesesimplified.UninstallStatusLabel=正在移除 %1，请稍候。
+chinesesimplified.UninstalledAll=%1 已卸载。
+chinesesimplified.UninstalledMost=%1 已卸载，部分文件需要手动移除。
+#endif
 chinesesimplified.SetupAppTitle=安装 LitePaste
 chinesesimplified.SetupWindowTitle=安装 - %1
 chinesesimplified.UninstallAppTitle=卸载 LitePaste
@@ -90,7 +142,8 @@ chinesesimplified.SelectDirDesc=你要将 [name] 安装在何处？
 chinesesimplified.SelectTasksDesc=请选择需要执行的附加任务：
 chinesesimplified.ReadyLabel1=已准备好在你的电脑上安装 [name]。
 chinesesimplified.FinishedHeadingLabel=[name] 安装完成
-chinesesimplified.FinishedLabel=已在你的电脑上完成安装 [name]。安装完成后按 Win+V 即可呼出剪贴板面板。
+chinesesimplified.FinishedLabel=已安装 [name]。默认按 Win+V 呼出面板，按空格键预览，按 Alt+X 打开偏好设置。
+english.FinishedLabel=[name] has been installed. By default, Win+V opens the clipboard, Space previews a clip and Alt+X opens Preferences.
 
 [CustomMessages]
 chinesesimplified.CreateDesktopIcon=创建桌面快捷方式(&D)
@@ -141,17 +194,17 @@ Filename: "{app}\litepaste.exe"; Parameters: "--wait-prev --updated ""{#MyAppRel
 
 [Code]
 const
-  WM_COMMAND = $0111;
+  LP_WM_COMMAND = $0111;
   LITEPASTE_MENU_EXIT = 2006;
   LITEPASTE_HOST_CLASS = 'LitePasteHiddenHostClass';
   LITEPASTE_INSTANCE_MUTEX = 'Local\LitePaste_SingleInstance_Mutex_v1';
-  INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
-  FILE_ATTRIBUTE_REPARSE_POINT = $0400;
-  ERROR_FILE_NOT_FOUND = 2;
-  ERROR_ACCESS_DENIED = 5;
-  SYNCHRONIZE = $00100000;
-  CP_UTF8 = 65001;
-  MB_ERR_INVALID_CHARS = 8;
+  LP_INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
+  LP_FILE_ATTRIBUTE_REPARSE_POINT = $0400;
+  LP_ERROR_FILE_NOT_FOUND = 2;
+  LP_ERROR_ACCESS_DENIED = 5;
+  LP_SYNCHRONIZE = $00100000;
+  LP_CP_UTF8 = 65001;
+  LP_MB_ERR_INVALID_CHARS = 8;
 
 function OpenMutexW(dwDesiredAccess: LongWord; bInheritHandle: BOOL; lpName: String): THandle;
   external 'OpenMutexW@kernel32.dll stdcall';
@@ -173,7 +226,7 @@ var
   Err: LongWord;
 begin
   AccessDenied := False;
-  HMutex := OpenMutexW(SYNCHRONIZE, False, LITEPASTE_INSTANCE_MUTEX);
+  HMutex := OpenMutexW(LP_SYNCHRONIZE, False, LITEPASTE_INSTANCE_MUTEX);
   if HMutex <> 0 then
   begin
     CloseHandle(HMutex);
@@ -181,13 +234,13 @@ begin
     Exit;
   end;
   Err := DLLGetLastError();
-  if Err = ERROR_ACCESS_DENIED then
+  if Err = LP_ERROR_ACCESS_DENIED then
   begin
     AccessDenied := True;
     Result := True;
     Exit;
   end;
-  Result := (Err <> ERROR_FILE_NOT_FOUND);
+  Result := (Err <> LP_ERROR_FILE_NOT_FOUND);
 end;
 
 function IsReparsePoint(const Path: String): Boolean;
@@ -195,7 +248,7 @@ var
   Attrs: LongWord;
 begin
   Attrs := GetFileAttributesW(Path);
-  Result := (Attrs <> INVALID_FILE_ATTRIBUTES) and ((Attrs and FILE_ATTRIBUTE_REPARSE_POINT) <> 0);
+  Result := (Attrs <> LP_INVALID_FILE_ATTRIBUTES) and ((Attrs and LP_FILE_ATTRIBUTE_REPARSE_POINT) <> 0);
 end;
 
 function ReadUtf8TextFile(const Path: String; var Text: String): Boolean;
@@ -218,14 +271,14 @@ begin
     Exit;
   end;
   // 按严格 UTF-8 解码，避免 Unicode 安装器用系统 ANSI 代码页把非 ASCII 自定义路径转为乱码
-  WideLen := MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, RawAnsi, Length(RawAnsi), '', 0);
+  WideLen := MultiByteToWideChar(LP_CP_UTF8, LP_MB_ERR_INVALID_CHARS, RawAnsi, Length(RawAnsi), '', 0);
   if WideLen <= 0 then
   begin
     Result := False;
     Exit;
   end;
   SetLength(Text, WideLen);
-  if MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, RawAnsi, Length(RawAnsi), Text, WideLen) <= 0 then
+  if MultiByteToWideChar(LP_CP_UTF8, LP_MB_ERR_INVALID_CHARS, RawAnsi, Length(RawAnsi), Text, WideLen) <= 0 then
   begin
     Text := '';
     Result := False;
@@ -244,7 +297,7 @@ begin
   HostWnd := FindWindowByClassName(LITEPASTE_HOST_CLASS);
   if HostWnd <> 0 then
   begin
-    if not PostMessage(HostWnd, WM_COMMAND, LITEPASTE_MENU_EXIT, 0) then
+    if not PostMessage(HostWnd, LP_WM_COMMAND, LITEPASTE_MENU_EXIT, 0) then
     begin
       // UIPI 阻断跨完整性级别消息时立即给出提权提示，避免无意义等待
       ErrorMsg := CustomMessage('CloseAppElevatedFailed');

@@ -1,4 +1,4 @@
-#[path = "src/icon.rs"]
+#[path = "crates/litepaste-core/src/icon.rs"]
 mod icon;
 
 use std::{env, ffi::OsString, fs, path::PathBuf, process::Command};
@@ -27,10 +27,10 @@ fn find_gnu_windres() -> Option<String> {
 }
 
 fn main() {
-    slint_build::compile("ui/app.slint").expect("Slint UI 编译失败");
-    println!("cargo:rerun-if-changed=src/icon.rs");
+    println!("cargo:rerun-if-changed=crates/litepaste-core/src/icon.rs");
     println!("cargo:rerun-if-env-changed=CI");
     println!("cargo:rerun-if-env-changed=RC");
+    println!("cargo:rerun-if-env-changed=RC_PATH");
     println!("cargo:rerun-if-env-changed=WINDRES");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -58,6 +58,8 @@ fn main() {
         None
     };
     let mut resource = winresource::WindowsResource::new();
+    resource.set_manifest(include_str!("litepaste.manifest"));
+    println!("cargo:rerun-if-changed=litepaste.manifest");
     if let Some(tool) = gnu_windres {
         resource.set_windres_path(&tool);
     }

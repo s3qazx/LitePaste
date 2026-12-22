@@ -7,11 +7,11 @@ $name = "LitePaste-$label-windows-x64"
 $setupBase = "$name-setup"
 $stage = Join-Path 'target/package' $name
 $dist = 'target/dist'
-if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+if (Test-Path -LiteralPath $stage) { throw '打包目录已存在，请使用干净的 CI 工作区' }
 New-Item -ItemType Directory -Path $stage, $dist -Force | Out-Null
 
 # 0. 商用许可证与隐私声明硬门禁校验
-foreach ($requiredDoc in @('LICENSE', 'docs/PRIVACY.md', 'docs/THIRD-PARTY-NOTICES.txt')) {
+foreach ($requiredDoc in @('README.md', 'CHANGELOG.md', 'LICENSE', 'docs/PRIVACY.md', 'docs/THIRD-PARTY-NOTICES.txt')) {
     if (-not (Test-Path -LiteralPath $requiredDoc) -or (Get-Item -LiteralPath $requiredDoc).Length -lt 256) {
         throw "缺少必要的商用合规声明文件或内容为空：$requiredDoc"
     }
@@ -28,8 +28,7 @@ if (-not [string]::IsNullOrWhiteSpace($env:LITEPASTE_SIGNTOOL_CMD)) {
     $codeSigned = $true
 }
 
-# 注意：便携包顶层仅保留 v0.7.0 旧版 updater.rs 白名单允许的 4 个根文件（litepaste.exe / README.md / CHANGELOG.md / BUILD-INFO.json），
-# 许可证与第三方声明统一置于 docs/ 下，确保 v0.7.0 便携版用户可在应用内平滑一键升级至 v1.0.0。
+# 顶层文件保持便携更新器白名单兼容，许可证随 docs 目录打包。
 Copy-Item -LiteralPath README.md, CHANGELOG.md -Destination $stage
 Copy-Item -LiteralPath docs -Destination "$stage/docs" -Recurse
 Copy-Item -LiteralPath LICENSE -Destination "$stage/docs/LICENSE.txt" -Force
@@ -47,6 +46,11 @@ $effectiveRustflags = if (-not [string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
 } else {
     [Environment]::GetEnvironmentVariable($targetRustflagsVar)
 }
+$runtime = Get-Content -LiteralPath 'target/ci-logs/runtime-metrics.json' -Raw | ConvertFrom-Json
+if (-not $runtime.CleanGracefulExit -or -not $runtime.ThreeWindowsVerified -or
+    $runtime.IdleWorkingSetBytes -le 0 -or $runtime.IdleWorkingSetBytes -gt 28MB) {
+    throw '运行时验收结果缺失或异常'
+}
 $info = [ordered]@{
     repository = $env:GITHUB_REPOSITORY
     commit = $env:GITHUB_SHA
@@ -57,6 +61,10 @@ $info = [ordered]@{
     rustc = (rustc --version)
     built_at_utc = [DateTime]::UtcNow.ToString('o')
     version = $cargoVersion
+    ui = 'iced'
+    windows = @('popup', 'preview', 'preferences')
+    test_backend = $env:ICED_TEST_BACKEND
+    idle_working_set_bytes = $runtime.IdleWorkingSetBytes
     authenticode_signed = $codeSigned
     exe_sha256 = (Get-FileHash -LiteralPath "$stage/litepaste.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
     artifacts = @("$name.zip", "$setupBase.exe")
@@ -64,20 +72,21 @@ $info = [ordered]@{
     ocr_bundle = $ocrManifest
     checks = @(
         'clippy-all-targets-deny-warnings',
-        'unit-tests',
-        'desktop-tests-100-percent',
-        'desktop-tests-150-percent',
+        'workspace-tests',
+        'desktop-clipboard-shell-hooks',
+        'iced-three-window-lifecycle',
+        'working-set-idle-at-most-28-mib',
         'release-build',
         'runtime-20-cycles',
         'ocr-worker-smoke',
-        'third-party-notices-verified',
+        'compliance-docs-present',
         'inno-setup-bilingual-installer'
     )
 }
 $info | ConvertTo-Json -Depth 8 | Set-Content "$stage/BUILD-INFO.json" -Encoding utf8NoBOM
 Copy-Item -LiteralPath "$stage/BUILD-INFO.json" -Destination $dist
 
-# 1. 便携压缩包（注意：顶层新增文件已在 updater.rs 白名单兼容，且合规文档同步位于 docs/ 下确保旧版 v0.7.0 可平滑自更新）
+# 1. 便携压缩包
 $zip = "$dist/$name.zip"
 Compress-Archive -LiteralPath $stage -DestinationPath $zip -Force
 $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -1,0 +1,26 @@
+{
+  "sha256": "2978123add17bf6b9bd9213b678e499a3f870dd635b4e6a7c0fcb17541cf2385",
+  "setup_sha256": "e23dff8aae3f6253166fb02a3ad8c6c71ab4c7786312dc1472db1ab609d45d54",
+  "files": 13,
+  "installer_pe": true,
+  "instance_id": "smoke-a5f50d262b024c01",
+  "version": "1.2.0",
+  "exe_sha256": "4f13c67694e1d83e24fa42a693dbff33a7e19a8ddedc2dc6ee8cdd89012c5a69",
+  "ocr": [
+    {
+      "ok": true,
+      "ort_version": "1.22.0"
+    },
+    {
+      "ok": true,
+      "text": "LITEPASTE 2026"
+    },
+    {
+      "ok": true
+    }
+  ],
+  "diagnose": true,
+  "redacted": true,
+  "database_created": false,
+  "clean_exit": true
+}

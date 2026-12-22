@@ -22,11 +22,12 @@ SOFTWARE.
 
 ---
 
-Third-Party Notice Summary:
-Binary distributions of LitePaste integrate third-party components governed by
-their own license terms, including the Slint UI toolkit (distributed under the
-Slint Royalty-free Desktop, Mobile, and Web Applications License Version 2.0
-with official AboutSlint attribution), Microsoft ONNX Runtime (MIT License),
-PP-OCRv5 ONNX models (Apache License 2.0), and SQLite (Public Domain).
-See `docs/THIRD-PARTY-NOTICES.txt` for complete copyright notices and license
-texts.
+Third-party components
+
+The MIT license above covers LitePaste's own code. Third-party components
+retain their respective terms, including iced (MIT), winit (Apache-2.0),
+wgpu (MIT OR Apache-2.0), tiny-skia (BSD-3-Clause), and SQLite (public
+domain). Packages with local OCR also include Microsoft ONNX Runtime (MIT)
+and PP-OCR models and a dictionary (Apache-2.0).
+
+See docs/THIRD-PARTY-NOTICES.txt for versions, credits and license texts.
